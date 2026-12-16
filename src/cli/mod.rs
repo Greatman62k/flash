@@ -1,0 +1,47 @@
+//! Command-line interface for `trail`.
+
+use std::ffi::OsString;
+
+use clap::{Parser, Subcommand};
+
+/// A flight recorder for your code.
+#[derive(Debug, Parser)]
+#[command(
+    name = "trail",
+    version,
+    about = "A flight recorder for your code",
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Commands available in this build.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the background watcher daemon (reserved; not implemented yet).
+    Daemon,
+}
+
+/// Parse and execute the CLI, returning a process exit code.
+pub fn run(args: Vec<OsString>) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            if let Err(print_error) = error.print() {
+                eprintln!("trail: failed to print command-line error: {print_error}");
+                return 1;
+            }
+            return u8::try_from(code).unwrap_or(1);
+        }
+    };
+
+    match cli.command {
+        Command::Daemon => {
+            eprintln!("trail: daemon is not implemented in this build; do not start it yet");
+            1
+        }
+    }
+}

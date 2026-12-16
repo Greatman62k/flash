@@ -1,0 +1,12 @@
+[package]
+name = "flashtrail"
+version = "0.1.0"
+edition = "2024"
+description = "A flight recorder for your code"
+
+[[bin]]
+name = "trail"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
