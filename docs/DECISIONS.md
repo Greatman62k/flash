@@ -4,3 +4,6 @@
 - `blake3`: content-addressed object ids and canonical tree hashing.
 - `thiserror`: typed engine errors with actionable messages.
 - Tree encoding v1: `FLASHTREE` magic, version byte, big-endian u32 counts and name lengths, entries sorted by raw name bytes, one kind byte, and a 32-byte object id; tree ids hash the canonical encoding with BLAKE3.
+- `reflink-copy`: clone workspace files into the vault when supported, with a copy fallback.
+- `rustix`: safe macOS `F_FULLFSYNC` without `unsafe` code.
+- `tempfile` (dev): isolated per-test vault directories.

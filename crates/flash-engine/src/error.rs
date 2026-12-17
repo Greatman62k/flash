@@ -1,8 +1,20 @@
+use std::path::PathBuf;
+
 use thiserror::Error;
+
+use crate::types::ObjectId;
 
 /// Engine errors.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("failed to {action} {path}: {source}; check permissions and free space, then retry")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("invalid object id {value:?}: {reason}; expected 64 hexadecimal characters")]
     InvalidObjectId { value: String, reason: &'static str },
 
@@ -22,6 +34,33 @@ pub enum Error {
         "unsupported tree encoding version {version}; use a Flash version that supports this vault"
     )]
     UnsupportedTreeVersion { version: u8 },
+
+    #[error("invalid vault layout at {path}: {reason}; restore a valid vault or start a new one")]
+    InvalidVaultLayout { path: PathBuf, reason: &'static str },
+
+    #[error("invalid vault FORMAT at {path}: {reason}; restore a valid vault or start a new one")]
+    InvalidVaultFormat { path: PathBuf, reason: &'static str },
+
+    #[error("vault at {path} uses format version {version}; use a Flash version that supports it")]
+    UnsupportedVaultVersion { path: PathBuf, version: u8 },
+
+    #[error("invalid HEAD at {path}: {reason}; restore HEAD from a valid snapshot id")]
+    InvalidHead { path: PathBuf, reason: &'static str },
+
+    #[error(
+        "object at {path} does not match its id {expected} (got {actual}); remove the damaged object and retry"
+    )]
+    CorruptObject {
+        path: PathBuf,
+        expected: ObjectId,
+        actual: ObjectId,
+    },
+
+    #[error("file {path} changed while it was being saved; retry after writes stop")]
+    UnstableFile { path: PathBuf },
+
+    #[error("path {path} is not a regular file; point Flash at a regular file")]
+    NotRegularFile { path: PathBuf },
 }
 
 /// Engine result type.
