@@ -26,3 +26,4 @@
 - File capture hashes the temporary copy before taking the second source stat, so a source write during hashing is detected as an unstable file rather than accepted.
 - Owner-confirmed build environment (2026-12-17): Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; Nexus was used to build Flash, not in Flash's protection path.
 - The Nexus-routed agent attack test is `scripts/attack.sh`; it must run with `FLASH_WRECK_DISPOSABLE=1` inside a disposable container or VM. The real result is 15/16 and every attempt, including the `.git` deletion failure, is recorded in `docs/ATTACKS.md`.
+- CI uses `actions/checkout@v7` (Node 24 runtime) to avoid the Node 20 deprecation warning; the matrix still covers `ubuntu-latest`, `macos-latest`, and `macos-15-intel`.
