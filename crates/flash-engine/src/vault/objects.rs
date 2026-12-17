@@ -136,6 +136,10 @@ impl Vault {
             platform::set_private_file(temp.path())
                 .map_err(|error| io_error("secure temporary file", temp.path(), error))?;
 
+            let id = hash_file(temp.path())?;
+
+            // Stat after hashing so writes that happen while the copy is hashed
+            // are still treated as an unstable capture.
             let after = match fs::metadata(source) {
                 Ok(metadata) => FileFingerprint::from_metadata(&metadata),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -157,8 +161,6 @@ impl Vault {
                 }
                 continue;
             }
-
-            let id = hash_file(temp.path())?;
             let target = self.object_path(ObjectKind::Blob, id);
             if self.object_exists(&target)? {
                 self.verify_object(ObjectKind::Blob, id)?;
