@@ -2,7 +2,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -431,15 +433,20 @@ fn setup_supports_bash_profile_and_bash_login() {
 }
 
 #[test]
-fn setup_preserves_non_utf8_shell_content_and_paths() {
+fn setup_preserves_non_utf8_shell_content_and_paths_where_supported() {
     let temp = tempdir().expect("temp dir");
     let home = temp.path().join("home");
     fs::create_dir_all(&home).expect("create home");
     let bashrc = home.join(".bashrc");
     fs::write(&bashrc, b"# non-utf8 \xff comment\n").expect("write non-utf8 shell file");
+    // Darwin filesystems reject invalid UTF-8 path bytes (EILSEQ), so verify
+    // raw path preservation only where the filesystem can create that fixture.
+    #[cfg(not(target_os = "macos"))]
     let flash_home = temp
         .path()
         .join(OsString::from_vec(b"flash-\xff-home".to_vec()));
+    #[cfg(target_os = "macos")]
+    let flash_home = temp.path().join("flash-home");
     let paths = SetupPaths {
         flash_home: flash_home.clone(),
         real_git: find_git(),
@@ -448,14 +455,17 @@ fn setup_preserves_non_utf8_shell_content_and_paths() {
     };
     setup_machine(&paths).expect("setup with non-utf8 paths");
 
-    let env_contents = fs::read(flash_home.join("env.sh")).expect("read env.sh");
-    let expected_path = flash_home.join("bin");
-    assert!(
-        env_contents
-            .windows(expected_path.as_os_str().as_bytes().len())
-            .any(|window| window == expected_path.as_os_str().as_bytes()),
-        "env.sh lost raw path bytes"
-    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let env_contents = fs::read(flash_home.join("env.sh")).expect("read env.sh");
+        let expected_path = flash_home.join("bin");
+        assert!(
+            env_contents
+                .windows(expected_path.as_os_str().as_bytes().len())
+                .any(|window| window == expected_path.as_os_str().as_bytes()),
+            "env.sh lost raw path bytes"
+        );
+    }
     let shell_contents = fs::read(&bashrc).expect("read bashrc");
     assert!(shell_contents.starts_with(b"# non-utf8 \xff comment\n"));
     assert!(
