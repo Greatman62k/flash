@@ -10,6 +10,7 @@ pub mod guard;
 pub mod project;
 pub mod service;
 pub mod setup;
+pub mod time;
 
 /// The role the current process was launched as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

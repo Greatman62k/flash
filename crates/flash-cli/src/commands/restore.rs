@@ -1,14 +1,26 @@
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use flash_engine::{ObjectId, Vault, preview_restore, restore_in_place, restore_to_new_dir};
+use flash_engine::{
+    ObjectId, Vault, preview_restore_filtered, restore_in_place_filtered,
+    restore_to_new_dir_filtered, snapshot_at_or_before,
+};
 
 use crate::project;
+use crate::time::parse_time_ms;
 
 use super::prompt::{confirm, print_preview};
 
-pub fn run(snapshot: &str, to: Option<&Path>, in_place: bool, exact: bool, yes: bool) -> u8 {
-    match run_restore(snapshot, to, in_place, exact, yes) {
+pub fn run(
+    targets: &[OsString],
+    at: Option<&str>,
+    to: Option<&Path>,
+    in_place: bool,
+    exact: bool,
+    yes: bool,
+) -> u8 {
+    match run_restore(targets, at, to, in_place, exact, yes) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("flash: {error}");
@@ -18,13 +30,13 @@ pub fn run(snapshot: &str, to: Option<&Path>, in_place: bool, exact: bool, yes: 
 }
 
 fn run_restore(
-    snapshot: &str,
+    targets: &[OsString],
+    at: Option<&str>,
     to: Option<&Path>,
     in_place: bool,
     exact: bool,
     yes: bool,
 ) -> Result<()> {
-    let id = ObjectId::from_hex(snapshot).context("parse snapshot id")?;
     let current = std::env::current_dir().context("read current directory")?;
     let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
@@ -35,13 +47,15 @@ fn run_restore(
         )
     })?;
 
+    let (id, paths) = resolve_snapshot(&vault, targets, at)?;
     match (to, in_place) {
         (Some(target), false) => {
-            restore_to_new_dir(&vault, id, target)?;
+            restore_to_new_dir_filtered(&vault, id, target, &paths)?;
             println!("flash: restored {id} into {}", target.display());
         }
-        (None, true) => {
-            let preview = preview_restore(&vault, id, &workspace, exact)?;
+        (Some(_), true) => bail!("choose either --to or --in-place, not both"),
+        (None, _) => {
+            let preview = preview_restore_filtered(&vault, id, &workspace, exact, &paths)?;
             if preview.changes.is_empty() {
                 println!("flash: nothing to restore");
                 return Ok(());
@@ -51,15 +65,41 @@ fn run_restore(
                 println!("flash: restore cancelled");
                 return Ok(());
             }
-            let report = restore_in_place(&vault, id, &workspace, exact)?;
+            let report = restore_in_place_filtered(&vault, id, &workspace, exact, &paths)?;
             println!(
                 "flash: restored {} path(s); pre-restore snapshot {}",
                 report.restored.len(),
                 report.pre_restore_snapshot
             );
         }
-        (Some(_), true) => bail!("choose either --to or --in-place, not both"),
-        (None, false) => bail!("choose --to DIR or --in-place"),
     }
     Ok(())
+}
+
+fn resolve_snapshot(
+    vault: &Vault,
+    targets: &[OsString],
+    at: Option<&str>,
+) -> Result<(ObjectId, Vec<PathBuf>)> {
+    match at {
+        Some(time) => {
+            let time_ms = parse_time_ms(time)?;
+            let id = snapshot_at_or_before(vault, time_ms)?.with_context(|| {
+                format!("no snapshot at or before {time}; run `flash log` to see snapshot times")
+            })?;
+            let paths = targets.iter().map(PathBuf::from).collect();
+            Ok((id, paths))
+        }
+        None => {
+            let Some((snapshot, paths)) = targets.split_first() else {
+                bail!("provide a snapshot id or --at TIME; run `flash log` to see snapshots");
+            };
+            let text = snapshot
+                .to_str()
+                .context("snapshot id is not valid UTF-8")?;
+            let id = ObjectId::from_hex(text).context("parse snapshot id")?;
+            let paths = paths.iter().map(PathBuf::from).collect();
+            Ok((id, paths))
+        }
+    }
 }

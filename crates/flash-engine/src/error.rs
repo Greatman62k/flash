@@ -84,6 +84,11 @@ pub enum Error {
     #[error("no guarded command is available to undo; run a guarded Git command first")]
     NoGuardSnapshot,
 
+    #[error(
+        "snapshot {snapshot} does not contain any of the requested paths; check the paths and retry"
+    )]
+    NoMatchingPaths { snapshot: ObjectId },
+
     #[error("the filesystem watcher has stopped; restart the daemon or run `flash doctor`")]
     WatcherStopped,
 

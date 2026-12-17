@@ -1,16 +1,28 @@
 //! Snapshot history traversal.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
-use crate::vault::Vault;
+use crate::vault::{EntryKind, ObjectKind, Tree, Vault};
+use crate::workspace::PathFilter;
 
 /// One snapshot in the HEAD chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub id: ObjectId,
     pub snapshot: Snapshot,
+}
+
+/// One file version or deletion found by a path-filtered log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHistoryEntry {
+    pub snapshot_id: ObjectId,
+    pub snapshot: Snapshot,
+    pub path: PathBuf,
+    pub kind: Option<EntryKind>,
+    pub blob: Option<ObjectId>,
 }
 
 /// Return snapshots from HEAD back to the first snapshot.
@@ -39,6 +51,14 @@ pub fn history(vault: &Vault) -> Result<Vec<HistoryEntry>> {
     Ok(entries)
 }
 
+/// Return the newest snapshot whose timestamp is at or before `time_ms`.
+pub fn snapshot_at_or_before(vault: &Vault, time_ms: u64) -> Result<Option<ObjectId>> {
+    Ok(history(vault)?
+        .into_iter()
+        .find(|entry| entry.snapshot.time_ms <= time_ms)
+        .map(|entry| entry.id))
+}
+
 /// Return the newest Guard snapshot in the history chain.
 pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
     Ok(history(vault)?
@@ -47,6 +67,166 @@ pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
         .map(|entry| entry.id))
 }
 
+/// Return distinct file versions and deletions under `path`, newest first.
+pub fn history_for_path(vault: &Vault, path: &Path) -> Result<Vec<PathHistoryEntry>> {
+    let filter = PathFilter::new(&[path.to_path_buf()])?;
+    let snapshots = history(vault)?;
+    let mut maps = Vec::with_capacity(snapshots.len());
+    for entry in &snapshots {
+        maps.push(snapshot_files(vault, entry.snapshot.root, &filter)?);
+    }
+
+    let mut out = Vec::new();
+    for (index, entry) in snapshots.iter().enumerate() {
+        let current = &maps[index];
+        let older = maps.get(index + 1);
+        let mut changes = Vec::new();
+        for (path, (kind, blob)) in current {
+            let older_value = older.and_then(|map| map.get(path));
+            if older_value != Some(&(*kind, *blob)) {
+                changes.push(PathHistoryEntry {
+                    snapshot_id: entry.id,
+                    snapshot: entry.snapshot.clone(),
+                    path: path.clone(),
+                    kind: Some(*kind),
+                    blob: Some(*blob),
+                });
+            }
+        }
+        if let Some(older) = older {
+            for path in older.keys() {
+                if !current.contains_key(path) {
+                    changes.push(PathHistoryEntry {
+                        snapshot_id: entry.id,
+                        snapshot: entry.snapshot.clone(),
+                        path: path.clone(),
+                        kind: None,
+                        blob: None,
+                    });
+                }
+            }
+        }
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+        out.extend(changes);
+    }
+    Ok(out)
+}
+
+fn snapshot_files(
+    vault: &Vault,
+    root: ObjectId,
+    filter: &PathFilter,
+) -> Result<BTreeMap<PathBuf, (EntryKind, ObjectId)>> {
+    let mut files = BTreeMap::new();
+    if filter.is_empty() {
+        collect_all(vault, root, Path::new(""), &mut files)?;
+    } else {
+        for path in filter.paths() {
+            collect_under(vault, root, path, &mut files)?;
+        }
+    }
+    Ok(files)
+}
+
+fn collect_under(
+    vault: &Vault,
+    root: ObjectId,
+    path: &Path,
+    files: &mut BTreeMap<PathBuf, (EntryKind, ObjectId)>,
+) -> Result<()> {
+    let components: Vec<Vec<u8>> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(component_bytes(name)),
+            _ => None,
+        })
+        .collect();
+    collect_at(vault, root, Path::new(""), &components, files)
+}
+
+fn collect_at(
+    vault: &Vault,
+    tree_id: ObjectId,
+    prefix: &Path,
+    components: &[Vec<u8>],
+    files: &mut BTreeMap<PathBuf, (EntryKind, ObjectId)>,
+) -> Result<()> {
+    let Some((first, rest)) = components.split_first() else {
+        return collect_all(vault, tree_id, prefix, files);
+    };
+    let tree = read_tree(vault, tree_id)?;
+    for entry in tree.entries() {
+        if entry.name() != first.as_slice() {
+            continue;
+        }
+        let path = prefix.join(name_to_path(entry.name())?);
+        return match entry.kind() {
+            EntryKind::Directory if rest.is_empty() => collect_all(vault, entry.id(), &path, files),
+            EntryKind::Directory => collect_at(vault, entry.id(), &path, rest, files),
+            kind if rest.is_empty() => {
+                files.insert(path, (kind, entry.id()));
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+    }
+    Ok(())
+}
+
+fn collect_all(
+    vault: &Vault,
+    tree_id: ObjectId,
+    prefix: &Path,
+    files: &mut BTreeMap<PathBuf, (EntryKind, ObjectId)>,
+) -> Result<()> {
+    let tree = read_tree(vault, tree_id)?;
+    for entry in tree.entries() {
+        let path = prefix.join(name_to_path(entry.name())?);
+        match entry.kind() {
+            EntryKind::Directory => collect_all(vault, entry.id(), &path, files)?,
+            kind => {
+                files.insert(path, (kind, entry.id()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_tree(vault: &Vault, tree_id: ObjectId) -> Result<Tree> {
+    let bytes = vault.read_object(ObjectKind::Tree, tree_id)?;
+    Tree::decode(&bytes)
+}
+
 fn is_not_found(error: &Error) -> bool {
     matches!(error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(unix)]
+fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn name_to_path(name: &[u8]) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    Ok(PathBuf::from(OsString::from_vec(name.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn name_to_path(name: &[u8]) -> Result<PathBuf> {
+    String::from_utf8(name.to_vec())
+        .map(PathBuf::from)
+        .map_err(|_| Error::InvalidWorkspace {
+            path: PathBuf::from("."),
+            reason: "tree name is not valid UTF-8",
+        })
 }

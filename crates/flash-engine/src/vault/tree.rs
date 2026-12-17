@@ -15,6 +15,16 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
+    /// Stable name used in logs and human output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::ExecutableFile => "executable",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+        }
+    }
+
     fn to_byte(self) -> u8 {
         match self {
             Self::File => 0,

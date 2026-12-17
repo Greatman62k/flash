@@ -234,3 +234,101 @@ fn history_and_preview_describe_restore_changes() {
     }));
     assert_eq!(fs::read(workspace.join("a.txt")).expect("read a2"), b"a2");
 }
+
+#[test]
+fn filtered_restore_changes_only_requested_paths() {
+    use flash_engine::restore::{
+        preview_restore_filtered, restore_in_place_filtered, restore_to_new_dir_filtered,
+    };
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("dir")).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a1").expect("write a1");
+    fs::write(workspace.join("b.txt"), b"b1").expect("write b1");
+    fs::write(workspace.join("dir/c.txt"), b"c1").expect("write c1");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first");
+
+    fs::write(workspace.join("a.txt"), b"a2").expect("write a2");
+    fs::write(workspace.join("b.txt"), b"b2").expect("write b2");
+    fs::write(workspace.join("dir/c.txt"), b"c2").expect("write c2");
+    let only_a = [std::path::PathBuf::from("a.txt")];
+    let preview = preview_restore_filtered(&vault, first, &workspace, false, &only_a)
+        .expect("filtered preview");
+    assert_eq!(preview.changes.len(), 1);
+    assert_eq!(preview.changes[0].path, Path::new("a.txt"));
+
+    restore_in_place_filtered(&vault, first, &workspace, false, &only_a)
+        .expect("filtered in-place restore");
+    assert_eq!(fs::read(workspace.join("a.txt")).expect("read a"), b"a1");
+    assert_eq!(fs::read(workspace.join("b.txt")).expect("read b"), b"b2");
+    assert_eq!(
+        fs::read(workspace.join("dir/c.txt")).expect("read c"),
+        b"c2"
+    );
+
+    let only_dir = [std::path::PathBuf::from("dir")];
+    let target = temp.path().join("restored-dir");
+    restore_to_new_dir_filtered(&vault, first, &target, &only_dir).expect("filtered to new dir");
+    assert_eq!(
+        fs::read(target.join("dir/c.txt")).expect("read restored c"),
+        b"c1"
+    );
+    assert!(!target.join("a.txt").exists());
+    assert!(!target.join("b.txt").exists());
+}
+
+#[test]
+fn filtered_restore_exact_does_not_remove_files_outside_the_filter() {
+    use flash_engine::restore::restore_in_place_filtered;
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("dir")).expect("create workspace");
+    fs::write(workspace.join("dir/keep.txt"), b"keep").expect("write keep");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first");
+    fs::write(workspace.join("dir/extra.txt"), b"extra").expect("write extra");
+    fs::write(workspace.join("outside.txt"), b"outside").expect("write outside");
+
+    let only_dir = [std::path::PathBuf::from("dir")];
+    restore_in_place_filtered(&vault, first, &workspace, true, &only_dir)
+        .expect("exact filtered restore");
+    assert!(!workspace.join("dir/extra.txt").exists());
+    assert!(workspace.join("outside.txt").exists());
+}
+
+#[test]
+fn filtered_restore_verifies_only_needed_objects_and_rejects_unknown_paths() {
+    use flash_engine::restore::{restore_in_place_filtered, restore_to_new_dir_filtered};
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a").expect("write a");
+    fs::write(workspace.join("b.txt"), b"b").expect("write b");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first");
+
+    let b_id = {
+        let snapshot = vault.read_snapshot(first).expect("read snapshot");
+        let mut files = HashMap::new();
+        snapshot_files(&vault, snapshot.root, b"", &mut files);
+        files.get(b"b.txt".as_slice()).expect("b entry").1
+    };
+    fs::write(vault.object_path(ObjectKind::Blob, b_id), b"corrupt").expect("corrupt b");
+
+    let only_a = [std::path::PathBuf::from("a.txt")];
+    let target = temp.path().join("target");
+    restore_to_new_dir_filtered(&vault, first, &target, &only_a).expect("filtered restore");
+    assert_eq!(fs::read(target.join("a.txt")).expect("read a"), b"a");
+
+    let missing = [std::path::PathBuf::from("missing.txt")];
+    assert!(
+        restore_to_new_dir_filtered(&vault, first, &temp.path().join("empty"), &missing).is_err()
+    );
+    assert!(restore_in_place_filtered(&vault, first, &workspace, false, &missing).is_err());
+    let invalid = [std::path::PathBuf::from("../escape")];
+    assert!(restore_in_place_filtered(&vault, first, &workspace, false, &invalid).is_err());
+}

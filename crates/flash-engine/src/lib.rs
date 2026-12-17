@@ -15,10 +15,14 @@ pub mod workspace;
 
 pub use checkpoint::{BuiltSnapshot, build_snapshot, checkpoint, commit_snapshot};
 pub use error::{Error, Result};
-pub use history::{HistoryEntry, history, latest_guard_snapshot};
+pub use history::{
+    HistoryEntry, PathHistoryEntry, history, history_for_path, latest_guard_snapshot,
+    snapshot_at_or_before,
+};
 pub use restore::{
-    RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore, restore_in_place,
-    restore_to_new_dir, verify_snapshot,
+    RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,
+    preview_restore_filtered, restore_in_place, restore_in_place_filtered, restore_to_new_dir,
+    restore_to_new_dir_filtered, verify_snapshot,
 };
 pub use status::{ProjectStatus, project_status};
 pub use types::{ObjectId, Snapshot, SnapshotKind};
@@ -27,4 +31,6 @@ pub use vault::{
     VaultLock, collect_garbage,
 };
 pub use watch::{WatchConfig, WatcherHandle};
-pub use workspace::{ScanPolicy, ScannedEntry, capture_file, capture_symlink, scan_workspace};
+pub use workspace::{
+    PathFilter, ScanPolicy, ScannedEntry, capture_file, capture_symlink, scan_workspace,
+};

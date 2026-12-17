@@ -52,14 +52,18 @@ pub enum Command {
         path: Option<PathBuf>,
     },
 
-    /// Restore a snapshot by id.
+    /// Restore a snapshot by id or time.
     Restore {
-        /// Snapshot id.
-        snapshot: String,
+        /// Snapshot id, or workspace-relative paths when --at is used.
+        #[arg(value_name = "ID_OR_PATH")]
+        targets: Vec<OsString>,
+        /// Restore the newest snapshot at or before this time (Unix seconds/ms or UTC date).
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
         /// Restore into a new or empty directory.
         #[arg(long)]
         to: Option<PathBuf>,
-        /// Restore in place.
+        /// Restore in place (the default when --to is omitted).
         #[arg(long)]
         in_place: bool,
         /// Remove files not in the snapshot when restoring in place.
@@ -111,12 +115,13 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Checkpoint => checkpoint::run(),
         Command::Log { path } => log::run(path.as_deref()),
         Command::Restore {
-            snapshot,
+            targets,
+            at,
             to,
             in_place,
             exact,
             yes,
-        } => restore::run(&snapshot, to.as_deref(), in_place, exact, yes),
+        } => restore::run(&targets, at.as_deref(), to.as_deref(), in_place, exact, yes),
         Command::Undo { yes } => undo::run(yes),
         Command::Status => status::run(),
         Command::Doctor => doctor::run(),

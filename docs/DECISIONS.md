@@ -15,3 +15,5 @@
 - The 2 GiB free-space floor is checked before checkpoints and auto-enrollment; status reports low disk as not protected.
 - CI uses `macos-15-intel` because GitHub's macOS arm64 runners were capacity-queued; Linux and Intel macOS still cover both supported platforms.
 - `flash allow-once` writes a private per-project `ALLOW_ONCE` marker only from an interactive terminal. The guard consumes the marker only after a guarded command's checkpoint fails, so one approval lets exactly one blocked command run; markers expire after 5 minutes.
+- `flash log <path>` lists each distinct file version or deletion with the snapshot that introduced it, newest first; directory paths expand to their files.
+- `flash restore --at TIME` accepts Unix seconds, Unix milliseconds (values >= 100000000000), or UTC `YYYY-MM-DD[ T]HH:MM[:SS][Z]`, and picks the newest snapshot at or before that time. Restore paths are workspace-relative; `--exact` removal is limited to the filtered paths, in-place is the default when `--to` is omitted, and filtered restores verify only the blobs they need.
