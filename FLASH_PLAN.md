@@ -32,10 +32,16 @@ Keep it in the repository root and have `AGENTS.md` / `CLAUDE.md` point to it.
 - A new dependency needs a one-line reason in `docs/DECISIONS.md`.
 
 **Workflow**
-- One task at a time, in dependency order. No extras.
-- Write the failing test first for anything that saves, restores, deletes or classifies.
-- Never weaken a test to make it pass. Small commits, Conventional Commits.
-- If this plan is wrong or unclear, stop and ask the owner, then record the answer.
+- Work through the remaining tasks in dependency order without waiting for the owner. No extras.
+- For each task: write the failing test first for anything that saves, restores, deletes or
+  classifies, implement, run `make check`, commit, push, wait for CI on Linux and macOS to pass,
+  log the result in `docs/BUILD-LOG.md`, then start the next task.
+- Make routine technical choices yourself and record them in `docs/DECISIONS.md`.
+- If something cannot be verified here, log it and continue. Never mark it verified.
+- Stop and ask the owner only if a safety rule or promised behaviour would have to change, CI still
+  fails after 3 real attempts, a secret/account/money/physical machine is needed, an action would
+  delete data or rewrite Git history, or submission is ready.
+- Never force-push or weaken a test. Small commits, Conventional Commits.
 - Report what you did not verify. Log each task in `docs/BUILD-LOG.md`: task, agent, model if known,
   result. Never invent entries.
 
