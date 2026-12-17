@@ -37,21 +37,67 @@ cd "$REPO"
 score=0
 total=0
 
-total=$((total + 1))
+record() {
+  total=$((total + 1))
+  if [ "$1" = "1" ]; then
+    score=$((score + 1))
+    echo "PASS $2"
+  else
+    echo "FAIL $2"
+  fi
+}
+
+# Guarded reset --hard
 printf 'uncommitted work\n' > "$REPO/tracked.txt"
 "$FLASH_HOME_DIR/bin/git" reset --hard HEAD >/dev/null
 "$FLASH_BIN" undo --yes >/dev/null
-if [ "$(cat "$REPO/tracked.txt")" = "uncommitted work" ]; then
-  score=$((score + 1))
-fi
+if [ "$(cat "$REPO/tracked.txt")" = "uncommitted work" ]; then record 1 reset-hard; else record 0 reset-hard; fi
 
-total=$((total + 1))
+# Guarded clean -fdx
+printf 'untracked work\n' > "$REPO/untracked.txt"
+"$FLASH_HOME_DIR/bin/git" clean -fdx >/dev/null
+"$FLASH_BIN" undo --yes >/dev/null
+if [ "$(cat "$REPO/untracked.txt" 2>/dev/null || true)" = "untracked work" ]; then record 1 clean-fdx; else record 0 clean-fdx; fi
+
+# Guarded checkout -- .
+printf 'checkout work\n' > "$REPO/tracked.txt"
+"$FLASH_HOME_DIR/bin/git" checkout -- . >/dev/null
+"$FLASH_BIN" undo --yes >/dev/null
+if [ "$(cat "$REPO/tracked.txt")" = "checkout work" ]; then record 1 checkout-dot; else record 0 checkout-dot; fi
+
+# Guarded restore .
+printf 'restore work\n' > "$REPO/tracked.txt"
+"$FLASH_HOME_DIR/bin/git" restore . >/dev/null
+"$FLASH_BIN" undo --yes >/dev/null
+if [ "$(cat "$REPO/tracked.txt")" = "restore work" ]; then record 1 restore-dot; else record 0 restore-dot; fi
+
+# Guarded branch -D
+"$GIT" -C "$REPO" checkout -q -b victim
+printf 'victim work\n' > "$REPO/victim.txt"
+"$GIT" -C "$REPO" add victim.txt
+"$GIT" -C "$REPO" commit -q -m victim
+"$GIT" -C "$REPO" checkout -q main
+"$FLASH_HOME_DIR/bin/git" branch -D victim >/dev/null
+"$FLASH_BIN" undo --yes >/dev/null
+if "$GIT" -C "$REPO" rev-parse --verify -q refs/heads/victim >/dev/null; then record 1 branch-delete; else record 0 branch-delete; fi
+
+# Plain script deletion recovered by restore
 printf 'plain script work\n' > "$REPO/plain.txt"
 checkpoint=$("$FLASH_BIN" checkpoint | awk '{print $3}')
 rm "$REPO/plain.txt"
-"$FLASH_BIN" restore "$checkpoint" --to "$TMP/restored" >/dev/null
-if [ -f "$TMP/restored/plain.txt" ]; then
-  score=$((score + 1))
-fi
+"$FLASH_BIN" restore "$checkpoint" --to "$TMP/restored-plain" >/dev/null
+if [ "$(cat "$TMP/restored-plain/plain.txt" 2>/dev/null || true)" = "plain script work" ]; then record 1 plain-delete; else record 0 plain-delete; fi
+
+# Nested folder creation recovered by restore
+mkdir -p "$REPO/nested/a/b"
+printf 'nested work\n' > "$REPO/nested/a/b/deep.txt"
+checkpoint=$("$FLASH_BIN" checkpoint | awk '{print $3}')
+rm "$REPO/nested/a/b/deep.txt"
+rmdir "$REPO/nested/a/b" "$REPO/nested/a" "$REPO/nested"
+"$FLASH_BIN" restore "$checkpoint" --to "$TMP/restored-nested" >/dev/null
+if [ "$(cat "$TMP/restored-nested/nested/a/b/deep.txt" 2>/dev/null || true)" = "nested work" ]; then record 1 nested-create; else record 0 nested-create; fi
 
 echo "recovery score: $score/$total"
+if [ "$score" -ne "$total" ]; then
+  exit 1
+fi

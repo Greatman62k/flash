@@ -20,3 +20,8 @@
 | 2026-12-17 | T16: Wreck test | Codex |  | Not run: requires Nexus agents in a disposable container or VM. Added `scripts/wreck.sh` with a disposable-environment guard; recovery score not recorded. |
 | 2026-12-17 | T17: Benchmarks | Codex |  | Linux release measurements published in `docs/BENCH.md`; wrapper, change-save, idle CPU, and memory targets met; 50k-file checkpoint measured 935.8 ms vs 500 ms target; macOS performance not measured. |
 | 2026-12-17 | T18: README, demo, submission | Codex |  | README, demo guide, and safe demo script added; `scripts/demo.sh` passed locally; fresh-machine install and actual submission not verified. |
+| 2026-12-17 | T09/T12 gap: `allow-once` | Codex |  | CI passed on Ubuntu and macOS; one-time marker consumption, stale expiry, and non-interactive refusal tested; interactive TTY prompt not exercised. |
+| 2026-12-17 | T07/T14 gap: path-aware `log` and `restore` | Codex |  | CI passed on Ubuntu and macOS; `log [path]`, `restore --at`, path filters, default in-place, exact filtering, and UTC time parsing tested. |
+| 2026-12-17 | T11/T14 gap: skipped timeline files | Codex |  | CI passed on Ubuntu and macOS; large-file skip and `status` listing tested with a small test limit; the real 256 MiB threshold was not exercised. |
+| 2026-12-17 | T16: wreck harness (update) | Codex |  | Scripted attack harness ran in a disposable Ubuntu 24.04 Docker container with networking disabled: recovery score 7/7. Nexus-agent attack not run because Nexus agents were unavailable. |
+| 2026-12-17 | T18: README and docs (update) | Codex |  | README updated for completed commands and verification status; fresh-machine install and submission not verified. |

@@ -22,12 +22,12 @@ flash on
 |---|---|
 | `flash setup` | Install the Git wrapper, shell hooks, and background service |
 | `flash on` / `flash off` | Start or stop protecting this project |
-| `flash status` | Protection health, lag, disk use, and watcher state |
-| `flash log` | List snapshots from HEAD back through history |
+| `flash status` | Protection health, lag, disk use, skipped files, and watcher state |
+| `flash log [path]` | List snapshots, or file versions for a workspace path |
 | `flash checkpoint` | Save a manual snapshot now |
 | `flash undo [--yes]` | Return to the state before the last guarded command |
-| `flash restore <id> --to DIR` | Restore a snapshot into a new or empty directory |
-| `flash restore <id> --in-place [--exact] [--yes]` | Restore in place with a pre-restore snapshot |
+| `flash restore <id or --at TIME> [paths] [--to DIR]` | Restore in place by default, or into a new or empty directory |
+| `flash allow-once` | Let the next blocked guarded command run once (interactive terminal only) |
 | `flash doctor` | Diagnose wrapper, service, disk, and project protection |
 | `flash daemon` | Run the background watcher service |
 
@@ -55,20 +55,21 @@ Measured on Linux x86_64 with a release build; full details are in [`docs/BENCH.
 
 - Content-addressed vault with BLAKE3 blobs, canonical trees, snapshot chains, atomic HEAD, and project locking.
 - Stable capture with stat checks, retries, reflink-or-copy, and fsync before rename.
-- Filesystem watcher with debounce, periodic rescans, dropped-event rescans, skip policy, and status heartbeats.
+- Filesystem watcher with debounce, periodic rescans, dropped-event rescans, skip policy, large-file exclusion, and status heartbeats.
 - Guarded Git wrapper that checkpoints before risky commands and passes safe commands through unchanged.
-- Restore with object verification before writing, temp-file renames, symlink safety, pre-restore snapshots, and exact `.git` metadata handling.
-- `undo`, retention (7 days), garbage collection, and a 2 GiB free-space floor.
-- Setup, auto-enroll, on/off, status, doctor, systemd/launchd service files, and CLI commands for checkpoint/log/restore.
+- Restore with object verification before writing, temp-file renames, symlink safety, pre-restore snapshots, exact `.git` metadata handling, `--at` time selection, and path filters.
+- `undo`, path-aware `log`, interactive `allow-once`, retention (7 days), garbage collection, and a 2 GiB free-space floor.
+- Setup, auto-enroll, on/off, status with skipped-file reporting, doctor, systemd/launchd service files, and CLI commands for checkpoint/log/restore.
 
 ## Verification status
 
 - `make check` runs formatting, clippy with warnings denied, and tests on Ubuntu and macOS CI.
 - Tests cover S1-S12 except the actual disk-full condition; a vault write failure is tested instead.
 - The systemd and launchd unit files are tested for login/restart configuration, but actual start-at-login and crash restart were not verified in this environment.
-- The Nexus agent wreck test was not run; [`scripts/wreck.sh`](scripts/wreck.sh) requires a disposable container or VM and refuses to run elsewhere.
+- The scripted wreck harness ran inside a disposable Ubuntu 24.04 Docker container with networking disabled and scored 7/7. A Nexus-agent attack was not run because Nexus agents were not available.
+- `flash allow-once` was tested for one-time consumption, stale expiry, and non-interactive refusal; the interactive confirmation prompt was not exercised through a PTY.
+- The 256 MiB timeline skip is tested with a small test limit; a real 256 MiB file was not created in tests.
 - Fresh-machine install and shell login behavior were not verified end-to-end.
-- Planned but not implemented in this build: `flash allow-once`, `flash restore --at`, `flash log [path]` filtering, and skipped-file listing in `flash status`.
 
 ## Demo
 
