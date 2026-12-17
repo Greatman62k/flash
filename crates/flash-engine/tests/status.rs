@@ -78,7 +78,10 @@ fn watcher_writes_a_fresh_status() {
     let mut status = None;
     for _ in 0..100 {
         status = WatcherStatus::read(vault.root()).expect("read status");
-        if status.is_some() {
+        if status
+            .as_ref()
+            .is_some_and(|status| status.last_capture_ms.is_some())
+        {
             break;
         }
         thread::sleep(Duration::from_millis(20));
