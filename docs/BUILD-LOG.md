@@ -18,3 +18,4 @@
 | 2026-12-17 | T14: Status with protection lag | Codex |  | CI passed on Ubuntu and macOS; S11 tests pass; skipped-file listing not implemented or verified. |
 | 2026-12-17 | T15: Retention and free-space floor | Codex |  | CI passed on Ubuntu and macOS; S12 GC safety test passes; actual low-disk condition not verified, free-space check logic is in place. |
 | 2026-12-17 | T16: Wreck test | Codex |  | Not run: requires Nexus agents in a disposable container or VM. Added `scripts/wreck.sh` with a disposable-environment guard; recovery score not recorded. |
+| 2026-12-17 | T17: Benchmarks | Codex |  | Linux release measurements published in `docs/BENCH.md`; wrapper, change-save, idle CPU, and memory targets met; 50k-file checkpoint measured 935.8 ms vs 500 ms target; macOS performance not measured. |

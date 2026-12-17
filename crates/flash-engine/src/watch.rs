@@ -287,7 +287,13 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
         scan_only,
         watch_error,
     } = context;
-    let mut last_snapshot_ms = None;
+    let mut last_snapshot_ms = match vault.read_head() {
+        Ok(Some(id)) => vault
+            .read_snapshot(id)
+            .ok()
+            .map(|snapshot| snapshot.time_ms),
+        _ => None,
+    };
     let (mut last_check_ms, snapshot) = perform_save(
         &vault,
         &workspace,
