@@ -84,6 +84,9 @@ pub enum Error {
     #[error("no guarded command is available to undo; run a guarded Git command first")]
     NoGuardSnapshot,
 
+    #[error("the filesystem watcher has stopped; restart the daemon or run `flash doctor`")]
+    WatcherStopped,
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 

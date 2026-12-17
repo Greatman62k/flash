@@ -9,6 +9,7 @@ pub mod platform;
 pub mod restore;
 pub mod types;
 pub mod vault;
+pub mod watch;
 pub mod workspace;
 
 pub use checkpoint::{BuiltSnapshot, build_snapshot, checkpoint, commit_snapshot};
@@ -20,4 +21,5 @@ pub use restore::{
 };
 pub use types::{ObjectId, Snapshot, SnapshotKind};
 pub use vault::{EntryKind, ObjectKind, StatCache, Tree, TreeEntry, Vault, VaultLock};
+pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{ScanPolicy, ScannedEntry, capture_file, capture_symlink, scan_workspace};

@@ -1,0 +1,86 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use flash_engine::vault::Vault;
+use flash_engine::watch::{WatchConfig, WatcherHandle};
+use flash_engine::{HistoryEntry, history, restore_to_new_dir};
+use tempfile::tempdir;
+
+fn fast_config() -> WatchConfig {
+    WatchConfig {
+        debounce: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+        rescan_interval: Duration::from_millis(200),
+        fallback_scan_interval: Duration::from_millis(200),
+        ..WatchConfig::default()
+    }
+}
+
+fn wait_for_snapshots(vault: &Vault, minimum: usize) -> Vec<HistoryEntry> {
+    let start = Instant::now();
+    loop {
+        let entries = history(vault).unwrap_or_default();
+        if entries.len() >= minimum {
+            return entries;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!(
+                "timed out waiting for {minimum} snapshots; got {}",
+                entries.len()
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn s9_file_deleted_by_plain_script_is_recovered() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    let watcher = WatcherHandle::start(&vault, &workspace, fast_config()).expect("start watcher");
+    let initial = wait_for_snapshots(&vault, 1);
+    let initial_snapshot = initial.last().expect("initial snapshot").id;
+
+    fs::remove_file(workspace.join("keep.txt")).expect("delete file");
+    wait_for_snapshots(&vault, 2);
+    watcher.stop();
+
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, initial_snapshot, &restored).expect("restore initial snapshot");
+    assert_eq!(
+        fs::read(restored.join("keep.txt")).expect("read recovered file"),
+        b"keep"
+    );
+}
+
+#[test]
+fn s10_nested_file_and_rescan_are_captured() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    let watcher = WatcherHandle::start(&vault, &workspace, fast_config()).expect("start watcher");
+    wait_for_snapshots(&vault, 1);
+
+    fs::create_dir_all(workspace.join("a/b/c")).expect("create nested dirs");
+    fs::write(workspace.join("a/b/c/deep.txt"), b"deep").expect("write nested file");
+    watcher.request_rescan().expect("request rescan");
+    let entries = wait_for_snapshots(&vault, 2);
+    watcher.stop();
+
+    let latest = entries.first().expect("latest snapshot").id;
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, latest, &restored).expect("restore latest snapshot");
+    assert_eq!(
+        fs::read(restored.join("a/b/c/deep.txt")).expect("read nested file"),
+        b"deep"
+    );
+}

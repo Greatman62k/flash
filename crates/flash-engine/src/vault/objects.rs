@@ -37,7 +37,7 @@ impl ObjectKind {
 }
 
 /// A project vault rooted outside the workspace.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Vault {
     root: PathBuf,
     objects: PathBuf,

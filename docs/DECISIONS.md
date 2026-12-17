@@ -9,3 +9,5 @@
 - `tempfile` (dev): isolated per-test vault directories.
 - `anyhow` (CLI only): concise user-facing guard and command error context.
 - `directories`: platform data directory for `FLASH_HOME`.
+- `notify`: cross-platform filesystem events for the timeline watcher.
+- `notify` 9 exposes dropped-event rescans via `Event::need_rescan()` on Linux and macOS; the watcher treats them as a full rescan.
