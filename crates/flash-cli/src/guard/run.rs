@@ -1,15 +1,19 @@
 //! Git guard execution.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::guard::classify::{AliasMap, Decision, classify, global_options};
 use crate::project;
+
+const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
+const GIT_LOCK_POLL: Duration = Duration::from_millis(100);
 
 /// Run the Git guard role and return a process exit code.
 pub fn run(args: Vec<OsString>) -> u8 {
@@ -22,11 +26,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Err(error) => {
             eprintln!("flash: BLOCKED {}", command_text(git_args));
             eprintln!("  reason: {error}");
-            if is_low_disk(&error) {
-                eprintln!("  next:   free space, or run `flash allow-once`");
-            } else {
-                eprintln!("  next:   fix the problem and retry, or run `flash allow-once`");
-            }
+            eprintln!("  next:   {}", block_hint(&error));
             1
         }
     }
@@ -53,6 +53,8 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
     if project::is_disabled(&vault_path) {
         return exec_real_git(&real_git, git_args);
     }
+    let git_dir = git_dir_inside_project(&real_git, &globals, &root)?;
+    wait_for_git_locks(&git_dir)?;
     let vault = if vault_path.is_dir() {
         Vault::open(&vault_path).with_context(|| {
             format!(
@@ -169,6 +171,19 @@ fn exec_real_git(real_git: &Path, args: &[OsString]) -> Result<u8> {
         .unwrap_or(1))
 }
 
+fn block_hint(error: &anyhow::Error) -> &'static str {
+    if is_low_disk(error) {
+        "free space, or run `flash allow-once`"
+    } else if error
+        .chain()
+        .any(|cause| cause.to_string().contains("outside the project"))
+    {
+        "run inside the main repository; Flash does not guard linked worktrees"
+    } else {
+        "fix the problem and retry, or run `flash allow-once`"
+    }
+}
+
 fn is_low_disk(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(
@@ -176,6 +191,86 @@ fn is_low_disk(error: &anyhow::Error) -> bool {
             Some(flash_engine::Error::LowDiskSpace { .. })
         )
     })
+}
+
+fn git_dir_inside_project(real_git: &Path, globals: &[OsString], root: &Path) -> Result<PathBuf> {
+    let output = Command::new(real_git)
+        .args(globals)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .with_context(|| format!("run real Git at {}", real_git.display()))?;
+    if !output.status.success() {
+        bail!(
+            "cannot locate Git metadata for {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let git_dir =
+        path_from_bytes(trim_line_ending(&output.stdout)).context("decode Git metadata path")?;
+    let canonical_root = fs::canonicalize(root)
+        .with_context(|| format!("canonicalize project {}", root.display()))?;
+    let canonical_git = fs::canonicalize(&git_dir)
+        .with_context(|| format!("canonicalize Git metadata {}", git_dir.display()))?;
+    if !canonical_git.starts_with(canonical_root.join(".git")) {
+        bail!(
+            "Git metadata for {} lives outside the project at {}; Flash does not guard linked worktrees or submodules",
+            root.display(),
+            canonical_git.display()
+        );
+    }
+    Ok(canonical_git)
+}
+
+fn wait_for_git_locks(git_dir: &Path) -> Result<()> {
+    let deadline = Instant::now() + GIT_LOCK_WAIT;
+    loop {
+        match find_git_lock(git_dir)? {
+            None => return Ok(()),
+            Some(lock) if Instant::now() >= deadline => {
+                bail!(
+                    "Git lock file {} did not clear within 5 seconds; finish or remove the Git operation and retry",
+                    lock.display()
+                );
+            }
+            Some(_) => std::thread::sleep(GIT_LOCK_POLL),
+        }
+    }
+}
+
+fn find_git_lock(dir: &Path) -> Result<Option<PathBuf>> {
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("read Git metadata directory {}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read Git metadata directory {}", dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("stat {}", entry.path().display()))?;
+        if file_type.is_dir() {
+            if entry.file_name() == OsStr::new("objects") {
+                continue;
+            }
+            if let Some(lock) = find_git_lock(&entry.path())? {
+                return Ok(Some(lock));
+            }
+        } else if file_type.is_file() && ends_with_lock(&entry.file_name()) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn ends_with_lock(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    name.as_bytes().ends_with(b".lock")
+}
+
+#[cfg(not(unix))]
+fn ends_with_lock(name: &OsStr) -> bool {
+    name.to_string_lossy().ends_with(".lock")
 }
 
 fn command_text(args: &[OsString]) -> String {

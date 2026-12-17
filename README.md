@@ -56,8 +56,8 @@ Measured on Linux x86_64 with a release build; full details are in [`docs/BENCH.
 - Content-addressed vault with BLAKE3 blobs, canonical trees, snapshot chains, atomic HEAD, and project locking.
 - Stable capture with stat checks, retries, reflink-or-copy, and fsync before rename.
 - Filesystem watcher with debounce, periodic rescans, dropped-event rescans, skip policy, large-file exclusion, and status heartbeats.
-- Guarded Git wrapper that checkpoints before risky commands and passes safe commands through unchanged.
-- Restore with object verification before writing, temp-file renames, symlink safety, pre-restore snapshots, exact `.git` metadata handling, `--at` time selection, and path filters.
+- Guarded Git wrapper that checkpoints before risky commands and passes safe commands through unchanged; it waits up to 5 s for Git lock files and blocks linked worktrees or submodules whose `.git` lives outside the project.
+- Restore with object verification before writing, verified pre-restore snapshots, temp-file renames, symlink safety, exact `.git` metadata handling, `--at` time selection, and path filters.
 - `undo`, path-aware `log`, interactive `allow-once`, retention (7 days), garbage collection, and a 2 GiB free-space floor.
 - Setup, auto-enroll, on/off, status with skipped-file reporting, doctor, systemd/launchd service files, and CLI commands for checkpoint/log/restore.
 

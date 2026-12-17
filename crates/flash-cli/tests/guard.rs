@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use flash_cli::project::vault_path;
 use flash_engine::Vault;
@@ -185,4 +186,101 @@ fn s6_unstable_file_blocks_guarded_command() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("BLOCKED"));
     assert!(workspace.join("keep.txt").exists());
+}
+
+#[test]
+fn s6_git_lock_blocks_after_timeout() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
+    let (home, _git_path) = setup_home(&temp);
+    Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+    let lock = workspace.join(".git/index.lock");
+    fs::write(&lock, b"locked").expect("write lock");
+
+    let started = Instant::now();
+    let output = guarded_command(&home, &workspace)
+        .args(["clean", "-fdx"])
+        .output()
+        .expect("run guarded git");
+    let elapsed = started.elapsed();
+    let _ = fs::remove_file(&lock);
+
+    assert!(elapsed >= Duration::from_secs(5), "elapsed {elapsed:?}");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BLOCKED"), "{stderr}");
+    assert!(stderr.contains("Git lock file"), "{stderr}");
+    assert!(workspace.join("keep.txt").exists());
+}
+
+#[test]
+fn s6_git_lock_that_clears_is_waited_for() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
+    let (home, _git_path) = setup_home(&temp);
+    Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+    let lock = workspace.join(".git/index.lock");
+    fs::write(&lock, b"locked").expect("write lock");
+    let lock_path = lock.clone();
+    let clearer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        let _ = fs::remove_file(lock_path);
+    });
+
+    let started = Instant::now();
+    let output = guarded_command(&home, &workspace)
+        .args(["clean", "-fdx"])
+        .output()
+        .expect("run guarded git");
+    clearer.join().expect("join lock clearer");
+
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!workspace.join("keep.txt").exists());
+}
+
+#[test]
+fn s6_linked_worktree_is_blocked() {
+    let temp = tempdir().expect("temp dir");
+    let main = temp.path().join("main");
+    init_repo(&main);
+    fs::write(main.join("tracked.txt"), b"tracked").expect("write tracked");
+    assert!(git(&main, &["add", "-A"]).status.success());
+    assert!(git(&main, &["commit", "-m", "initial"]).status.success());
+    let worktree = temp.path().join("worktree");
+    let output = git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt",
+            worktree.to_str().expect("utf-8 worktree path"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(worktree.join("keep.txt"), b"keep").expect("write keep");
+    let (home, _git_path) = setup_home(&temp);
+
+    let output = guarded_command(&home, &worktree)
+        .args(["clean", "-fdx"])
+        .output()
+        .expect("run guarded git");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BLOCKED"), "{stderr}");
+    assert!(stderr.contains("outside the project"), "{stderr}");
+    assert!(worktree.join("keep.txt").exists());
 }

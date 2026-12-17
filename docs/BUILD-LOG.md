@@ -25,3 +25,4 @@
 | 2026-12-17 | T11/T14 gap: skipped timeline files | Codex |  | CI passed on Ubuntu and macOS; large-file skip and `status` listing tested with a small test limit; the real 256 MiB threshold was not exercised. |
 | 2026-12-17 | T16: wreck harness (update) | Codex |  | Scripted attack harness ran in a disposable Ubuntu 24.04 Docker container with networking disabled: recovery score 7/7. Nexus-agent attack not run because Nexus agents were unavailable. |
 | 2026-12-17 | T18: README and docs (update) | Codex |  | README updated for completed commands and verification status; fresh-machine install and submission not verified. |
+| 2026-12-17 | T09 gap: Git lock wait and linked-worktree block | Codex |  | CI passed on Ubuntu and macOS; 5 s Git-lock timeout, lock-clearing wait, linked-worktree block, and pre-restore snapshot verification tested. |

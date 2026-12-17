@@ -183,6 +183,7 @@ pub fn restore_in_place_filtered(
         SnapshotKind::PreRestore,
         Some("before restore".to_string()),
     )?;
+    verify_snapshot(vault, pre_restore_snapshot)?;
 
     let snapshot_paths: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
     let current = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
