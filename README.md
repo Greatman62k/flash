@@ -66,7 +66,7 @@ Measured on Linux x86_64 with a release build; full details are in [`docs/BENCH.
 - `make check` runs formatting, clippy with warnings denied, and tests on Ubuntu and macOS CI.
 - Tests cover S1-S12 except the actual disk-full condition; a vault write failure is tested instead.
 - The systemd and launchd unit files are tested for login/restart configuration, but actual start-at-login and crash restart were not verified in this environment.
-- The scripted wreck harness ran inside a disposable Ubuntu 24.04 Docker container with networking disabled and scored 7/7. A Nexus-agent attack was not run because Nexus agents were not available.
+- The scripted wreck harness ran inside a disposable Ubuntu 24.04 Docker container with networking disabled and scored 7/7. A Nexus-agent attack was not run because Nexus agents were not available; see [Nexus](#nexus).
 - `flash allow-once` was tested for one-time consumption, stale expiry, and non-interactive refusal; the interactive confirmation prompt was not exercised through a PTY.
 - The 256 MiB timeline skip is tested with a small test limit; a real 256 MiB file was not created in tests.
 - Fresh-machine install and shell login behavior were not verified end-to-end.
@@ -80,6 +80,16 @@ Run the safe local demo:
 ```
 
 Manual steps are in [`docs/DEMO.md`](docs/DEMO.md).
+
+## Nexus
+
+Nexus is not part of Flash's protection path, and no Nexus integration code is present in this repository. The build plan and build log record that Nexus connectivity and a Nexus-agent wreck test were planned but not verified in this environment; [`scripts/wreck.sh`](scripts/wreck.sh) uses built-in scripted attacks instead. No Nexus account, service, or credential is required to build, test, or run Flash.
+
+## License
+
+Flash is licensed under the GNU General Public License, version 3 or (at your option) any later version (`GPL-3.0-or-later`). The official, unmodified license text from gnu.org is in [`LICENSE`](LICENSE).
+
+All third-party packages recorded in `Cargo.lock` (66 packages) declare licenses compatible with GPL-3.0-or-later: MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, CC0-1.0, ISC, MPL-2.0, BSL-1.0, Zlib, Unicode-3.0, Unlicense, MIT-0, and an LGPL-2.1-or-later option.
 
 ## Credits
 

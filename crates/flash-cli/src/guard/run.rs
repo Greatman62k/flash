@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::guard::classify::{AliasMap, Decision, classify, global_options};
+use crate::guard::classify::{AliasMap, Decision, classify, command_line_aliases, global_options};
 use crate::project;
 
 const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -37,10 +37,11 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
     let real_git = read_real_git(&home)?;
     let globals = global_options(git_args);
     let root = find_project_root(&real_git, &globals)?;
-    let aliases = match &root {
+    let mut aliases = match &root {
         Some(root) => load_aliases(&real_git, root)?,
         None => AliasMap::new(),
     };
+    aliases.extend(command_line_aliases(git_args));
     let classification = classify(git_args, &aliases);
     if classification.decision == Decision::Allow {
         return exec_real_git(&real_git, git_args);
@@ -155,7 +156,7 @@ fn load_aliases(real_git: &Path, root: &Path) -> Result<AliasMap> {
             .split_whitespace()
             .map(OsString::from)
             .collect::<Vec<_>>();
-        aliases.insert(OsString::from(name), expansion);
+        aliases.insert(OsString::from(name.to_ascii_lowercase()), expansion);
     }
     Ok(aliases)
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 
-use flash_cli::guard::classify::{AliasMap, Decision, classify};
+use flash_cli::guard::classify::{AliasMap, Decision, classify, command_line_aliases};
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
@@ -149,4 +149,80 @@ fn aliases_are_resolved_and_shell_aliases_are_guarded() {
         Decision::Allow
     );
     assert_eq!(classify(&args(&["a"]), &aliases).decision, Decision::Guard);
+}
+
+#[test]
+fn aliases_never_override_builtin_commands() {
+    let mut aliases = AliasMap::new();
+    aliases.insert(OsString::from("reset"), args(&["status"]));
+    aliases.insert(OsString::from("status"), args(&["reset"]));
+    aliases.insert(OsString::from("checkout"), args(&["status"]));
+
+    assert_eq!(
+        classify(&args(&["reset", "--hard"]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify(&args(&["checkout", "--", "."]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify(&args(&["status"]), &aliases).decision,
+        Decision::Allow
+    );
+}
+
+#[test]
+fn alias_names_match_regardless_of_case() {
+    let mut aliases = AliasMap::new();
+    aliases.insert(OsString::from("co"), args(&["checkout"]));
+    aliases.insert(OsString::from("Wipe"), args(&["!rm -rf ."]));
+
+    assert_eq!(
+        classify(&args(&["CO", "--", "."]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify(&args(&["wipe"]), &aliases).decision,
+        Decision::Guard
+    );
+
+    let mut upper_key = AliasMap::new();
+    upper_key.insert(OsString::from("CO"), args(&["checkout"]));
+    assert_eq!(
+        classify(&args(&["co", "--", "."]), &upper_key).decision,
+        Decision::Guard
+    );
+}
+
+#[test]
+fn command_line_aliases_are_detected_and_resolved() {
+    let cases: &[&[&str]] = &[
+        &["-c", "alias.co=checkout", "co", "--", "."],
+        &["-c", "alias.Co=checkout", "CO", "--", "."],
+        &["-c", "alias.wipe=!rm -rf .", "wipe"],
+        &["-c", "alias.co=reset", "CO", "--hard"],
+        &[
+            "-c",
+            "alias.co=checkout",
+            "-c",
+            "alias.st=status",
+            "co",
+            "--",
+            ".",
+        ],
+    ];
+    for case in cases {
+        let args = args(case);
+        let aliases = command_line_aliases(&args);
+        assert_eq!(
+            classify(&args, &aliases).decision,
+            Decision::Guard,
+            "{case:?}"
+        );
+    }
+
+    let builtin = args(&["-c", "alias.reset=status", "reset", "--hard"]);
+    let aliases = command_line_aliases(&builtin);
+    assert_eq!(classify(&builtin, &aliases).decision, Decision::Guard);
 }

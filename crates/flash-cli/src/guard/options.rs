@@ -89,3 +89,30 @@ fn parse_option(
     parsed.positionals.push(arg.clone());
     1
 }
+
+pub(super) fn is_global_value_option(arg: &OsStr) -> bool {
+    matches!(
+        arg.to_str(),
+        Some(
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--config-env"
+                | "--super-prefix"
+                | "--attr-source"
+        )
+    )
+}
+
+pub(super) fn is_global_attached_option(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    (bytes.starts_with(b"-C") || bytes.starts_with(b"-c")) && bytes.len() > 2
+        || bytes.starts_with(b"--git-dir=")
+        || bytes.starts_with(b"--work-tree=")
+        || bytes.starts_with(b"--namespace=")
+        || bytes.starts_with(b"--config-env=")
+        || bytes.starts_with(b"--super-prefix=")
+        || bytes.starts_with(b"--attr-source=")
+        || bytes.starts_with(b"--exec-path=")
+}

@@ -1,12 +1,11 @@
 //! Classify a Git invocation as safe or guarded.
 
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 
-use super::options::parse_args;
+use super::aliases::{is_reserved_command, lookup_alias};
+use super::options::{is_global_attached_option, is_global_value_option, parse_args};
 
-/// Git aliases mapped to their expansion tokens.
-pub type AliasMap = HashMap<OsString, Vec<OsString>>;
+pub use super::aliases::{AliasMap, command_line_aliases};
 
 /// Whether a Git invocation can run or must be guarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +52,11 @@ fn classify_with_depth(args: &[OsString], aliases: &AliasMap, depth: usize) -> C
         return Classification::allow("no Git subcommand");
     };
 
-    if let Some(expansion) = aliases.get(subcommand) {
+    if subcommand.to_str().is_some_and(is_reserved_command) {
+        return classify_subcommand(subcommand, rest);
+    }
+
+    if let Some(expansion) = lookup_alias(aliases, subcommand) {
         if expansion
             .first()
             .and_then(|arg| arg.to_str())
@@ -130,33 +133,6 @@ fn split_command(args: &[OsString]) -> Option<(&OsStr, &[OsString])> {
         return Some((arg.as_os_str(), &args[index + 1..]));
     }
     None
-}
-
-fn is_global_value_option(arg: &OsStr) -> bool {
-    matches!(
-        arg.to_str(),
-        Some(
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--config-env"
-                | "--super-prefix"
-                | "--attr-source"
-        )
-    )
-}
-
-fn is_global_attached_option(arg: &OsStr) -> bool {
-    let bytes = arg.as_encoded_bytes();
-    (bytes.starts_with(b"-C") || bytes.starts_with(b"-c")) && bytes.len() > 2
-        || bytes.starts_with(b"--git-dir=")
-        || bytes.starts_with(b"--work-tree=")
-        || bytes.starts_with(b"--namespace=")
-        || bytes.starts_with(b"--config-env=")
-        || bytes.starts_with(b"--super-prefix=")
-        || bytes.starts_with(b"--attr-source=")
-        || bytes.starts_with(b"--exec-path=")
 }
 
 fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification {
