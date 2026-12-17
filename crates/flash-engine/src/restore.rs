@@ -13,8 +13,8 @@ use crate::vault::{EntryKind, ObjectKind, Tree, Vault};
 use crate::workspace::{PathFilter, ScanPolicy, scan_workspace};
 
 use fs::{
-    io_error, name_to_path, path_to_bytes, prepare_new_target, remove_workspace_entry,
-    should_remove_extra, write_snapshot_file,
+    apply_directory_modes, io_error, name_to_path, path_to_bytes, prepare_new_target,
+    remove_workspace_entry, should_remove_extra, write_snapshot_file,
 };
 
 /// A change that a restore would make.
@@ -47,9 +47,10 @@ pub struct RestoreReport {
 }
 
 pub(super) struct SnapshotFile {
-    path: PathBuf,
-    kind: EntryKind,
-    id: ObjectId,
+    pub(super) path: PathBuf,
+    pub(super) kind: EntryKind,
+    pub(super) id: ObjectId,
+    pub(super) mode: u32,
 }
 
 /// Verify every object needed by a snapshot without writing anything.
@@ -88,14 +89,18 @@ pub fn preview_restore_filtered(
     let mut files = Vec::new();
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
-    let current = current_files(workspace)?;
+    let current = current_entries(workspace)?;
     let snapshot_paths: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
 
     let mut changes = Vec::new();
     for file in &files {
         let action = match current.get(&file.path) {
             None => Some(RestoreAction::Add),
-            Some((kind, id)) if *kind == file.kind && *id == file.id => None,
+            Some((kind, id, mode))
+                if *kind == file.kind && *id == file.id && *mode == file.mode =>
+            {
+                None
+            }
             Some(_) => Some(RestoreAction::Modify),
         };
         if let Some(action) = action {
@@ -106,8 +111,9 @@ pub fn preview_restore_filtered(
         }
     }
     if exact {
-        for path in current.keys() {
-            if !snapshot_paths.contains(path)
+        for (path, (kind, _, _)) in &current {
+            if *kind != EntryKind::Directory
+                && !snapshot_paths.contains(path)
                 && filter.matches(path)
                 && should_remove_extra(path, true)
             {
@@ -134,16 +140,19 @@ pub fn restore_to_new_dir_filtered(
     target: &Path,
     paths: &[PathBuf],
 ) -> Result<()> {
+    let _pin = vault.pin_snapshot(snapshot_id)?;
     let filter = PathFilter::new(paths)?;
     let snapshot = vault.read_snapshot(snapshot_id)?;
     let mut files = Vec::new();
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
-    prepare_new_target(target)?;
+    let target = prepare_new_target(target)?;
 
     for file in &files {
-        write_snapshot_file(vault, target, file)?;
+        write_snapshot_file(vault, &target, file)?;
     }
+    let references: Vec<&SnapshotFile> = files.iter().collect();
+    apply_directory_modes(&target, &references)?;
     Ok(())
 }
 
@@ -171,6 +180,7 @@ pub fn restore_in_place_filtered(
     exact: bool,
     paths: &[PathBuf],
 ) -> Result<RestoreReport> {
+    let _pin = vault.pin_snapshot(snapshot_id)?;
     let filter = PathFilter::new(paths)?;
     let snapshot = vault.read_snapshot(snapshot_id)?;
     let mut files = Vec::new();
@@ -185,10 +195,33 @@ pub fn restore_in_place_filtered(
     )?;
     verify_snapshot(vault, pre_restore_snapshot)?;
 
+    match apply_in_place(vault, workspace, &files, exact, &filter) {
+        Ok((restored, removed)) => Ok(RestoreReport {
+            pre_restore_snapshot,
+            restored,
+            removed,
+        }),
+        Err(error) => Err(Error::RestoreFailed {
+            pre_restore_snapshot,
+            reason: error.to_string(),
+        }),
+    }
+}
+
+fn apply_in_place(
+    vault: &Vault,
+    workspace: &Path,
+    files: &[SnapshotFile],
+    exact: bool,
+    filter: &PathFilter,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let snapshot_paths: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
     let current = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
     let mut removed = Vec::new();
     for entry in current {
+        if entry.kind() == EntryKind::Directory {
+            continue;
+        }
         let path = entry.relative_path().to_path_buf();
         if !snapshot_paths.contains(&path)
             && filter.matches(&path)
@@ -200,15 +233,13 @@ pub fn restore_in_place_filtered(
     }
 
     let mut restored = Vec::new();
-    for file in &files {
+    for file in files {
         write_snapshot_file(vault, workspace, file)?;
         restored.push(file.path.clone());
     }
-    Ok(RestoreReport {
-        pre_restore_snapshot,
-        restored,
-        removed,
-    })
+    let references: Vec<&SnapshotFile> = files.iter().collect();
+    apply_directory_modes(workspace, &references)?;
+    Ok((restored, removed))
 }
 
 fn ensure_matches(
@@ -236,13 +267,25 @@ fn collect_files(
     for entry in tree.entries() {
         let path = prefix.join(name_to_path(entry.name())?);
         match entry.kind() {
-            EntryKind::Directory => collect_files(vault, entry.id(), &path, filter, files)?,
+            EntryKind::Directory => {
+                let before = files.len();
+                collect_files(vault, entry.id(), &path, filter, files)?;
+                if filter.matches(&path) || files.len() > before {
+                    files.push(SnapshotFile {
+                        path: path.clone(),
+                        kind: EntryKind::Directory,
+                        id: ObjectId::from_bytes([0; 32]),
+                        mode: entry.mode(),
+                    });
+                }
+            }
             kind if filter.matches(&path) => {
                 vault.verify_object(ObjectKind::Blob, entry.id())?;
                 files.push(SnapshotFile {
                     path,
                     kind,
                     id: entry.id(),
+                    mode: entry.mode(),
                 });
             }
             _ => {}
@@ -251,7 +294,7 @@ fn collect_files(
     Ok(())
 }
 
-fn current_files(workspace: &Path) -> Result<HashMap<PathBuf, (EntryKind, ObjectId)>> {
+fn current_entries(workspace: &Path) -> Result<HashMap<PathBuf, (EntryKind, ObjectId, u32)>> {
     let mut files = HashMap::new();
     for entry in scan_workspace(workspace, &ScanPolicy::checkpoint())? {
         let id = match entry.kind() {
@@ -261,9 +304,12 @@ fn current_files(workspace: &Path) -> Result<HashMap<PathBuf, (EntryKind, Object
                     .map_err(|error| io_error("read symlink", entry.absolute_path(), error))?;
                 ObjectId::from_content(&path_to_bytes(&target))
             }
-            EntryKind::Directory => continue,
+            EntryKind::Directory => ObjectId::from_bytes([0; 32]),
         };
-        files.insert(entry.relative_path().to_path_buf(), (entry.kind(), id));
+        files.insert(
+            entry.relative_path().to_path_buf(),
+            (entry.kind(), id, entry.mode()),
+        );
     }
     Ok(files)
 }

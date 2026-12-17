@@ -41,10 +41,8 @@ fn status_lists_skipped_timeline_files() {
         pid: 1,
         updated_ms: now,
         last_check_ms: now,
-        last_snapshot_ms: None,
-        error: None,
-        watch_error: None,
         skipped_files: vec![std::path::PathBuf::from("big.bin")],
+        ..WatcherStatus::default()
     };
     status.write(&vault_root).expect("write status");
 
@@ -61,6 +59,98 @@ fn status_lists_skipped_timeline_files() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("flash: protected"), "{stdout}");
+    assert!(stdout.contains("last check age:"), "{stdout}");
     assert!(stdout.contains("skipped files: 1"), "{stdout}");
     assert!(stdout.contains("big.bin"), "{stdout}");
+}
+
+#[test]
+fn status_prints_capture_lag_when_changes_are_pending() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    Vault::create(&vault_root).expect("create vault");
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis(),
+    )
+    .expect("millis fit u64");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: now,
+        last_check_ms: now,
+        pending: true,
+        oldest_pending_ms: Some(now.saturating_sub(1_500)),
+        ..WatcherStatus::default()
+    };
+    status.write(&vault_root).expect("write status");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .arg("status")
+        .output()
+        .expect("run status");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("capture lag: 1.5s (pending)"), "{stdout}");
+}
+
+#[test]
+fn status_reports_watcher_degradation_and_errors() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    Vault::create(&vault_root).expect("create vault");
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis(),
+    )
+    .expect("millis fit u64");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: now,
+        last_check_ms: now,
+        degraded: true,
+        reconciling: true,
+        event_error: Some("backend event queue failed".to_string()),
+        error: Some("save failed".to_string()),
+        ..WatcherStatus::default()
+    };
+    status.write(&vault_root).expect("write status");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .arg("status")
+        .output()
+        .expect("run status");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("flash: not protected"), "{stdout}");
+    assert!(
+        stdout.contains("watcher degraded and reconciling"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("last watcher error: backend event queue failed"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("last save error: save failed"), "{stdout}");
 }

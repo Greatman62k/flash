@@ -27,7 +27,11 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
     let latest_guard = entries
         .iter()
         .position(|entry| entry.snapshot.kind == SnapshotKind::Guard);
+    let pinned = vault.pinned_snapshots()?;
     let mut kept = HashSet::new();
+    for id in &pinned {
+        kept.insert(*id);
+    }
     for (index, entry) in entries.iter().enumerate() {
         let recent = entry.snapshot.time_ms.saturating_add(retention_ms) >= now_ms;
         let latest = index == 0;
@@ -44,6 +48,14 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
         }
         marked.insert((ObjectKind::Snapshot, entry.id));
         mark_tree(vault, entry.snapshot.root, &mut marked)?;
+    }
+    for id in &pinned {
+        if entries.iter().any(|entry| entry.id == *id) {
+            continue;
+        }
+        let snapshot = vault.read_snapshot(*id)?;
+        marked.insert((ObjectKind::Snapshot, *id));
+        mark_tree(vault, snapshot.root, &mut marked)?;
     }
     let removed_objects = remove_unmarked(vault, &marked)?;
     Ok(GcReport {

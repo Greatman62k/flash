@@ -54,6 +54,10 @@ fn guarded_commands_are_guarded() {
         &["worktree", "remove", "--force", "../wt"],
         &["submodule", "update"],
         &["submodule", "deinit"],
+        &["submodule", "foreach", "true"],
+        &["submodule--helper", "update"],
+        &["checkout--worker"],
+        &["difftool"],
         &["branch", "-C", "old", "new"],
         &["sparse-checkout"],
         &["sparse-checkout", "set", "src"],
@@ -86,6 +90,12 @@ fn guarded_commands_are_guarded() {
         &["notes", "prune"],
         &["replace", "abc", "def"],
         &["replace", "-l"],
+        &["fast-import"],
+        &["for-each-repo", "--config=flash.repos", "status"],
+        &["hook", "run", "pre-commit"],
+        &["merge-index", "-a"],
+        &["merge-recursive", "HEAD", "main"],
+        &["merge-ours", "HEAD"],
         &["commit", "--am"],
         &["branch", "--del", "old"],
         &["branch", "--for", "old", "new"],
@@ -312,4 +322,20 @@ fn worktree_remove_target_is_extracted_after_alias_resolution() {
         worktree_remove_target(&args(&["wt-rm", "../wt"]), &aliases),
         Some(OsString::from("../wt"))
     );
+}
+
+#[test]
+fn unknown_and_external_subcommands_are_guarded() {
+    assert_eq!(classify_args(&["custom-helper"]), Decision::Guard);
+    assert_eq!(classify_args(&["mutate"]), Decision::Guard);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_subcommands_are_guarded() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let args = vec![OsString::from_vec(vec![b'f', 0xff])];
+    assert_eq!(classify(&args, &AliasMap::new()).decision, Decision::Guard);
 }

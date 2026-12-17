@@ -1,4 +1,7 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{Context, Result};
+use flash_engine::{Vault, project_status};
 
 use crate::output::{Printer, error_line};
 use crate::project;
@@ -47,7 +50,7 @@ fn run_doctor() -> Result<Vec<String>> {
     }
 
     if let Ok(current) = std::env::current_dir()
-        && let Ok(workspace) = project::find_workspace(&current)
+        && let Ok(workspace) = project::find_workspace_from_vault(&flash_home, &current)
     {
         let vault_root = project::vault_path(&flash_home, &workspace)?;
         if !vault_root.is_dir() {
@@ -60,7 +63,33 @@ fn run_doctor() -> Result<Vec<String>> {
                 "protection is off for {}; run `flash on`",
                 workspace.display()
             ));
+        } else {
+            match Vault::open(&vault_root) {
+                Ok(vault) => match project_status(&vault, current_ms(), 5_000) {
+                    Ok(status) if !status.protected => problems.push(format!(
+                        "project {} is not protected: {}",
+                        workspace.display(),
+                        status.reason.as_deref().unwrap_or("unknown")
+                    )),
+                    Ok(_) => {}
+                    Err(error) => problems.push(format!(
+                        "cannot read protection status for {}: {error}",
+                        workspace.display()
+                    )),
+                },
+                Err(error) => problems.push(format!(
+                    "cannot open vault for {}: {error}",
+                    workspace.display()
+                )),
+            }
         }
     }
     Ok(problems)
+}
+
+fn current_ms() -> u64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
 }

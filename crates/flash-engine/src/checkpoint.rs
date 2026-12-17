@@ -1,6 +1,7 @@
 //! Checkpoint construction and commit.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -8,7 +9,9 @@ use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
-use crate::workspace::{ScanPolicy, capture_file, capture_symlink, scan_workspace_report};
+use crate::workspace::{
+    ScanPolicy, ScanReport, ScannedEntry, capture_file, capture_symlink, scan_workspace_report,
+};
 
 /// A snapshot built and stored but not yet made HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,23 +66,34 @@ pub fn build_snapshot_report(
     };
 
     let scan = scan_workspace_report(workspace, policy)?;
-    let mut root = Node::Directory(BTreeMap::new());
-    for entry in scan.entries {
-        let id = match entry.kind() {
-            EntryKind::File | EntryKind::ExecutableFile => {
-                capture_file(vault, entry.absolute_path(), &mut cache)?
-            }
-            EntryKind::Symlink => capture_symlink(vault, entry.absolute_path())?,
-            EntryKind::Directory => continue,
+    let mut root = Node::Directory {
+        children: BTreeMap::new(),
+        mode: 0o755,
+    };
+    for entry in &scan.entries {
+        let (kind, id) = match entry.kind() {
+            EntryKind::Directory => (EntryKind::Directory, ObjectId::from_bytes([0; 32])),
+            EntryKind::File | EntryKind::ExecutableFile => (
+                entry.kind(),
+                capture_file(vault, entry.absolute_path(), &mut cache)?,
+            ),
+            EntryKind::Symlink => (
+                EntryKind::Symlink,
+                capture_symlink(vault, entry.absolute_path())?,
+            ),
         };
         insert_node(
             &mut root,
             &path_components(entry.relative_path())?,
-            entry.kind(),
+            kind,
+            entry.mode(),
             id,
             entry.relative_path(),
         )?;
     }
+
+    let after = scan_workspace_report(workspace, policy)?;
+    ensure_unchanged(&scan, &after)?;
 
     let root_tree = write_tree(vault, &root)?;
     let snapshot = Snapshot {
@@ -106,14 +120,22 @@ pub fn commit_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
 }
 
 enum Node {
-    Directory(BTreeMap<Vec<u8>, Node>),
-    File { kind: EntryKind, id: ObjectId },
+    Directory {
+        children: BTreeMap<Vec<u8>, Node>,
+        mode: u32,
+    },
+    File {
+        kind: EntryKind,
+        mode: u32,
+        id: ObjectId,
+    },
 }
 
 fn insert_node(
     node: &mut Node,
     components: &[Vec<u8>],
     kind: EntryKind,
+    mode: u32,
     id: ObjectId,
     path: &Path,
 ) -> Result<()> {
@@ -123,30 +145,60 @@ fn insert_node(
             reason: "empty relative path",
         });
     };
-    let Node::Directory(children) = node else {
+    let Node::Directory { children, .. } = node else {
         return Err(Error::InvalidWorkspace {
             path: path.to_path_buf(),
             reason: "path collides with a file",
         });
     };
     if rest.is_empty() {
+        if kind == EntryKind::Directory {
+            match children.get_mut(first) {
+                Some(Node::Directory {
+                    mode: existing_mode,
+                    ..
+                }) => {
+                    *existing_mode = mode;
+                    return Ok(());
+                }
+                Some(_) => {
+                    return Err(Error::InvalidWorkspace {
+                        path: path.to_path_buf(),
+                        reason: "path collides with a file",
+                    });
+                }
+                None => {
+                    children.insert(
+                        first.clone(),
+                        Node::Directory {
+                            children: BTreeMap::new(),
+                            mode,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+        }
         if children.contains_key(first) {
             return Err(Error::InvalidWorkspace {
                 path: path.to_path_buf(),
                 reason: "duplicate workspace path",
             });
         }
-        children.insert(first.clone(), Node::File { kind, id });
+        children.insert(first.clone(), Node::File { kind, mode, id });
         return Ok(());
     }
     let child = children
         .entry(first.clone())
-        .or_insert_with(|| Node::Directory(BTreeMap::new()));
-    insert_node(child, rest, kind, id, path)
+        .or_insert_with(|| Node::Directory {
+            children: BTreeMap::new(),
+            mode: 0o755,
+        });
+    insert_node(child, rest, kind, mode, id, path)
 }
 
 fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
-    let Node::Directory(children) = node else {
+    let Node::Directory { children, .. } = node else {
         return Err(Error::InvalidWorkspace {
             path: PathBuf::from("."),
             reason: "root is not a directory",
@@ -155,17 +207,73 @@ fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
     let mut entries = Vec::with_capacity(children.len());
     for (name, child) in children {
         match child {
-            Node::Directory(_) => {
+            Node::Directory { mode, .. } => {
                 let id = write_tree(vault, child)?;
-                entries.push(TreeEntry::new(name.clone(), EntryKind::Directory, id));
+                entries.push(TreeEntry::with_mode(
+                    name.clone(),
+                    EntryKind::Directory,
+                    *mode,
+                    id,
+                ));
             }
-            Node::File { kind, id } => {
-                entries.push(TreeEntry::new(name.clone(), *kind, *id));
+            Node::File { kind, mode, id } => {
+                entries.push(TreeEntry::with_mode(name.clone(), *kind, *mode, *id));
             }
         }
     }
     let tree = Tree::new(entries)?;
     vault.put_tree(&tree)
+}
+
+fn ensure_unchanged(before: &ScanReport, after: &ScanReport) -> Result<()> {
+    if before.entries.len() != after.entries.len()
+        || before.skipped_large_files != after.skipped_large_files
+    {
+        return Err(Error::WorkspaceChanged {
+            path: first_difference(before, after),
+        });
+    }
+    for (left, right) in before.entries.iter().zip(&after.entries) {
+        if left.relative_path() != right.relative_path()
+            || left.kind() != right.kind()
+            || left.mode() != right.mode()
+            || left.fingerprint() != right.fingerprint()
+            || !symlink_targets_equal(left, right)
+        {
+            return Err(Error::WorkspaceChanged {
+                path: left.relative_path().to_path_buf(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn first_difference(before: &ScanReport, after: &ScanReport) -> PathBuf {
+    for (left, right) in before.entries.iter().zip(&after.entries) {
+        if left.relative_path() != right.relative_path() {
+            return left.relative_path().to_path_buf();
+        }
+    }
+    before
+        .entries
+        .get(after.entries.len())
+        .or_else(|| after.entries.get(before.entries.len()))
+        .map(|entry| entry.relative_path().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn symlink_targets_equal(left: &ScannedEntry, right: &ScannedEntry) -> bool {
+    if left.kind() != EntryKind::Symlink {
+        return true;
+    }
+    match (
+        fs::read_link(left.absolute_path()),
+        fs::read_link(right.absolute_path()),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
 }
 
 fn path_components(path: &Path) -> Result<Vec<Vec<u8>>> {
@@ -210,4 +318,29 @@ fn ensure_free_space(path: &Path) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn ensure_unchanged_rejects_changes_between_scan_passes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("a.txt"), b"a").expect("write a");
+        fs::write(workspace.join("b.txt"), b"b").expect("write b");
+        let policy = ScanPolicy::checkpoint();
+        let before = scan_workspace_report(&workspace, &policy).expect("first scan");
+        fs::write(workspace.join("a.txt"), b"a changed").expect("change a");
+        fs::write(workspace.join("b.txt"), b"b changed").expect("change b");
+        let after = scan_workspace_report(&workspace, &policy).expect("second scan");
+        assert!(matches!(
+            ensure_unchanged(&before, &after),
+            Err(Error::WorkspaceChanged { .. })
+        ));
+    }
 }

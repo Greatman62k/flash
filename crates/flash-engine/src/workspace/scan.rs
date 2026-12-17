@@ -4,12 +4,15 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::vault::EntryKind;
+use crate::vault::cache::FileFingerprint;
 
 /// Policy for walking a workspace.
 #[derive(Debug, Clone, Default)]
 pub struct ScanPolicy {
     /// Directory names skipped during the walk.
     pub skip_directories: Vec<OsString>,
+    /// Files tracked by Git. Inside a skipped directory only these files are kept.
+    pub tracked_files: Vec<PathBuf>,
     /// Skip Git lock files under `.git`.
     pub skip_git_locks: bool,
     /// Skip regular files larger than this many bytes.
@@ -17,10 +20,11 @@ pub struct ScanPolicy {
 }
 
 impl ScanPolicy {
-    /// Policy for a checkpoint: include ignored folders and `.git`, skip locks.
+    /// Policy for a Guard checkpoint: include ignored folders and `.git`, skip locks.
     pub fn checkpoint() -> Self {
         Self {
             skip_directories: Vec::new(),
+            tracked_files: Vec::new(),
             skip_git_locks: true,
             max_file_bytes: None,
         }
@@ -33,6 +37,8 @@ pub struct ScannedEntry {
     relative_path: PathBuf,
     absolute_path: PathBuf,
     kind: EntryKind,
+    mode: u32,
+    fingerprint: FileFingerprint,
 }
 
 impl ScannedEntry {
@@ -49,6 +55,16 @@ impl ScannedEntry {
     /// Kind used when writing a tree entry.
     pub fn kind(&self) -> EntryKind {
         self.kind
+    }
+
+    /// Unix permission mode captured from the workspace.
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    /// Identity used by the workspace consistency check.
+    pub(crate) fn fingerprint(&self) -> FileFingerprint {
+        self.fingerprint
     }
 }
 
@@ -67,7 +83,7 @@ pub fn scan_workspace(root: &Path, policy: &ScanPolicy) -> Result<Vec<ScannedEnt
 /// Walk a workspace and report files skipped by the size policy.
 pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanReport> {
     let mut report = ScanReport::default();
-    scan_dir(root, Path::new(""), policy, &mut report)?;
+    scan_dir(root, Path::new(""), policy, &mut report, false)?;
     report
         .entries
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -80,6 +96,7 @@ fn scan_dir(
     relative: &Path,
     policy: &ScanPolicy,
     report: &mut ScanReport,
+    inside_skipped: bool,
 ) -> Result<()> {
     let dir = root.join(relative);
     let read_dir = fs::read_dir(&dir).map_err(|error| io_error("read directory", &dir, error))?;
@@ -91,13 +108,25 @@ fn scan_dir(
         let absolute = root.join(&child_relative);
         let metadata =
             fs::symlink_metadata(&absolute).map_err(|error| io_error("stat", &absolute, error))?;
+        let fingerprint = FileFingerprint::from_metadata(&metadata);
 
         if metadata.file_type().is_dir() {
-            if policy.skip_directories.iter().any(|skip| skip == &name) {
+            let dir_is_skipped = inside_skipped || is_skip_directory(&name, policy);
+            if dir_is_skipped && !has_tracked_under(&child_relative, policy) {
                 continue;
             }
-            scan_dir(root, &child_relative, policy, report)?;
+            report.entries.push(ScannedEntry {
+                relative_path: child_relative.clone(),
+                absolute_path: absolute.clone(),
+                kind: EntryKind::Directory,
+                mode: metadata_mode(&metadata, EntryKind::Directory),
+                fingerprint,
+            });
+            scan_dir(root, &child_relative, policy, report, dir_is_skipped)?;
         } else if metadata.file_type().is_file() {
+            if inside_skipped && !is_tracked(&child_relative, policy) {
+                continue;
+            }
             if policy.skip_git_locks && is_git_lock(&child_relative) {
                 continue;
             }
@@ -117,17 +146,42 @@ fn scan_dir(
                 relative_path: child_relative,
                 absolute_path: absolute,
                 kind,
+                mode: metadata_mode(&metadata, kind),
+                fingerprint,
             });
         } else if metadata.file_type().is_symlink() {
+            if inside_skipped && !is_tracked(&child_relative, policy) {
+                continue;
+            }
             report.entries.push(ScannedEntry {
                 relative_path: child_relative,
                 absolute_path: absolute,
                 kind: EntryKind::Symlink,
+                mode: metadata_mode(&metadata, EntryKind::Symlink),
+                fingerprint,
             });
         }
     }
 
     Ok(())
+}
+
+fn is_skip_directory(name: &OsStr, policy: &ScanPolicy) -> bool {
+    policy.skip_directories.iter().any(|skip| skip == name)
+}
+
+fn has_tracked_under(relative: &Path, policy: &ScanPolicy) -> bool {
+    policy
+        .tracked_files
+        .iter()
+        .any(|tracked| tracked.starts_with(relative))
+}
+
+fn is_tracked(relative: &Path, policy: &ScanPolicy) -> bool {
+    policy
+        .tracked_files
+        .iter()
+        .any(|tracked| tracked == relative)
 }
 
 fn is_git_lock(relative: &Path) -> bool {
@@ -161,6 +215,19 @@ fn is_executable(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(unix)]
+fn metadata_mode(metadata: &fs::Metadata, kind: EntryKind) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = kind;
+    metadata.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn metadata_mode(_metadata: &fs::Metadata, kind: EntryKind) -> u32 {
+    kind.default_mode()
 }
 
 fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> Error {

@@ -9,7 +9,7 @@ use crate::platform;
 use crate::types::{ObjectId, Snapshot};
 use crate::vault::cache::FileFingerprint;
 use crate::vault::fs::{
-    TempPath, hash_file, io_error, rename_temp, unique_temp_path, write_atomic,
+    TempPath, hash_file, io_error, rename_temp, unique_temp_path, write_atomic, write_atomic_path,
 };
 use crate::vault::snapshot::{decode_snapshot, encode_snapshot};
 use crate::vault::tree::Tree;
@@ -48,6 +48,24 @@ pub struct VaultLock {
     _file: File,
 }
 
+/// A captured blob plus the source fingerprint verified during capture.
+pub(crate) struct CapturedBlob {
+    pub(crate) id: ObjectId,
+    pub(crate) fingerprint: FileFingerprint,
+}
+
+/// A temporary GC pin for one snapshot.
+pub struct SnapshotPin {
+    vault: Vault,
+    id: ObjectId,
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        let _ = self.vault.unpin_snapshot(self.id);
+    }
+}
+
 impl Vault {
     /// Create a vault or open an existing one at `root`.
     pub fn create(root: &Path) -> Result<Self> {
@@ -62,6 +80,9 @@ impl Vault {
             platform::create_private_dir_all(&dir)
                 .map_err(|error| io_error("create object directory", &dir, error))?;
         }
+        let pins = root.join("pins");
+        platform::create_private_dir_all(&pins)
+            .map_err(|error| io_error("create pins directory", &pins, error))?;
         platform::set_private_dir(root)
             .map_err(|error| io_error("secure vault directory", root, error))?;
         platform::set_private_dir(&objects)
@@ -120,6 +141,10 @@ impl Vault {
 
     /// Store a file's bytes as a blob, cloning when the filesystem allows it.
     pub fn put_blob_from_file(&self, source: &Path) -> Result<ObjectId> {
+        Ok(self.put_blob_from_file_verified(source)?.id)
+    }
+
+    pub(crate) fn put_blob_from_file_verified(&self, source: &Path) -> Result<CapturedBlob> {
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
             let before = fs::metadata(source).map_err(|error| io_error("stat", source, error))?;
             if !before.is_file() {
@@ -164,7 +189,10 @@ impl Vault {
             let target = self.object_path(ObjectKind::Blob, id);
             if self.object_exists(&target)? {
                 self.verify_object(ObjectKind::Blob, id)?;
-                return Ok(id);
+                return Ok(CapturedBlob {
+                    id,
+                    fingerprint: before,
+                });
             }
 
             let file = File::open(temp.path())
@@ -173,7 +201,10 @@ impl Vault {
                 .map_err(|error| io_error("sync temporary file", temp.path(), error))?;
             drop(file);
             rename_temp(temp, &target, &self.object_dir(ObjectKind::Blob))?;
-            return Ok(id);
+            return Ok(CapturedBlob {
+                id,
+                fingerprint: before,
+            });
         }
 
         Err(Error::UnstableFile {
@@ -267,6 +298,52 @@ impl Vault {
     pub fn write_head(&self, id: ObjectId) -> Result<()> {
         let contents = format!("{}\n", id.to_hex());
         write_atomic(&self.root, "HEAD", contents.as_bytes())
+    }
+
+    /// Pin a snapshot and its reachable objects against garbage collection.
+    pub fn pin_snapshot(&self, id: ObjectId) -> Result<SnapshotPin> {
+        let _lock = self.lock()?;
+        let pins = self.root.join("pins");
+        platform::create_private_dir_all(&pins)
+            .map_err(|error| io_error("create pins directory", &pins, error))?;
+        write_atomic_path(&pins.join(id.to_hex()), b"pin\n")?;
+        Ok(SnapshotPin {
+            vault: self.clone(),
+            id,
+        })
+    }
+
+    fn unpin_snapshot(&self, id: ObjectId) -> Result<()> {
+        let _lock = self.lock()?;
+        let path = self.root.join("pins").join(id.to_hex());
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error("remove pin", &path, error)),
+        }
+    }
+
+    /// Snapshot ids currently pinned against garbage collection.
+    pub fn pinned_snapshots(&self) -> Result<std::collections::HashSet<ObjectId>> {
+        let dir = self.root.join("pins");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(std::collections::HashSet::new());
+            }
+            Err(error) => return Err(io_error("read", &dir, error)),
+        };
+        let mut ids = std::collections::HashSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error("read directory entry", &dir, error))?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && let Ok(id) = ObjectId::from_hex(name)
+            {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Try to take the project lock without waiting.

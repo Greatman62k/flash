@@ -26,9 +26,7 @@ fn s11_status_never_says_protected_without_a_fresh_watcher() {
         updated_ms: 10_000,
         last_check_ms: 10_000,
         last_snapshot_ms: Some(10_000),
-        error: None,
-        watch_error: None,
-        skipped_files: Vec::new(),
+        ..WatcherStatus::default()
     };
     fresh.write(vault.root()).expect("write fresh status");
     assert!(
@@ -86,8 +84,12 @@ fn watcher_writes_a_fresh_status() {
     watcher.stop();
     let status = status.expect("watcher status");
     assert!(status.error.is_none());
+    assert!(status.event_error.is_none());
     assert!(status.watch_error.is_none());
+    assert!(!status.degraded);
     assert!(status.is_fresh(status.updated_ms, 5_000));
+    assert!(status.last_capture_ms.is_some());
+    assert!(status.last_reconcile_ms.is_some());
 }
 
 #[test]
@@ -98,12 +100,89 @@ fn status_reports_skipped_files() {
         pid: 1,
         updated_ms: 10_000,
         last_check_ms: 10_000,
-        last_snapshot_ms: None,
-        error: None,
-        watch_error: None,
         skipped_files: vec![PathBuf::from("big.bin")],
+        ..WatcherStatus::default()
     };
     status.write(vault.root()).expect("write status");
     let project = project_status(&vault, 10_000, 5_000).expect("status");
     assert_eq!(project.skipped_files, vec![PathBuf::from("big.bin")]);
+}
+
+#[test]
+fn pending_changes_expose_capture_lag_and_last_check_age() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 9_000,
+        pending: true,
+        oldest_pending_ms: Some(8_500),
+        last_event_ms: Some(8_500),
+        last_capture_ms: Some(9_000),
+        last_reconcile_ms: Some(9_000),
+        ..WatcherStatus::default()
+    };
+    status.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert!(project.protected, "{project:?}");
+    assert!(project.pending);
+    assert_eq!(project.last_check_age_ms, 1_000);
+    assert_eq!(project.capture_lag_ms, Some(1_500));
+}
+
+#[test]
+fn degraded_async_error_is_not_protected_and_exposes_the_error() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 9_000,
+        degraded: true,
+        reconciling: true,
+        event_error: Some("backend event queue failed".to_string()),
+        ..WatcherStatus::default()
+    };
+    status.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert!(!project.protected, "{project:?}");
+    assert!(project.degraded);
+    assert_eq!(
+        project.event_error.as_deref(),
+        Some("backend event queue failed")
+    );
+    assert!(
+        project
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("degraded and reconciling")),
+        "{project:?}"
+    );
+}
+
+#[test]
+fn version_one_watcher_status_decodes_with_defaults() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    fs::write(
+        vault.root().join("WATCHER"),
+        "flash-watcher 1\npid=7\nupdated_ms=100\nlast_check_ms=90\nlast_snapshot_ms=80\nerror=\nwatch_error=\n",
+    )
+    .expect("write v1 status");
+    let status = WatcherStatus::read(vault.root())
+        .expect("read status")
+        .expect("status exists");
+    assert_eq!(status.pid, 7);
+    assert_eq!(status.updated_ms, 100);
+    assert_eq!(status.last_check_ms, 90);
+    assert_eq!(status.last_snapshot_ms, Some(80));
+    assert!(!status.pending);
+    assert!(!status.degraded);
+    assert_eq_none(status.event_error);
+    assert_eq_none(status.last_reconcile_ms);
+}
+
+fn assert_eq_none<T: PartialEq + std::fmt::Debug>(value: Option<T>) {
+    assert_eq!(value, None);
 }

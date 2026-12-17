@@ -11,29 +11,88 @@ use super::SnapshotFile;
 
 static NEXT_SYMLINK_TEMP: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn prepare_new_target(target: &Path) -> Result<()> {
-    match fs::metadata(target) {
-        Ok(metadata) if metadata.is_dir() => {
-            let mut entries =
-                fs::read_dir(target).map_err(|error| io_error("read", target, error))?;
-            if entries.next().is_some() {
-                return Err(Error::TargetNotEmpty {
+pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
+    if target.as_os_str().is_empty() {
+        return Err(Error::InvalidTarget {
+            path: target.to_path_buf(),
+            reason: "target path is empty",
+        });
+    }
+    let absolute = lexical_absolute(target)?;
+    let mut current = PathBuf::new();
+    let mut missing = false;
+    for component in absolute.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::InvalidTarget {
                     path: target.to_path_buf(),
+                    reason: "target path contains a symlink",
                 });
             }
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(Error::InvalidTarget {
+                    path: target.to_path_buf(),
+                    reason: "target path contains a non-directory",
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                break;
+            }
+            Err(error) => return Err(io_error("stat", &current, error)),
         }
-        Ok(_) => {
-            return Err(Error::InvalidTarget {
-                path: target.to_path_buf(),
-                reason: "target is not a directory",
-            });
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(target).map_err(|error| io_error("create", target, error))?;
-        }
-        Err(error) => return Err(io_error("stat", target, error)),
     }
-    Ok(())
+    if missing {
+        fs::create_dir_all(&absolute).map_err(|error| io_error("create", target, error))?;
+        return Ok(absolute);
+    }
+
+    let metadata =
+        fs::symlink_metadata(&absolute).map_err(|error| io_error("stat", target, error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::InvalidTarget {
+            path: target.to_path_buf(),
+            reason: "target path is a symlink",
+        });
+    }
+    if !metadata.is_dir() {
+        return Err(Error::InvalidTarget {
+            path: target.to_path_buf(),
+            reason: "target is not a directory",
+        });
+    }
+    let mut entries = fs::read_dir(&absolute).map_err(|error| io_error("read", target, error))?;
+    if entries.next().is_some() {
+        return Err(Error::TargetNotEmpty {
+            path: target.to_path_buf(),
+        });
+    }
+    Ok(absolute)
+}
+
+fn lexical_absolute(target: &Path) -> Result<PathBuf> {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| io_error("read current directory", target, error))?
+            .join(target)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
@@ -41,19 +100,58 @@ pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFil
     if let Some(parent) = file.path.parent() {
         create_parent_dirs(root, parent)?;
     }
-    let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
     match file.kind {
+        EntryKind::Directory => create_directory(&target, &file.path),
         EntryKind::File | EntryKind::ExecutableFile => {
+            let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
             write_atomic_path(&target, &bytes)?;
-            set_file_mode(&target, file.kind == EntryKind::ExecutableFile)?;
+            set_mode(&target, file.mode)?;
+            Ok(())
         }
         EntryKind::Symlink => {
+            let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
             let link_target = path_from_bytes(&bytes)?;
-            write_symlink_atomic(&target, &link_target)?;
+            write_symlink_atomic(&target, &link_target)
         }
-        EntryKind::Directory => {}
+    }
+}
+
+pub(super) fn apply_directory_modes(root: &Path, entries: &[&SnapshotFile]) -> Result<()> {
+    let mut directories: Vec<&SnapshotFile> = entries
+        .iter()
+        .copied()
+        .filter(|entry| entry.kind == EntryKind::Directory)
+        .collect();
+    directories.sort_by(|left, right| {
+        right
+            .path
+            .components()
+            .count()
+            .cmp(&left.path.components().count())
+    });
+    for directory in directories {
+        let target = root.join(&directory.path);
+        set_mode(&target, directory.mode)?;
     }
     Ok(())
+}
+
+fn create_directory(target: &Path, relative: &Path) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidWorkspace {
+            path: relative.to_path_buf(),
+            reason: "refusing to replace a symlink with a directory",
+        }),
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(Error::InvalidWorkspace {
+            path: relative.to_path_buf(),
+            reason: "a file is in the way of a directory",
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(target).map_err(|error| io_error("create", target, error))
+        }
+        Err(error) => Err(io_error("stat", target, error)),
+    }
 }
 
 fn create_parent_dirs(root: &Path, relative: &Path) -> Result<()> {
@@ -94,7 +192,14 @@ pub(super) fn remove_workspace_entry(root: &Path, relative: &Path) -> Result<()>
         create_parent_dirs(root, parent)?;
     }
     let path = root.join(relative);
-    fs::remove_file(&path).map_err(|error| io_error("remove", &path, error))
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            fs::remove_dir(&path).map_err(|error| io_error("remove", &path, error))
+        }
+        Ok(_) => fs::remove_file(&path).map_err(|error| io_error("remove", &path, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("stat", &path, error)),
+    }
 }
 
 pub(super) fn should_remove_extra(path: &Path, exact: bool) -> bool {
@@ -117,16 +222,15 @@ fn is_git_metadata(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn set_file_mode(path: &Path, executable: bool) -> Result<()> {
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mode = if executable { 0o755 } else { 0o644 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|error| io_error("set permissions on", path, error))
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _executable: bool) -> Result<()> {
+fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 

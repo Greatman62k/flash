@@ -14,7 +14,15 @@ pub struct ProjectStatus {
     pub protected: bool,
     pub reason: Option<String>,
     pub last_snapshot_ms: Option<u64>,
-    pub lag_ms: u64,
+    pub last_check_age_ms: u64,
+    pub capture_lag_ms: Option<u64>,
+    pub pending: bool,
+    pub last_capture_ms: Option<u64>,
+    pub last_reconcile_ms: Option<u64>,
+    pub degraded: bool,
+    pub event_error: Option<String>,
+    pub save_error: Option<String>,
+    pub watch_error: Option<String>,
     pub disk_bytes: u64,
     pub free_bytes: u64,
     pub low_disk: bool,
@@ -35,7 +43,7 @@ pub fn project_status(
         .as_ref()
         .map(|status| status.skipped_files.clone())
         .unwrap_or_default();
-    let (protected, reason, lag_ms) = watcher_health(watcher.as_ref(), now_ms, max_watcher_age_ms);
+    let health = watcher_health(watcher.as_ref(), now_ms, max_watcher_age_ms);
     let (protected, reason) = if low_disk {
         (
             false,
@@ -45,13 +53,21 @@ pub fn project_status(
             )),
         )
     } else {
-        (protected, reason)
+        (health.protected, health.reason)
     };
     Ok(ProjectStatus {
         protected,
         reason,
         last_snapshot_ms,
-        lag_ms,
+        last_check_age_ms: health.last_check_age_ms,
+        capture_lag_ms: health.capture_lag_ms,
+        pending: health.pending,
+        last_capture_ms: health.last_capture_ms,
+        last_reconcile_ms: health.last_reconcile_ms,
+        degraded: health.degraded,
+        event_error: health.event_error,
+        save_error: health.save_error,
+        watch_error: health.watch_error,
         disk_bytes: directory_size(vault.root())?,
         free_bytes,
         low_disk,
@@ -74,29 +90,102 @@ fn available_bytes(path: &Path) -> Result<u64> {
     })
 }
 
+struct WatcherHealth {
+    protected: bool,
+    reason: Option<String>,
+    last_check_age_ms: u64,
+    capture_lag_ms: Option<u64>,
+    pending: bool,
+    last_capture_ms: Option<u64>,
+    last_reconcile_ms: Option<u64>,
+    degraded: bool,
+    event_error: Option<String>,
+    save_error: Option<String>,
+    watch_error: Option<String>,
+}
+
 fn watcher_health(
     watcher: Option<&WatcherStatus>,
     now_ms: u64,
     max_watcher_age_ms: u64,
-) -> (bool, Option<String>, u64) {
+) -> WatcherHealth {
     let Some(status) = watcher else {
-        return (false, Some("watcher is not running".to_string()), 0);
+        return WatcherHealth {
+            protected: false,
+            reason: Some("watcher is not running".to_string()),
+            last_check_age_ms: 0,
+            capture_lag_ms: None,
+            pending: false,
+            last_capture_ms: None,
+            last_reconcile_ms: None,
+            degraded: false,
+            event_error: None,
+            save_error: None,
+            watch_error: None,
+        };
     };
-    let lag_ms = now_ms.saturating_sub(status.last_check_ms);
+    let last_check_age_ms = now_ms.saturating_sub(status.last_check_ms);
+    let capture_lag_ms = if status.pending {
+        status
+            .oldest_pending_ms
+            .map(|oldest| now_ms.saturating_sub(oldest))
+    } else {
+        None
+    };
+    let health = WatcherHealth {
+        protected: true,
+        reason: None,
+        last_check_age_ms,
+        capture_lag_ms,
+        pending: status.pending,
+        last_capture_ms: status.last_capture_ms,
+        last_reconcile_ms: status.last_reconcile_ms,
+        degraded: status.degraded,
+        event_error: status.event_error.clone(),
+        save_error: status.error.clone(),
+        watch_error: status.watch_error.clone(),
+    };
     if !status.is_fresh(now_ms, max_watcher_age_ms) {
-        return (
-            false,
-            Some("watcher is stopped or behind".to_string()),
-            lag_ms,
-        );
+        return WatcherHealth {
+            protected: false,
+            reason: Some("watcher is stopped or behind".to_string()),
+            ..health
+        };
+    }
+    if status.degraded || status.reconciling || status.event_error.is_some() {
+        let error = status
+            .event_error
+            .as_deref()
+            .unwrap_or("event delivery interrupted");
+        let mut reason = if status.reconciling {
+            format!("watcher degraded and reconciling: {error}")
+        } else {
+            format!("watcher degraded: {error}")
+        };
+        if let Some(save_error) = &status.error {
+            reason.push_str(&format!("; last save error: {save_error}"));
+        }
+        return WatcherHealth {
+            protected: false,
+            reason: Some(reason),
+            ..health
+        };
     }
     if let Some(error) = &status.error {
-        return (false, Some(format!("watcher error: {error}")), lag_ms);
+        return WatcherHealth {
+            protected: false,
+            reason: Some(format!("watcher error: {error}")),
+            ..health
+        };
     }
     if let Some(error) = &status.watch_error {
-        return (false, Some(format!("watch limits: {error}")), lag_ms);
+        return WatcherHealth {
+            protected: false,
+            reason: Some(format!("watch limits: {error}")),
+            ..health
+        };
     }
-    (true, None, lag_ms)
+    health
 }
 
 fn directory_size(path: &Path) -> Result<u64> {

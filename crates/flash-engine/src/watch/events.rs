@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use notify::Event;
 
@@ -29,23 +29,24 @@ fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> boo
 }
 
 fn is_skipped(relative: &Path, config: &WatchConfig) -> bool {
-    let mut prefix = PathBuf::new();
+    let mut inside_skipped = false;
     for component in relative.components() {
         let Component::Normal(name) = component else {
             continue;
         };
-        prefix.push(name);
         if config
             .skip_directories
             .iter()
             .any(|skip| skip.as_os_str() == name)
-            && !config
-                .tracked_files
-                .iter()
-                .any(|tracked| tracked.starts_with(&prefix))
         {
-            return true;
+            inside_skipped = true;
         }
     }
-    false
+    if !inside_skipped {
+        return false;
+    }
+    !config
+        .tracked_files
+        .iter()
+        .any(|tracked| tracked == relative || tracked.starts_with(relative))
 }

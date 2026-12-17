@@ -167,6 +167,11 @@ pub(super) fn is_reserved_command(name: &str) -> bool {
     RESERVED_COMMANDS.contains(&name)
 }
 
+/// Whether Git knows this subcommand as a built-in or bundled helper.
+pub(super) fn is_known_builtin(name: &str) -> bool {
+    RESERVED_COMMANDS.contains(&name)
+}
+
 /// Look up an alias case-insensitively.
 pub(super) fn lookup_alias<'a>(
     aliases: &'a AliasMap,

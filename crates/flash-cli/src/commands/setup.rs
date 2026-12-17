@@ -32,7 +32,9 @@ fn run_setup() -> Result<()> {
     };
     setup_machine(&paths)?;
     if let Err(error) = crate::service::install(&paths.flash_home, &paths.current_exe) {
-        eprintln!("flash: warning: background service was not installed: {error}");
+        return Err(error.context(
+            "background service was not installed; protection is not active until the service runs",
+        ));
     }
     let _ = output::line(format_args!(
         "flash: setup complete; wrapper at {}",

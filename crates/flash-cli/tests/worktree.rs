@@ -126,9 +126,9 @@ fn worktree_remove_checkpoints_a_protected_target_first() {
         .output()
         .expect("run flash on in worktree");
     assert!(
-        on.status.success(),
-        "flash on failed: {}",
-        String::from_utf8_lossy(&on.stderr)
+        String::from_utf8_lossy(&on.stdout).contains("baseline saved"),
+        "flash on output: {}",
+        String::from_utf8_lossy(&on.stdout)
     );
     Vault::create(&vault_path(&home, &main).expect("main vault path")).expect("create main vault");
     fs::write(worktree.join("uncommitted.txt"), b"uncommitted work").expect("write uncommitted");

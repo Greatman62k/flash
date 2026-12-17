@@ -64,9 +64,29 @@ fn print_status(status: &ProjectStatus) -> Result<bool> {
         }
     }
     if !printer.line(format_args!(
-        "  protection lag: {:.1}s",
-        status.lag_ms as f64 / 1000.0
+        "  last check age: {:.1}s",
+        status.last_check_age_ms as f64 / 1000.0
     ))? {
+        return Ok(false);
+    }
+    if let Some(capture_lag_ms) = status.capture_lag_ms {
+        if !printer.line(format_args!(
+            "  capture lag: {:.1}s (pending)",
+            capture_lag_ms as f64 / 1000.0
+        ))? {
+            return Ok(false);
+        }
+    } else if status.pending && !printer.line(format_args!("  capture lag: unknown (pending)"))? {
+        return Ok(false);
+    }
+    if let Some(event_error) = &status.event_error
+        && !printer.line(format_args!("  last watcher error: {event_error}"))?
+    {
+        return Ok(false);
+    }
+    if let Some(save_error) = &status.save_error
+        && !printer.line(format_args!("  last save error: {save_error}"))?
+    {
         return Ok(false);
     }
     if !printer.line(format_args!(

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use flash_cli::project::vault_path;
 use flash_engine::Vault;
+use flash_engine::history::latest_guard_snapshot;
 use tempfile::{TempDir, tempdir};
 
 fn find_git() -> PathBuf {
@@ -283,4 +284,67 @@ fn s6_linked_worktree_is_blocked() {
     assert!(stderr.contains("BLOCKED"), "{stderr}");
     assert!(stderr.contains("outside the project"), "{stderr}");
     assert!(worktree.join("keep.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unknown_git_helper_is_checkpointed_before_it_runs() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    let keep = workspace.join("keep.txt");
+    fs::write(&keep, b"keep").expect("write keep");
+
+    let helper_dir = temp.path().join("helper-bin");
+    fs::create_dir_all(&helper_dir).expect("create helper dir");
+    let helper = helper_dir.join("git-mutate");
+    fs::write(&helper, "#!/bin/sh\nprintf mutated > keep.txt\n").expect("write helper");
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))
+        .expect("make helper executable");
+    let original_path = std::env::var_os("PATH").expect("PATH is set");
+    let path_env = std::env::join_paths(
+        std::iter::once(helper_dir.clone()).chain(std::env::split_paths(&original_path)),
+    )
+    .expect("join PATH");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .env("PATH", &path_env)
+        .args(["mutate"])
+        .output()
+        .expect("run guarded unknown helper");
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&keep).expect("read mutated file"), b"mutated");
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("latest guard snapshot")
+            .is_some(),
+        "unknown helper must be checkpointed first"
+    );
+
+    fs::write(&keep, b"unique-before-block").expect("write unique content");
+    let blob_dir = vault_root.join("objects/blob");
+    fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500)).expect("lock blob dir");
+    let output = guarded_command(&home, &workspace)
+        .env("PATH", &path_env)
+        .args(["mutate"])
+        .output()
+        .expect("run blocked unknown helper");
+    let _ = fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700));
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BLOCKED"), "{stderr}");
+    assert_eq!(
+        fs::read(&keep).expect("read unchanged file"),
+        b"unique-before-block"
+    );
 }

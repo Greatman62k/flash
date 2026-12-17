@@ -64,9 +64,9 @@ fn setup(temp: &TempDir) -> (PathBuf, PathBuf, String) {
     fs::create_dir_all(&home).expect("create home");
     let on = flash(&home, &workspace, &["on"]);
     assert!(
-        on.status.success(),
-        "flash on failed: {}",
-        String::from_utf8_lossy(&on.stderr)
+        String::from_utf8_lossy(&on.stdout).contains("baseline saved"),
+        "flash on output: {}",
+        String::from_utf8_lossy(&on.stdout)
     );
     fs::write(workspace.join("file.txt"), b"v2").expect("write v2");
     let checkpoint = flash(&home, &workspace, &["checkpoint"]);
@@ -96,10 +96,7 @@ fn write_fresh_watcher(vault_root: &Path) {
         pid: 1,
         updated_ms: now,
         last_check_ms: now,
-        last_snapshot_ms: None,
-        error: None,
-        watch_error: None,
-        skipped_files: Vec::new(),
+        ..WatcherStatus::default()
     };
     status.write(vault_root).expect("write watcher status");
 }

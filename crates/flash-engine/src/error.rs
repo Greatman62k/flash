@@ -109,6 +109,18 @@ pub enum Error {
         available: u64,
         required: u64,
     },
+    #[error(
+        "workspace changed while the checkpoint was being built at {path}; retry after writes stop"
+    )]
+    WorkspaceChanged { path: PathBuf },
+
+    #[error(
+        "restore failed after pre-restore snapshot {pre_restore_snapshot}: {reason}; the workspace may be partially modified; recover with `flash restore {pre_restore_snapshot} --yes`"
+    )]
+    RestoreFailed {
+        pre_restore_snapshot: ObjectId,
+        reason: String,
+    },
 }
 
 /// Engine result type.

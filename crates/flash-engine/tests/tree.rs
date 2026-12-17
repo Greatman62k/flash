@@ -81,11 +81,12 @@ fn encoding_has_a_stable_golden_shape() {
     )])
     .expect("valid tree");
     let mut expected = b"FLASHTREE".to_vec();
-    expected.push(1);
+    expected.push(2);
     expected.extend_from_slice(&1u32.to_be_bytes());
     expected.extend_from_slice(&5u32.to_be_bytes());
     expected.extend_from_slice(b"a.txt");
     expected.push(0);
+    expected.extend_from_slice(&0o644u32.to_be_bytes());
     expected.extend_from_slice(&[0u8; 32]);
 
     assert_eq!(tree.encode(), expected);
@@ -148,10 +149,10 @@ fn decode_rejects_damaged_encodings() {
     ));
 
     let mut unsupported = tree.encode();
-    unsupported[9] = 2;
+    unsupported[9] = 3;
     assert!(matches!(
         Tree::decode(&unsupported),
-        Err(Error::UnsupportedTreeVersion { version: 2 })
+        Err(Error::UnsupportedTreeVersion { version: 3 })
     ));
 }
 
@@ -168,4 +169,20 @@ fn object_ids_round_trip_hex() {
         ObjectId::from_hex("not-hex"),
         Err(Error::InvalidObjectId { .. })
     ));
+}
+
+#[test]
+fn version_one_trees_decode_with_default_modes() {
+    let mut bytes = b"FLASHTREE".to_vec();
+    bytes.push(1);
+    bytes.extend_from_slice(&1u32.to_be_bytes());
+    bytes.extend_from_slice(&5u32.to_be_bytes());
+    bytes.extend_from_slice(b"a.txt");
+    bytes.push(0);
+    bytes.extend_from_slice(&[7u8; 32]);
+
+    let tree = Tree::decode(&bytes).expect("decode v1 tree");
+    assert_eq!(tree.entries()[0].kind(), EntryKind::File);
+    assert_eq!(tree.entries()[0].mode(), 0o644);
+    assert_eq!(tree.entries()[0].id(), id(7));
 }

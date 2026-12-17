@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::types::ObjectId;
 use crate::vault::fs::write_atomic_path;
 
-const CACHE_HEADER: &str = "flash-cache 1";
+const CACHE_HEADER: &str = "flash-cache 2";
 const RACY_WINDOW_MS: i128 = 1_000;
 
 /// A rebuildable path-to-blob stat cache.
@@ -106,6 +106,23 @@ impl StatCache {
                 fingerprint: FileFingerprint::from_metadata(metadata),
                 blob,
                 hashed_at_ms,
+            },
+        );
+    }
+
+    /// Insert an entry using the exact fingerprint returned by a stable capture.
+    pub(crate) fn insert_verified(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        blob: ObjectId,
+    ) {
+        self.entries.insert(
+            path,
+            CacheEntry {
+                fingerprint,
+                blob,
+                hashed_at_ms: now_ms(),
             },
         );
     }

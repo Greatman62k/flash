@@ -56,3 +56,35 @@ fn s12_gc_keeps_latest_and_latest_guard_without_removing_needed_objects() {
         b"D"
     );
 }
+
+#[test]
+fn pinned_snapshot_survives_gc_until_unpinned() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    fs::write(workspace.join("file.txt"), b"A").expect("write A");
+    let s0 = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("s0");
+    fs::write(workspace.join("file.txt"), b"B").expect("write B");
+    let _s1 = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("s1");
+    fs::write(workspace.join("file.txt"), b"C").expect("write C");
+    let _s2 = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("s2");
+
+    let pin = vault.pin_snapshot(s0).expect("pin s0");
+    assert!(vault.pinned_snapshots().expect("pins").contains(&s0));
+    let report = collect_garbage(&vault, u64::MAX, 0).expect("gc");
+    assert_eq!(report.kept_snapshots, 2);
+    assert!(vault.read_snapshot(s0).is_ok());
+    let restored = temp.path().join("restored-pinned");
+    restore_to_new_dir(&vault, s0, &restored).expect("restore pinned");
+    assert_eq!(
+        fs::read(restored.join("file.txt")).expect("read restored"),
+        b"A"
+    );
+
+    drop(pin);
+    assert!(!vault.pinned_snapshots().expect("pins").contains(&s0));
+    collect_garbage(&vault, u64::MAX, 0).expect("gc after unpin");
+    assert!(vault.read_snapshot(s0).is_err());
+}

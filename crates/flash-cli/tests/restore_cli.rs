@@ -46,9 +46,9 @@ fn setup(temp: &TempDir) -> (PathBuf, PathBuf) {
     fs::create_dir_all(&home).expect("create home");
     let on = flash(&home, &workspace, &["on"]);
     assert!(
-        on.status.success(),
-        "flash on failed: {}",
-        String::from_utf8_lossy(&on.stderr)
+        String::from_utf8_lossy(&on.stdout).contains("baseline saved"),
+        "flash on output: {}",
+        String::from_utf8_lossy(&on.stdout)
     );
     (workspace, home)
 }

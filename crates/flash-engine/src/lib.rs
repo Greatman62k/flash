@@ -30,8 +30,8 @@ pub use restore::{
 pub use status::{ProjectStatus, project_status};
 pub use types::{ObjectId, Snapshot, SnapshotKind};
 pub use vault::{
-    DEFAULT_RETENTION_MS, EntryKind, GcReport, ObjectKind, StatCache, Tree, TreeEntry, Vault,
-    VaultLock, collect_garbage,
+    DEFAULT_RETENTION_MS, EntryKind, GcReport, ObjectKind, SnapshotPin, StatCache, Tree, TreeEntry,
+    Vault, VaultLock, collect_garbage,
 };
 pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{

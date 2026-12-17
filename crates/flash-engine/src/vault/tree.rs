@@ -2,7 +2,8 @@ use crate::error::{Error, Result};
 use crate::types::ObjectId;
 
 const TREE_MAGIC: &[u8] = b"FLASHTREE";
-const TREE_VERSION: u8 = 1;
+const TREE_VERSION: u8 = 2;
+const TREE_VERSION_V1: u8 = 1;
 const MIN_ENTRY_SIZE: usize = 4 + 1 + 32;
 
 /// How a tree entry should be restored.
@@ -22,6 +23,16 @@ impl EntryKind {
             Self::ExecutableFile => "executable",
             Self::Directory => "directory",
             Self::Symlink => "symlink",
+        }
+    }
+
+    /// Conservative permission mode used when decoding version 1 trees.
+    pub const fn default_mode(self) -> u32 {
+        match self {
+            Self::File => 0o644,
+            Self::ExecutableFile => 0o755,
+            Self::Directory => 0o755,
+            Self::Symlink => 0o777,
         }
     }
 
@@ -50,15 +61,22 @@ impl EntryKind {
 pub struct TreeEntry {
     name: Vec<u8>,
     kind: EntryKind,
+    mode: u32,
     id: ObjectId,
 }
 
 impl TreeEntry {
-    /// Create an entry; the containing tree validates the name.
+    /// Create an entry with the kind's conservative default mode.
     pub fn new(name: impl Into<Vec<u8>>, kind: EntryKind, id: ObjectId) -> Self {
+        Self::with_mode(name, kind, kind.default_mode(), id)
+    }
+
+    /// Create an entry with an explicit Unix permission mode.
+    pub fn with_mode(name: impl Into<Vec<u8>>, kind: EntryKind, mode: u32, id: ObjectId) -> Self {
         Self {
             name: name.into(),
             kind,
+            mode,
             id,
         }
     }
@@ -71,6 +89,11 @@ impl TreeEntry {
     /// Entry kind.
     pub const fn kind(&self) -> EntryKind {
         self.kind
+    }
+
+    /// Unix permission mode stored with the entry.
+    pub const fn mode(&self) -> u32 {
+        self.mode
     }
 
     /// Content address referenced by this entry.
@@ -95,6 +118,7 @@ impl Tree {
         }
         for entry in &entries {
             validate_name(&entry.name)?;
+            validate_mode(entry.mode)?;
         }
 
         entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -124,6 +148,7 @@ impl Tree {
             out.extend_from_slice(&(entry.name.len() as u32).to_be_bytes());
             out.extend_from_slice(&entry.name);
             out.push(entry.kind.to_byte());
+            out.extend_from_slice(&entry.mode.to_be_bytes());
             out.extend_from_slice(entry.id.as_bytes());
         }
         out
@@ -144,7 +169,7 @@ impl Tree {
             });
         }
         let version = reader.u8()?;
-        if version != TREE_VERSION {
+        if version != TREE_VERSION && version != TREE_VERSION_V1 {
             return Err(Error::UnsupportedTreeVersion { version });
         }
         let count = reader.u32()? as usize;
@@ -161,8 +186,13 @@ impl Tree {
             let kind = EntryKind::from_byte(reader.u8()?).ok_or(Error::MalformedTree {
                 reason: "unknown entry kind",
             })?;
+            let mode = if version == TREE_VERSION_V1 {
+                kind.default_mode()
+            } else {
+                reader.u32()?
+            };
             let id = ObjectId::from_bytes(reader.array32()?);
-            entries.push(TreeEntry::new(name, kind, id));
+            entries.push(TreeEntry::with_mode(name, kind, mode, id));
         }
         if !reader.is_empty() {
             return Err(Error::MalformedTree {
@@ -170,13 +200,28 @@ impl Tree {
             });
         }
 
+        if !entries.windows(2).all(|pair| pair[0].name <= pair[1].name) {
+            return Err(Error::MalformedTree {
+                reason: "entries are not canonical",
+            });
+        }
         let tree = Self::new(entries)?;
-        if tree.encode() != bytes {
+        if version == TREE_VERSION && tree.encode() != bytes {
             return Err(Error::MalformedTree {
                 reason: "entries are not canonical",
             });
         }
         Ok(tree)
+    }
+}
+
+fn validate_mode(mode: u32) -> Result<()> {
+    if mode <= 0o7777 {
+        Ok(())
+    } else {
+        Err(Error::MalformedTree {
+            reason: "permission mode is out of range",
+        })
     }
 }
 
@@ -230,10 +275,9 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Result<u8> {
         let bytes = self.take(1)?;
-        let value = bytes.first().copied().ok_or(Error::MalformedTree {
+        bytes.first().copied().ok_or(Error::MalformedTree {
             reason: "truncated byte",
-        })?;
-        Ok(value)
+        })
     }
 
     fn u32(&mut self) -> Result<u32> {

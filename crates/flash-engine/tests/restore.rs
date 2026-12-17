@@ -7,7 +7,10 @@ use std::process::Command;
 
 use flash_engine::checkpoint::checkpoint;
 use flash_engine::history::history;
-use flash_engine::restore::{RestoreAction, preview_restore, restore_in_place, restore_to_new_dir};
+use flash_engine::restore::{
+    RestoreAction, preview_restore, restore_in_place, restore_to_new_dir,
+    restore_to_new_dir_filtered,
+};
 use flash_engine::vault::{ObjectKind, Vault};
 use flash_engine::workspace::{ScanPolicy, scan_workspace};
 use flash_engine::{EntryKind, Error, ObjectId, SnapshotKind, Tree};
@@ -47,7 +50,10 @@ fn snapshot_files(
         }
         path.extend_from_slice(entry.name());
         match entry.kind() {
-            EntryKind::Directory => snapshot_files(vault, entry.id(), &path, out),
+            EntryKind::Directory => {
+                out.insert(path.clone(), (EntryKind::Directory, entry.id()));
+                snapshot_files(vault, entry.id(), &path, out);
+            }
             kind => {
                 out.insert(path, (kind, entry.id()));
             }
@@ -66,12 +72,16 @@ fn assert_restored_matches_snapshot(vault: &Vault, snapshot_id: ObjectId, restor
                 .expect("test paths are utf-8")
                 .replace('/', std::path::MAIN_SEPARATOR_STR),
         );
-        let blob = vault.read_object(ObjectKind::Blob, *id).expect("read blob");
         match kind {
+            EntryKind::Directory => {
+                assert!(path.is_dir(), "restored path is not a directory: {path:?}");
+            }
             EntryKind::File | EntryKind::ExecutableFile => {
+                let blob = vault.read_object(ObjectKind::Blob, *id).expect("read blob");
                 assert_eq!(fs::read(&path).expect("read restored file"), blob);
             }
             EntryKind::Symlink => {
+                let blob = vault.read_object(ObjectKind::Blob, *id).expect("read blob");
                 #[cfg(unix)]
                 {
                     use std::os::unix::ffi::OsStrExt;
@@ -79,7 +89,6 @@ fn assert_restored_matches_snapshot(vault: &Vault, snapshot_id: ObjectId, restor
                     assert_eq!(target.as_os_str().as_bytes(), blob.as_slice());
                 }
             }
-            EntryKind::Directory => {}
         }
     }
 
@@ -97,7 +106,11 @@ fn first_blob(vault: &Vault, snapshot_id: ObjectId) -> ObjectId {
     let snapshot = vault.read_snapshot(snapshot_id).expect("read snapshot");
     let mut files = HashMap::new();
     snapshot_files(vault, snapshot.root, b"", &mut files);
-    files.values().next().expect("snapshot has a blob").1
+    files
+        .values()
+        .find(|(kind, _)| *kind != EntryKind::Directory)
+        .expect("snapshot has a blob")
+        .1
 }
 
 #[test]
@@ -331,4 +344,171 @@ fn filtered_restore_verifies_only_needed_objects_and_rejects_unknown_paths() {
     assert!(restore_in_place_filtered(&vault, first, &workspace, false, &missing).is_err());
     let invalid = [std::path::PathBuf::from("../escape")];
     assert!(restore_in_place_filtered(&vault, first, &workspace, false, &invalid).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_preserves_unix_modes_and_recreates_empty_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat path").permissions().mode() & 0o7777
+    }
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("private")).expect("create private dir");
+    fs::create_dir_all(workspace.join("empty/a/b")).expect("create empty dirs");
+    fs::write(workspace.join("private/env"), b"secret").expect("write env");
+    fs::write(workspace.join("private/shared"), b"shared").expect("write shared");
+    fs::write(workspace.join("private/limited"), b"limited").expect("write limited");
+    fs::set_permissions(
+        workspace.join("private/env"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("set env mode");
+    fs::set_permissions(
+        workspace.join("private/shared"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .expect("set shared mode");
+    fs::set_permissions(
+        workspace.join("private/limited"),
+        fs::Permissions::from_mode(0o750),
+    )
+    .expect("set limited mode");
+    fs::set_permissions(workspace.join("private"), fs::Permissions::from_mode(0o700))
+        .expect("set private mode");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, snapshot, &restored).expect("restore");
+
+    assert_eq!(mode(&restored.join("private/env")), 0o600);
+    assert_eq!(mode(&restored.join("private/shared")), 0o640);
+    assert_eq!(mode(&restored.join("private/limited")), 0o750);
+    assert_eq!(mode(&restored.join("private")), 0o700);
+    assert!(restored.join("empty/a/b").is_dir());
+
+    let filtered = temp.path().join("filtered");
+    restore_to_new_dir_filtered(
+        &vault,
+        snapshot,
+        &filtered,
+        &[std::path::PathBuf::from("private/env")],
+    )
+    .expect("filtered restore");
+    assert_eq!(mode(&filtered.join("private")), 0o700);
+    assert_eq!(mode(&filtered.join("private/env")), 0o600);
+}
+
+#[test]
+fn restore_to_rejects_symlinked_targets_and_parents() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("file.txt"), b"content").expect("write file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    let external = temp.path().join("external");
+    fs::create_dir_all(&external).expect("create external dir");
+    let link_target = temp.path().join("link-target");
+    fs::create_dir_all(&link_target).expect("create link target");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&link_target, temp.path().join("target-link"))
+        .expect("create target link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, temp.path().join("parent-link"))
+        .expect("create parent link");
+
+    #[cfg(unix)]
+    {
+        let result = restore_to_new_dir(&vault, snapshot, &temp.path().join("target-link"));
+        assert!(matches!(result, Err(Error::InvalidTarget { .. })));
+        assert!(
+            link_target
+                .read_dir()
+                .expect("read target")
+                .next()
+                .is_none()
+        );
+
+        let result =
+            restore_to_new_dir(&vault, snapshot, &temp.path().join("parent-link/restored"));
+        assert!(matches!(result, Err(Error::InvalidTarget { .. })));
+        assert!(external.read_dir().expect("read external").next().is_none());
+
+        let tricky = temp.path().join("missing-parent/../parent-link/restored");
+        let result = restore_to_new_dir(&vault, snapshot, &tricky);
+        assert!(matches!(result, Err(Error::InvalidTarget { .. })));
+        assert!(external.read_dir().expect("read external").next().is_none());
+    }
+}
+
+#[test]
+fn restore_failure_surfaces_the_pre_restore_snapshot() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a").expect("write a");
+    fs::write(workspace.join("b.txt"), b"b").expect("write b");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::remove_file(workspace.join("a.txt")).expect("remove a");
+    fs::remove_file(workspace.join("b.txt")).expect("remove b");
+    fs::create_dir_all(workspace.join("b.txt")).expect("create blocking directory");
+    let result = restore_in_place(&vault, snapshot, &workspace, false);
+    let message = result.expect_err("restore must fail").to_string();
+    assert!(message.contains("pre-restore snapshot"), "{message}");
+    assert!(message.contains("partially modified"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_reports_mode_only_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("file.txt"), b"same").expect("write file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+    fs::set_permissions(
+        workspace.join("file.txt"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .expect("set mode");
+
+    let preview = preview_restore(&vault, snapshot, &workspace, false).expect("preview");
+    assert!(
+        preview
+            .changes
+            .iter()
+            .any(|change| change.path.as_path() == Path::new("file.txt")
+                && change.action == RestoreAction::Modify),
+        "{:?}",
+        preview.changes
+    );
+}
+
+#[test]
+fn preview_does_not_report_unchanged_directories() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("dir")).expect("create dir");
+    fs::write(workspace.join("dir/file.txt"), b"same").expect("write file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    let preview = preview_restore(&vault, snapshot, &workspace, false).expect("preview");
+    assert!(preview.changes.is_empty(), "{:?}", preview.changes);
 }

@@ -67,7 +67,7 @@ fn find_git_workspace(start: &Path) -> Option<PathBuf> {
 fn find_enrolled_workspace(home: &Path, start: &Path) -> Result<PathBuf> {
     let start = canonical_or_owned(start);
     let mut best: Option<(usize, PathBuf)> = None;
-    for project in enrolled_projects(home)? {
+    for project in enrolled_projects_report(home)?.projects {
         let workspace = canonical_or_owned(&project.workspace);
         if !start.starts_with(&workspace) {
             continue;
@@ -238,6 +238,63 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
 }
 
+/// Mark a project as needing an immediate watcher reconciliation.
+pub fn write_activation(vault_root: &Path, request_ms: u64) -> Result<()> {
+    let path = vault_root.join("ACTIVATION");
+    fs::write(&path, format!("{request_ms}\n"))
+        .with_context(|| format!("write {}", path.display()))?;
+    flash_engine::platform::set_private_file(&path)
+        .with_context(|| format!("secure {}", path.display()))?;
+    Ok(())
+}
+
+/// Whether the daemon has an outstanding activation request for a project.
+pub fn activation_requested(vault_root: &Path) -> bool {
+    vault_root.join("ACTIVATION").is_file()
+}
+
+/// Remove an activation request, ignoring a missing file.
+pub fn clear_activation(vault_root: &Path) -> Result<()> {
+    let path = vault_root.join("ACTIVATION");
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Write the daemon heartbeat used by `flash on` to check service readiness.
+pub fn write_daemon_heartbeat(flash_home: &Path) -> Result<()> {
+    flash_engine::platform::create_private_dir_all(flash_home)
+        .with_context(|| format!("create {}", flash_home.display()))?;
+    let path = flash_home.join("DAEMON");
+    let temp = flash_home.join(format!(".DAEMON-{}-{}", std::process::id(), current_ms()));
+    let contents = format!("pid={}\nupdated_ms={}\n", std::process::id(), current_ms());
+    fs::write(&temp, contents).with_context(|| format!("write {}", temp.display()))?;
+    flash_engine::platform::set_private_file(&temp)
+        .with_context(|| format!("secure {}", temp.display()))?;
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("replace {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Whether the daemon heartbeat is recent enough to trust.
+pub fn daemon_is_fresh(flash_home: &Path, now_ms: u64, max_age_ms: u64) -> bool {
+    let contents = match fs::read_to_string(flash_home.join("DAEMON")) {
+        Ok(contents) => contents,
+        Err(_) => return false,
+    };
+    let Some(updated_ms) = contents.lines().find_map(|line| {
+        line.strip_prefix("updated_ms=")
+            .and_then(|value| value.parse::<u64>().ok())
+    }) else {
+        return false;
+    };
+    now_ms.saturating_sub(updated_ms) <= max_age_ms
+}
+
 /// One enrolled project discovered from vault metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrolledProject {
@@ -254,19 +311,38 @@ pub fn write_workspace(vault_root: &Path, workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-/// List enrolled projects from `FLASH_HOME/projects`.
-pub fn enrolled_projects(flash_home: &Path) -> Result<Vec<EnrolledProject>> {
+/// Enrolled projects plus per-project metadata errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledProjects {
+    pub projects: Vec<EnrolledProject>,
+    pub errors: Vec<String>,
+}
+
+/// List enrolled projects and keep going when one vault has broken metadata.
+pub fn enrolled_projects_report(flash_home: &Path) -> Result<EnrolledProjects> {
     let projects_dir = flash_home.join("projects");
     let entries = match fs::read_dir(&projects_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EnrolledProjects {
+                projects: Vec::new(),
+                errors: Vec::new(),
+            });
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("read {}", projects_dir.display()));
         }
     };
     let mut enrolled = Vec::new();
+    let mut errors = Vec::new();
     for entry in entries {
-        let entry = entry.with_context(|| format!("read {}", projects_dir.display()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(format!("read {}: {error}", projects_dir.display()));
+                continue;
+            }
+        };
         let vault_root = entry.path();
         if !vault_root.is_dir() {
             continue;
@@ -276,22 +352,39 @@ pub fn enrolled_projects(flash_home: &Path) -> Result<Vec<EnrolledProject>> {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(error).with_context(|| format!("read {}", workspace_file.display()));
+                errors.push(format!("read {}: {error}", workspace_file.display()));
+                continue;
             }
         };
         let bytes = trim_newline(&bytes);
         if bytes.is_empty() {
             continue;
         }
-        if let Ok(workspace) = path_from_bytes(bytes) {
-            enrolled.push(EnrolledProject {
+        match path_from_bytes(bytes) {
+            Ok(workspace) => enrolled.push(EnrolledProject {
                 vault_root,
                 workspace,
-            });
+            }),
+            Err(error) => errors.push(format!(
+                "decode workspace path in {}: {error}",
+                workspace_file.display()
+            )),
         }
     }
     enrolled.sort_by(|left, right| left.vault_root.cmp(&right.vault_root));
-    Ok(enrolled)
+    Ok(EnrolledProjects {
+        projects: enrolled,
+        errors,
+    })
+}
+
+/// List enrolled projects from `FLASH_HOME/projects`.
+pub fn enrolled_projects(flash_home: &Path) -> Result<Vec<EnrolledProject>> {
+    let report = enrolled_projects_report(flash_home)?;
+    if let Some(error) = report.errors.into_iter().next() {
+        bail!("{error}");
+    }
+    Ok(report.projects)
 }
 
 /// Paths tracked by Git in a workspace.

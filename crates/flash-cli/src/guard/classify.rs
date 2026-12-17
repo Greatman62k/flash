@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 
-use super::aliases::{is_reserved_command, lookup_alias};
+use super::aliases::{is_known_builtin, is_reserved_command, lookup_alias};
 use super::options::{is_global_attached_option, is_global_value_option, parse_args};
 use super::rules::{
     classify_fetch, classify_notes, classify_remote, classify_sparse_checkout,
@@ -181,15 +181,46 @@ fn split_command(args: &[OsString]) -> Option<(&OsStr, &[OsString])> {
 
 fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification {
     let Some(name) = subcommand.to_str() else {
-        return Classification::allow("unknown non-UTF-8 subcommand");
+        return Classification::guard("unknown non-UTF-8 Git command");
     };
     match name {
-        "reset" | "checkout" | "switch" | "restore" | "rm" | "rebase" | "merge" | "pull"
-        | "cherry-pick" | "revert" | "am" | "apply" | "gc" | "prune" | "filter-branch"
-        | "filter-repo" | "update-ref" | "read-tree" | "checkout-index" | "merge-file"
-        | "bisect" | "update-index" | "repack" | "maintenance" | "replace" => {
-            Classification::guard("guarded Git command")
-        }
+        "reset"
+        | "checkout"
+        | "switch"
+        | "restore"
+        | "rm"
+        | "rebase"
+        | "merge"
+        | "pull"
+        | "cherry-pick"
+        | "revert"
+        | "am"
+        | "apply"
+        | "gc"
+        | "prune"
+        | "filter-branch"
+        | "filter-repo"
+        | "update-ref"
+        | "read-tree"
+        | "checkout-index"
+        | "merge-file"
+        | "bisect"
+        | "update-index"
+        | "repack"
+        | "maintenance"
+        | "replace"
+        | "fast-import"
+        | "for-each-repo"
+        | "hook"
+        | "merge-index"
+        | "merge-recursive"
+        | "merge-recursive-ours"
+        | "merge-recursive-theirs"
+        | "merge-ours"
+        | "merge-subtree"
+        | "submodule--helper"
+        | "checkout--worker"
+        | "difftool" => Classification::guard("guarded Git command"),
         "clean" => classify_clean(args),
         "mv" => classify_mv(args),
         "stash" => classify_stash(args),
@@ -204,7 +235,8 @@ fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification 
         "remote" => classify_remote(args),
         "fetch" => classify_fetch(args),
         "notes" => classify_notes(args),
-        _ => Classification::allow("not a guarded Git command"),
+        _ if is_known_builtin(name) => Classification::allow("known Git built-in"),
+        _ => Classification::guard("unknown or external Git command"),
     }
 }
 
@@ -344,7 +376,9 @@ fn classify_submodule(args: &[OsString]) -> Classification {
         &['b'],
     );
     match parsed.first_positional().and_then(OsStr::to_str) {
-        Some("update" | "deinit") => Classification::guard("submodule update or deinit"),
+        Some("update" | "deinit" | "foreach") => {
+            Classification::guard("submodule update, deinit or foreach")
+        }
         _ => Classification::allow("submodule"),
     }
 }

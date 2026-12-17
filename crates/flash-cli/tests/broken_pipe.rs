@@ -107,10 +107,8 @@ fn flash_status_exits_quietly_when_piped_to_head() {
         pid: 1,
         updated_ms: now,
         last_check_ms: now,
-        last_snapshot_ms: None,
-        error: None,
-        watch_error: None,
         skipped_files,
+        ..WatcherStatus::default()
     };
     status.write(&vault_root).expect("write watcher status");
 

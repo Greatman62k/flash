@@ -131,3 +131,64 @@ fn wait_for_status(vault: &Vault) -> WatcherStatus {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn timeline_skips_excluded_directories_but_keeps_tracked_files() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("node_modules/pkg")).expect("create node_modules");
+    fs::create_dir_all(workspace.join("target/debug")).expect("create target");
+    fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    fs::create_dir_all(workspace.join("src")).expect("create src");
+    fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+    fs::write(workspace.join("node_modules/pkg/index.js"), b"ignored").expect("write ignored");
+    fs::write(workspace.join("node_modules/pkg/tracked.js"), b"tracked").expect("write tracked");
+    fs::write(workspace.join("target/debug/out"), b"build").expect("write build");
+    fs::write(workspace.join("src/main.rs"), b"main").expect("write main");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let config = WatchConfig {
+        tracked_files: vec![std::path::PathBuf::from("node_modules/pkg/tracked.js")],
+        ..fast_config()
+    };
+
+    let watcher = WatcherHandle::start(&vault, &workspace, config).expect("start watcher");
+    let entries = wait_for_snapshots(&vault, 1);
+    watcher.stop();
+    let latest = entries.first().expect("latest snapshot").id;
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, latest, &restored).expect("restore latest snapshot");
+
+    assert!(restored.join("src/main.rs").is_file());
+    assert!(restored.join("node_modules/pkg/tracked.js").is_file());
+    assert!(!restored.join("node_modules/pkg/index.js").exists());
+    assert!(!restored.join("target").exists());
+    assert!(!restored.join(".git").exists());
+}
+
+#[test]
+fn guard_checkpoint_still_includes_timeline_excluded_directories() {
+    use flash_engine::SnapshotKind;
+    use flash_engine::checkpoint::checkpoint;
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("node_modules/pkg")).expect("create node_modules");
+    fs::create_dir_all(workspace.join("target/debug")).expect("create target");
+    fs::write(workspace.join("node_modules/pkg/index.js"), b"ignored").expect("write ignored");
+    fs::write(workspace.join("target/debug/out"), b"build").expect("write build");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Guard, None).expect("guard checkpoint");
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, snapshot, &restored).expect("restore guard snapshot");
+
+    assert_eq!(
+        fs::read(restored.join("node_modules/pkg/index.js")).expect("read ignored"),
+        b"ignored"
+    );
+    assert_eq!(
+        fs::read(restored.join("target/debug/out")).expect("read build"),
+        b"build"
+    );
+}
