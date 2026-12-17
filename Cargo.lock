@@ -214,6 +214,7 @@ dependencies = [
  "clap",
  "directories",
  "flash-engine",
+ "rustix",
  "tempfile",
 ]
 

@@ -4,6 +4,10 @@ use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
 
+pub mod doctor;
+pub mod off;
+pub mod on;
+pub mod setup;
 pub mod undo;
 
 /// Instant undo for your whole workspace.
@@ -22,12 +26,24 @@ pub struct Cli {
 /// Commands available in this build.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Set up the Git wrapper and shell hooks.
+    Setup,
+
+    /// Start protecting this project.
+    On,
+
+    /// Stop protecting this project.
+    Off,
+
     /// Return to the state before the last guarded command.
     Undo {
         /// Confirm without an interactive terminal.
         #[arg(long)]
         yes: bool,
     },
+
+    /// Diagnose wrapper, service, watch limits, and disk.
+    Doctor,
 
     /// Run the background watcher daemon (reserved; not implemented yet).
     Daemon,
@@ -48,7 +64,11 @@ pub fn run(args: Vec<OsString>) -> u8 {
     };
 
     match cli.command {
+        Command::Setup => setup::run(),
+        Command::On => on::run(),
+        Command::Off => off::run(),
         Command::Undo { yes } => undo::run(yes),
+        Command::Doctor => doctor::run(),
         Command::Daemon => {
             eprintln!("flash: daemon is not implemented in this build; do not start it yet");
             1

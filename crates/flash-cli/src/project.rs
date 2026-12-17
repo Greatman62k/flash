@@ -50,3 +50,105 @@ pub fn find_workspace(start: &Path) -> Result<PathBuf> {
     }
     bail!("not inside a Git repository; run this command from a project")
 }
+
+/// Free-space floor used before auto-enrollment and protected writes.
+pub const FREE_SPACE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Current user's home directory.
+pub fn home_dir() -> Result<PathBuf> {
+    directories::UserDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .context("cannot determine home directory")
+}
+
+/// Available bytes on the filesystem containing `path` or its nearest parent.
+pub fn available_bytes(path: &Path) -> Result<u64> {
+    let mut current = path;
+    while !current.exists() {
+        current = current
+            .parent()
+            .context("path has no existing parent filesystem")?;
+    }
+    let stat = rustix::fs::statvfs(current)
+        .map_err(|error| anyhow::anyhow!("stat filesystem {}: {error}", current.display()))?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+/// Locate the real Git executable saved by setup or found on PATH.
+pub fn find_real_git(flash_home: &Path) -> Result<PathBuf> {
+    let saved = flash_home.join("real-git");
+    if saved.is_file() {
+        let bytes = fs::read(&saved).with_context(|| format!("read {}", saved.display()))?;
+        let trimmed = trim_newline(&bytes);
+        if !trimmed.is_empty() {
+            return path_from_bytes(trimmed)
+                .with_context(|| format!("decode real Git path {}", saved.display()));
+        }
+    }
+
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok());
+    let path_env = env::var_os("PATH").context("PATH is not set")?;
+    let wrapper_dir = flash_home.join("bin");
+    for dir in env::split_paths(&path_env) {
+        let candidate = dir.join("git");
+        if !candidate.is_file() || candidate.starts_with(&wrapper_dir) {
+            continue;
+        }
+        if let Some(current_exe) = &current_exe
+            && fs::canonicalize(&candidate).ok().as_ref() == Some(current_exe)
+        {
+            continue;
+        }
+        return Ok(candidate);
+    }
+    bail!("real Git not found on PATH; install Git and retry `flash setup`")
+}
+
+/// Whether protection is disabled for a project vault.
+pub fn is_disabled(vault_root: &Path) -> bool {
+    vault_root.join("DISABLED").is_file()
+}
+
+/// Mark a project vault as disabled.
+pub fn disable(vault_root: &Path) -> Result<()> {
+    let marker = vault_root.join("DISABLED");
+    fs::write(&marker, b"disabled\n").with_context(|| format!("write {}", marker.display()))?;
+    flash_engine::platform::set_private_file(&marker)
+        .with_context(|| format!("secure {}", marker.display()))?;
+    Ok(())
+}
+
+/// Remove the disabled marker, if present.
+pub fn enable(vault_root: &Path) -> Result<()> {
+    let marker = vault_root.join("DISABLED");
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", marker.display())),
+    }
+}
+
+fn trim_newline(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+    String::from_utf8(bytes.to_vec())
+        .map(PathBuf::from)
+        .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
+}

@@ -46,16 +46,35 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         bail!("not inside a Git repository; run this command inside a repository");
     };
     let vault_path = project::vault_path(&home, &root)?;
-    let vault = Vault::open(&vault_path).with_context(|| {
-        format!(
-            "project {} is not protected; run `flash on` there",
-            root.display()
-        )
-    })?;
+    if project::is_disabled(&vault_path) {
+        return exec_real_git(&real_git, git_args);
+    }
+    let vault = if vault_path.is_dir() {
+        Vault::open(&vault_path).with_context(|| {
+            format!(
+                "project {} is not protected; run `flash on` there",
+                root.display()
+            )
+        })?
+    } else {
+        auto_enroll(&home, &root, &vault_path)?
+    };
     let label = Some(format!("guard: {}", command_text(git_args)));
     checkpoint(&vault, &root, SnapshotKind::Guard, label)
         .context("checkpoint failed; Git was not run")?;
     exec_real_git(&real_git, git_args)
+}
+
+fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
+    let user_home = project::home_dir()?;
+    if root == user_home || root == Path::new("/") {
+        bail!("refusing to auto-enroll home or root; run `flash on` inside a project");
+    }
+    let available = project::available_bytes(home)?;
+    if available < project::FREE_SPACE_FLOOR {
+        bail!("not enough free space to protect this project; free at least 2 GiB and retry");
+    }
+    Vault::create(vault_path).context("auto-enroll vault")
 }
 
 fn read_real_git(home: &Path) -> Result<PathBuf> {
