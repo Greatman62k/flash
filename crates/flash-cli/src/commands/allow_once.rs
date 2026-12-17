@@ -1,0 +1,54 @@
+use std::io::{self, IsTerminal, Write};
+
+use anyhow::{Context, Result, bail};
+
+use crate::project;
+
+pub fn run() -> u8 {
+    match run_allow_once() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("flash: {error}");
+            1
+        }
+    }
+}
+
+fn run_allow_once() -> Result<()> {
+    let current = std::env::current_dir().context("read current directory")?;
+    let workspace = project::find_workspace(&current)?;
+    let home = project::flash_home()?;
+    let vault_root = project::vault_path(&home, &workspace)?;
+    if !vault_root.is_dir() {
+        bail!(
+            "project {} is not protected; run `flash on` there",
+            workspace.display()
+        );
+    }
+    if project::is_disabled(&vault_root) {
+        bail!(
+            "protection is off for {}; run `flash on` instead",
+            workspace.display()
+        );
+    }
+    if !io::stdin().is_terminal() {
+        bail!("`flash allow-once` needs an interactive terminal");
+    }
+    print!(
+        "Allow the next blocked Git command in {}? [y/N] ",
+        workspace.display()
+    );
+    io::stdout().flush().context("flush confirmation prompt")?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .context("read confirmation")?;
+    let answer = line.trim().to_ascii_lowercase();
+    if answer != "y" && answer != "yes" {
+        println!("flash: not allowed");
+        return Ok(());
+    }
+    project::write_allow_once(&vault_root)?;
+    println!("flash: the next blocked Git command will run once");
+    Ok(())
+}

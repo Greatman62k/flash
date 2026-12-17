@@ -22,7 +22,11 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Err(error) => {
             eprintln!("flash: BLOCKED {}", command_text(git_args));
             eprintln!("  reason: {error}");
-            eprintln!("  next:   fix the problem and retry");
+            if is_low_disk(&error) {
+                eprintln!("  next:   free space, or run `flash allow-once`");
+            } else {
+                eprintln!("  next:   fix the problem and retry, or run `flash allow-once`");
+            }
             1
         }
     }
@@ -60,8 +64,16 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         auto_enroll(&home, &root, &vault_path)?
     };
     let label = Some(format!("guard: {}", command_text(git_args)));
-    checkpoint(&vault, &root, SnapshotKind::Guard, label)
-        .context("checkpoint failed; Git was not run")?;
+    if let Err(error) = checkpoint(&vault, &root, SnapshotKind::Guard, label) {
+        if project::take_allow_once(&vault_path)? {
+            eprintln!(
+                "flash: allowing one guarded command without a checkpoint: {}",
+                command_text(git_args)
+            );
+            return exec_real_git(&real_git, git_args);
+        }
+        return Err(error).context("checkpoint failed; Git was not run");
+    }
     exec_real_git(&real_git, git_args)
 }
 
@@ -155,6 +167,15 @@ fn exec_real_git(real_git: &Path, args: &[OsString]) -> Result<u8> {
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .unwrap_or(1))
+}
+
+fn is_low_disk(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<flash_engine::Error>(),
+            Some(flash_engine::Error::LowDiskSpace { .. })
+        )
+    })
 }
 
 fn command_text(args: &[OsString]) -> String {

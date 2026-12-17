@@ -112,6 +112,47 @@ pub fn is_disabled(vault_root: &Path) -> bool {
     vault_root.join("DISABLED").is_file()
 }
 
+/// How long a one-time `allow-once` approval stays valid.
+pub const ALLOW_ONCE_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Record a one-time approval for the next blocked guarded command.
+pub fn write_allow_once(vault_root: &Path) -> Result<()> {
+    let marker = vault_root.join("ALLOW_ONCE");
+    let contents = format!("{}\n", current_ms());
+    fs::write(&marker, contents).with_context(|| format!("write {}", marker.display()))?;
+    flash_engine::platform::set_private_file(&marker)
+        .with_context(|| format!("secure {}", marker.display()))?;
+    Ok(())
+}
+
+/// Consume a one-time approval. Stale or malformed markers are removed and rejected.
+pub fn take_allow_once(vault_root: &Path) -> Result<bool> {
+    let marker = vault_root.join("ALLOW_ONCE");
+    let contents = match fs::read(&marker) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("read {}", marker.display())),
+    };
+    match fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("remove {}", marker.display())),
+    }
+    let issued_ms = String::from_utf8_lossy(&contents).trim().parse::<u64>();
+    let Ok(issued_ms) = issued_ms else {
+        return Ok(false);
+    };
+    let now = current_ms();
+    Ok(now >= issued_ms && now.saturating_sub(issued_ms) <= ALLOW_ONCE_TTL_MS)
+}
+
+fn current_ms() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
+}
+
 /// Mark a project vault as disabled.
 pub fn disable(vault_root: &Path) -> Result<()> {
     let marker = vault_root.join("DISABLED");

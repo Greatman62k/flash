@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+pub mod allow_once;
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
@@ -84,6 +85,9 @@ pub enum Command {
 
     /// Run the background watcher daemon.
     Daemon,
+
+    /// Allow the next blocked guarded Git command once.
+    AllowOnce,
 }
 
 /// Parse and execute the CLI, returning a process exit code.
@@ -117,5 +121,6 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Status => status::run(),
         Command::Doctor => doctor::run(),
         Command::Daemon => daemon::run(),
+        Command::AllowOnce => allow_once::run(),
     }
 }
