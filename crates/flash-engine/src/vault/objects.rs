@@ -146,7 +146,8 @@ impl Vault {
 
     pub(crate) fn put_blob_from_file_verified(&self, source: &Path) -> Result<CapturedBlob> {
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
-            let before = fs::metadata(source).map_err(|error| io_error("stat", source, error))?;
+            let before = fs::metadata(source)
+                .map_err(|error| capture_source_error("stat", source, error))?;
             if !before.is_file() {
                 return Err(Error::NotRegularFile {
                     path: source.to_path_buf(),
@@ -156,7 +157,7 @@ impl Vault {
             let temp = TempPath::new(unique_temp_path(&self.object_dir(ObjectKind::Blob)));
 
             if let Err(error) = reflink_or_copy(source, temp.path()) {
-                return Err(io_error("copy", source, error));
+                return Err(capture_source_error("copy", source, error));
             }
             platform::set_private_file(temp.path())
                 .map_err(|error| io_error("secure temporary file", temp.path(), error))?;
@@ -378,6 +379,16 @@ impl Vault {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io_error("stat", path, error)),
         }
+    }
+}
+
+fn capture_source_error(action: &'static str, path: &Path, source: io::Error) -> Error {
+    if source.kind() == io::ErrorKind::NotFound {
+        Error::WorkspaceChanged {
+            path: path.to_path_buf(),
+        }
+    } else {
+        io_error(action, path, source)
     }
 }
 

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::platform;
@@ -12,6 +13,9 @@ use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
 use crate::workspace::{
     ScanPolicy, ScanReport, ScannedEntry, capture_file, capture_symlink, scan_workspace_report,
 };
+
+const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
+const SNAPSHOT_RETRY_BASE_MS: u64 = 200;
 
 /// A snapshot built and stored but not yet made HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,39 @@ pub fn build_snapshot_report(
         Err(_) => StatCache::new(),
     };
 
+    let mut last_error = None;
+    for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+        match build_snapshot_attempt(vault, workspace, kind, label.clone(), policy, &mut cache) {
+            Ok(report) => {
+                cache.save(&cache_path)?;
+                return Ok(report);
+            }
+            Err(error)
+                if matches!(error, Error::WorkspaceChanged { .. })
+                    && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS =>
+            {
+                last_error = Some(error);
+                std::thread::sleep(retry_delay(attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Err(Error::WorkspaceChanged {
+            path: workspace.to_path_buf(),
+        }),
+    }
+}
+
+fn build_snapshot_attempt(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    policy: &ScanPolicy,
+    cache: &mut StatCache,
+) -> Result<SnapshotBuildReport> {
     let scan = scan_workspace_report(workspace, policy)?;
     let mut root = Node::Directory {
         children: BTreeMap::new(),
@@ -75,7 +112,7 @@ pub fn build_snapshot_report(
             EntryKind::Directory => (EntryKind::Directory, ObjectId::from_bytes([0; 32])),
             EntryKind::File | EntryKind::ExecutableFile => (
                 entry.kind(),
-                capture_file(vault, entry.absolute_path(), &mut cache)?,
+                capture_file(vault, entry.absolute_path(), cache)?,
             ),
             EntryKind::Symlink => (
                 EntryKind::Symlink,
@@ -104,7 +141,6 @@ pub fn build_snapshot_report(
         label,
     };
     let snapshot_id = vault.put_snapshot(&snapshot)?;
-    cache.save(&cache_path)?;
     Ok(SnapshotBuildReport {
         built: BuiltSnapshot {
             snapshot_id,
@@ -112,6 +148,11 @@ pub fn build_snapshot_report(
         },
         skipped_files: scan.skipped_large_files,
     })
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    let exponent = attempt.min(3) as u32;
+    Duration::from_millis(SNAPSHOT_RETRY_BASE_MS.saturating_mul(1u64 << exponent))
 }
 
 /// Make a built snapshot the new HEAD.
@@ -323,8 +364,10 @@ fn ensure_free_space(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
+    use crate::workspace::scan::set_before_stat_hook;
 
     #[test]
     fn ensure_unchanged_rejects_changes_between_scan_passes() {
@@ -342,5 +385,38 @@ mod tests {
             ensure_unchanged(&before, &after),
             Err(Error::WorkspaceChanged { .. })
         ));
+    }
+    #[test]
+    fn build_snapshot_retries_when_a_file_vanishes_during_scan() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("vanish.txt"), b"vanish").expect("write vanish");
+        fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+        let hook_workspace = workspace.clone();
+        let mut removed = false;
+        set_before_stat_hook(Some(Box::new(move |relative| {
+            if !removed && relative == Path::new("vanish.txt") {
+                let _ = fs::remove_file(hook_workspace.join(relative));
+                removed = true;
+            }
+        })));
+        let result = build_snapshot_report(
+            &vault,
+            &workspace,
+            SnapshotKind::Baseline,
+            None,
+            &ScanPolicy::checkpoint(),
+        );
+        set_before_stat_hook(None);
+
+        let report = result.expect("snapshot should retry after a file vanishes");
+        let restored = temp.path().join("restored");
+        crate::restore::restore_to_new_dir(&vault, report.built.snapshot_id, &restored)
+            .expect("restore");
+        assert!(restored.join("keep.txt").is_file());
+        assert!(!restored.join("vanish.txt").exists());
     }
 }

@@ -191,14 +191,17 @@ for 676 snapshots, and free disk fell by about 153 MiB over the hour.
 Finding: the first timing attempt failed with `failed to stat .../.git/objects/...: No such file or
 directory` because `git commit` ran automatic garbage collection and repacked loose objects while
 `flash on` was scanning `.git/objects`. The timing run was repeated with `git config gc.auto 0` and
-passed. This race is not fixed.
+passed. This race was later addressed by retrying snapshot builds when workspace entries vanish or the
+consistency pass reports `WorkspaceChanged`; the fix is covered by local tests and was not rerun in
+this VM.
 
 ## Summary of findings
 
 - Non-interactive bash (`bash -c`) bypasses the wrapper because bash does not read startup files.
 - First snapshot and full undo are very slow on ext4 because of per-file copy/fsync and because undo
   rewrites every file in the snapshot.
-- `flash on` can fail if Git auto-gc removes loose objects during the `.git` scan.
+- `flash on` could fail if Git auto-gc removed loose objects during the `.git` scan; addressed after
+  this VM run by bounded snapshot retries and covered by local tests.
 - The daemon can start a duplicate first snapshot when a project is enrolled while the service is already
   running, causing contention.
 - Retention/garbage collection is not scheduled automatically in this build; history grows until the

@@ -2,6 +2,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(test)]
+use std::cell::RefCell;
+
 use crate::error::{Error, Result};
 use crate::vault::EntryKind;
 use crate::vault::cache::FileFingerprint;
@@ -99,15 +102,17 @@ fn scan_dir(
     inside_skipped: bool,
 ) -> Result<()> {
     let dir = root.join(relative);
-    let read_dir = fs::read_dir(&dir).map_err(|error| io_error("read directory", &dir, error))?;
+    let read_dir = fs::read_dir(&dir).map_err(|error| scan_error("read directory", &dir, error))?;
 
     for entry in read_dir {
-        let entry = entry.map_err(|error| io_error("read directory entry", &dir, error))?;
+        let entry = entry.map_err(|error| scan_error("read directory entry", &dir, error))?;
         let name = entry.file_name();
         let child_relative = relative.join(&name);
         let absolute = root.join(&child_relative);
-        let metadata =
-            fs::symlink_metadata(&absolute).map_err(|error| io_error("stat", &absolute, error))?;
+        #[cfg(test)]
+        run_before_stat_hook(&child_relative);
+        let metadata = fs::symlink_metadata(&absolute)
+            .map_err(|error| scan_error("stat", &absolute, error))?;
         let fingerprint = FileFingerprint::from_metadata(&metadata);
 
         if metadata.file_type().is_dir() {
@@ -230,10 +235,38 @@ fn metadata_mode(_metadata: &fs::Metadata, kind: EntryKind) -> u32 {
     kind.default_mode()
 }
 
-fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> Error {
-    Error::Io {
-        action,
-        path: path.to_path_buf(),
-        source,
+fn scan_error(action: &'static str, path: &Path, source: std::io::Error) -> Error {
+    if source.kind() == std::io::ErrorKind::NotFound {
+        Error::WorkspaceChanged {
+            path: path.to_path_buf(),
+        }
+    } else {
+        Error::Io {
+            action,
+            path: path.to_path_buf(),
+            source,
+        }
     }
+}
+
+#[cfg(test)]
+type BeforeStatHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_STAT_HOOK: RefCell<Option<BeforeStatHook>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_stat_hook(hook: Option<BeforeStatHook>) {
+    BEFORE_STAT_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_before_stat_hook(path: &Path) {
+    BEFORE_STAT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
 }

@@ -18,7 +18,7 @@ fn capture_file_with(
     cache: &mut StatCache,
     capture: impl FnOnce(&Vault, &Path) -> Result<crate::vault::objects::CapturedBlob>,
 ) -> Result<ObjectId> {
-    let metadata = fs::metadata(source).map_err(|error| io_error("stat", source, error))?;
+    let metadata = fs::metadata(source).map_err(|error| capture_error("stat", source, error))?;
     if let Some(id) = cache.lookup(source, &metadata)
         && vault.object_path(ObjectKind::Blob, id).is_file()
     {
@@ -32,7 +32,8 @@ fn capture_file_with(
 
 /// Capture a symlink target as a blob without following the link.
 pub fn capture_symlink(vault: &Vault, source: &Path) -> Result<ObjectId> {
-    let target = fs::read_link(source).map_err(|error| io_error("read symlink", source, error))?;
+    let target =
+        fs::read_link(source).map_err(|error| capture_error("read symlink", source, error))?;
     vault.put_bytes(ObjectKind::Blob, &path_to_bytes(&target))
 }
 
@@ -48,11 +49,17 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
 }
 
-fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> Error {
-    Error::Io {
-        action,
-        path: path.to_path_buf(),
-        source,
+fn capture_error(action: &'static str, path: &Path, source: std::io::Error) -> Error {
+    if source.kind() == std::io::ErrorKind::NotFound {
+        Error::WorkspaceChanged {
+            path: path.to_path_buf(),
+        }
+    } else {
+        Error::Io {
+            action,
+            path: path.to_path_buf(),
+            source,
+        }
     }
 }
 
