@@ -36,6 +36,7 @@ pub(crate) fn incremental_tree(
         ) {
             Ok((root_tree, skipped)) => {
                 cache.save(&cache_path)?;
+                vault.save_verified_cache()?;
                 return Ok((root_tree, skipped));
             }
             Err(error) if matches!(error, Error::WorkspaceChanged { .. }) && attempt < 4 => {

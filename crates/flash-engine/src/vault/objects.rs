@@ -14,7 +14,7 @@ use crate::types::{ObjectId, Snapshot};
 use crate::vault::cache::FileFingerprint;
 use crate::vault::fs::{
     TempPath, create_unique_temp_file, hash_file, io_error, rename_temp, unique_temp_path,
-    write_atomic,
+    write_atomic, write_atomic_path_unsynced,
 };
 use crate::vault::snapshot::{decode_snapshot, encode_snapshot};
 use crate::vault::tree::Tree;
@@ -29,8 +29,14 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_PINS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 const MAX_VERIFIED_OBJECTS: usize = 100_000;
-static VERIFIED_OBJECTS: OnceLock<Mutex<HashMap<VerifiedObjectKey, FileFingerprint>>> =
-    OnceLock::new();
+const VERIFIED_CACHE_HEADER: &str = "flash-verified 1";
+static VERIFIED_OBJECTS: OnceLock<Mutex<VerifiedCacheState>> = OnceLock::new();
+
+#[derive(Default)]
+struct VerifiedCacheState {
+    entries: HashMap<VerifiedObjectKey, FileFingerprint>,
+    loaded: HashSet<PathBuf>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VerifiedObjectKey {
@@ -40,7 +46,7 @@ struct VerifiedObjectKey {
 }
 
 /// The kind of object stored in the vault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ObjectKind {
     Blob,
     Tree,
@@ -332,8 +338,9 @@ impl Vault {
     /// Verify an object once per unchanged metadata fingerprint.
     ///
     /// Object files are private and content-addressed. This cache avoids
-    /// re-reading every unchanged blob on each automatic checkpoint; restore
-    /// still hashes every byte it hands back to a workspace.
+    /// re-reading every unchanged blob on each checkpoint; restore still hashes
+    /// every byte it hands back to a workspace. Entries are persisted in the
+    /// vault keyed by object metadata and invalidated when that metadata changes.
     pub(crate) fn verify_object_cached(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
         let path = self.object_path(kind, id);
         let metadata = match fs::symlink_metadata(&path) {
@@ -359,19 +366,24 @@ impl Vault {
             kind,
             id,
         };
-        if let Some(cache) = VERIFIED_OBJECTS.get()
-            && let Ok(entries) = cache.lock()
-            && entries.get(&key).copied() == Some(fingerprint)
         {
-            return Ok(());
+            let cache = verified_cache();
+            let mut state = cache.lock().map_err(|_| Error::InvalidVaultLayout {
+                path: self.root.clone(),
+                reason: "verified object cache lock poisoned",
+            })?;
+            ensure_verified_cache_loaded(&mut state, &self.root);
+            if state.entries.get(&key).copied() == Some(fingerprint) {
+                return Ok(());
+            }
         }
         self.verify_object(kind, id)?;
-        let cache = VERIFIED_OBJECTS.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut entries) = cache.lock() {
-            if entries.len() >= MAX_VERIFIED_OBJECTS {
-                entries.clear();
+        let cache = verified_cache();
+        if let Ok(mut state) = cache.lock() {
+            if state.entries.len() >= MAX_VERIFIED_OBJECTS {
+                state.entries.clear();
             }
-            entries.insert(key, fingerprint);
+            state.entries.insert(key, fingerprint);
         }
         Ok(())
     }
@@ -391,14 +403,57 @@ impl Vault {
             kind,
             id,
         };
-        let cache = VERIFIED_OBJECTS.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut entries) = cache.lock() {
-            if entries.len() >= MAX_VERIFIED_OBJECTS {
-                entries.clear();
+        let cache = verified_cache();
+        if let Ok(mut state) = cache.lock() {
+            ensure_verified_cache_loaded(&mut state, &self.root);
+            if state.entries.len() >= MAX_VERIFIED_OBJECTS {
+                state.entries.clear();
             }
-            entries.insert(key, FileFingerprint::from_metadata(&metadata));
+            state
+                .entries
+                .insert(key, FileFingerprint::from_metadata(&metadata));
         }
         Ok(())
+    }
+
+    /// Persist verified object fingerprints for this vault.
+    pub(crate) fn save_verified_cache(&self) -> Result<()> {
+        let cache = verified_cache();
+        let mut entries = {
+            let mut state = cache.lock().map_err(|_| Error::InvalidVaultLayout {
+                path: self.root.clone(),
+                reason: "verified object cache lock poisoned",
+            })?;
+            ensure_verified_cache_loaded(&mut state, &self.root);
+            let mut entries = Vec::new();
+            for (key, fingerprint) in &state.entries {
+                if key.vault != self.root {
+                    continue;
+                }
+                let path = self.object_path(key.kind, key.id);
+                if fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                    metadata.is_file() && FileFingerprint::from_metadata(&metadata) == *fingerprint
+                }) {
+                    entries.push((key.kind, key.id, *fingerprint));
+                }
+            }
+            entries
+        };
+        entries.sort_by_key(|left| (left.0, left.1));
+        let mut text = String::from(VERIFIED_CACHE_HEADER);
+        text.push('\n');
+        for (kind, id, fingerprint) in entries {
+            text.push_str(&format!(
+                "{} {} {} {} {} {}\n",
+                kind.directory(),
+                id.to_hex(),
+                fingerprint.len,
+                fingerprint.mtime_ns,
+                fingerprint.ctime_ns,
+                fingerprint.inode
+            ));
+        }
+        write_atomic_path_unsynced(&self.root.join("VERIFIED"), text.as_bytes())
     }
 
     /// Read the latest snapshot id, if HEAD is empty.
@@ -568,6 +623,68 @@ impl Vault {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io_error("stat", path, error)),
         }
+    }
+}
+
+fn verified_cache() -> &'static Mutex<VerifiedCacheState> {
+    VERIFIED_OBJECTS.get_or_init(|| Mutex::new(VerifiedCacheState::default()))
+}
+
+fn ensure_verified_cache_loaded(state: &mut VerifiedCacheState, root: &Path) {
+    if state.loaded.contains(root) {
+        return;
+    }
+    if let Ok(contents) = fs::read_to_string(root.join("VERIFIED")) {
+        let mut lines = contents.lines();
+        if lines.next() == Some(VERIFIED_CACHE_HEADER) {
+            for line in lines {
+                if let Some((key, fingerprint)) = parse_verified_line(root, line) {
+                    state.entries.insert(key, fingerprint);
+                }
+            }
+        }
+    }
+    state.loaded.insert(root.to_path_buf());
+}
+
+fn parse_verified_line(root: &Path, line: &str) -> Option<(VerifiedObjectKey, FileFingerprint)> {
+    let mut parts = line.split_whitespace();
+    let kind = match parts.next()? {
+        "blob" => ObjectKind::Blob,
+        "tree" => ObjectKind::Tree,
+        "snap" => ObjectKind::Snapshot,
+        _ => return None,
+    };
+    let id = ObjectId::from_hex(parts.next()?).ok()?;
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let mtime_ns = parts.next()?.parse::<i128>().ok()?;
+    let ctime_ns = parts.next()?.parse::<i128>().ok()?;
+    let inode = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((
+        VerifiedObjectKey {
+            vault: root.to_path_buf(),
+            kind,
+            id,
+        },
+        FileFingerprint {
+            len,
+            mtime_ns,
+            ctime_ns,
+            inode,
+        },
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_verified_object_cache_for_test() {
+    if let Some(cache) = VERIFIED_OBJECTS.get()
+        && let Ok(mut state) = cache.lock()
+    {
+        state.entries.clear();
+        state.loaded.clear();
     }
 }
 

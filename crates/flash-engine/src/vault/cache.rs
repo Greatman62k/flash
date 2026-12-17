@@ -26,10 +26,10 @@ struct CacheEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
-    len: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-    inode: u64,
+    pub(crate) len: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
+    pub(crate) inode: u64,
 }
 
 impl FileFingerprint {

@@ -157,6 +157,7 @@ fn build_snapshot_report_with_modes(
         ) {
             Ok(report) => {
                 cache.save(&cache_path)?;
+                vault.save_verified_cache()?;
                 return Ok(report);
             }
             Err(error)
@@ -221,6 +222,7 @@ fn build_tree_report_with_modes(
         match build_tree_parts(vault, workspace, policy, &mut cache, mode_overrides) {
             Ok((root_tree, skipped_files)) => {
                 cache.save(&cache_path)?;
+                vault.save_verified_cache()?;
                 return Ok(TreeBuildReport {
                     root_tree,
                     skipped_files,
@@ -675,6 +677,8 @@ mod tests {
         drop(handle);
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("baseline");
+        assert!(vault.root().join("VERIFIED").is_file());
+        crate::vault::objects::clear_verified_object_cache_for_test();
         std::thread::sleep(std::time::Duration::from_millis(1_100));
 
         crate::vault::fs::set_hash_file_failure(true);
