@@ -9,7 +9,9 @@ pub use super::aliases::{
 use super::aliases::{BAD_ALIAS_TOKEN, is_alias_overridable, lookup_alias};
 pub use super::config::GitConfig;
 use super::config::os_string_from_bytes;
-use super::options::{is_global_attached_option, is_global_value_option, parse_args};
+use super::options::{
+    is_global_attached_option, is_global_flag_option, is_global_value_option, parse_args,
+};
 use super::rules::{
     SAFE_COMMANDS, classify_archive, classify_branch, classify_bundle, classify_clean,
     classify_commit, classify_config, classify_fetch, classify_format_patch, classify_mv,
@@ -193,7 +195,10 @@ pub fn global_options(args: &[OsString]) -> Vec<OsString> {
             index += 1;
             continue;
         }
-        if bytes.starts_with(b"-") && bytes.len() > 1 {
+        if matches!(arg.to_str(), Some("--version" | "-v" | "--help" | "-h")) {
+            break;
+        }
+        if is_global_flag_option(arg) {
             options.push(arg.clone());
             index += 1;
             continue;

@@ -160,6 +160,29 @@ pub(super) fn is_global_value_option(arg: &OsStr) -> bool {
     )
 }
 
+pub(super) fn is_global_flag_option(arg: &OsStr) -> bool {
+    matches!(
+        arg.to_str(),
+        Some(
+            "--html-path"
+                | "--man-path"
+                | "--info-path"
+                | "-p"
+                | "--paginate"
+                | "-P"
+                | "--no-pager"
+                | "--no-replace-objects"
+                | "--bare"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--exec-path"
+        )
+    )
+}
+
 pub(super) fn is_global_attached_option(arg: &OsStr) -> bool {
     let bytes = arg.as_encoded_bytes();
     (bytes.starts_with(b"-C") || bytes.starts_with(b"-c")) && bytes.len() > 2

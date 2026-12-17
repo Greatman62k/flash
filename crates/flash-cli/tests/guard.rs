@@ -113,6 +113,8 @@ fn s7_safe_commands_pass_through_with_same_output_and_exit_code() {
     for args in [
         &["status", "--short"][..],
         &["rev-parse", "--verify", "missing"][..],
+        &["--version"][..],
+        &["--help"][..],
     ] {
         let direct = Command::new(&git_path)
             .arg("-C")
