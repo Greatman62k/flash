@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::guard::classify::{AliasMap, Decision, classify, command_line_aliases, global_options};
+use crate::guard::classify::{
+    AliasMap, Decision, classify, command_line_aliases, global_options, worktree_remove_target,
+};
 use crate::project;
 
 const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -56,6 +58,9 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
     }
     let git_dir = git_dir_inside_project(&real_git, &globals, &root)?;
     wait_for_git_locks(&git_dir)?;
+    if let Some(target) = worktree_remove_target(git_args, &aliases) {
+        checkpoint_worktree_target(&home, &target)?;
+    }
     let vault = if vault_path.is_dir() {
         Vault::open(&vault_path).with_context(|| {
             format!(
@@ -78,6 +83,47 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         return Err(error).context("checkpoint failed; Git was not run");
     }
     exec_real_git(&real_git, git_args)
+}
+
+fn checkpoint_worktree_target(home: &Path, target: &OsStr) -> Result<()> {
+    let current = std::env::current_dir().context("read current directory")?;
+    let target_path = Path::new(target).to_path_buf();
+    let target_path = if target_path.is_absolute() {
+        target_path
+    } else {
+        current.join(target_path)
+    };
+    let target_root = fs::canonicalize(&target_path)
+        .with_context(|| format!("resolve worktree target {}", target_path.display()))?;
+    if !target_root.is_dir() {
+        bail!(
+            "worktree target {} is not a directory; cannot checkpoint it before removal",
+            target_root.display()
+        );
+    }
+    let vault_path = project::vault_path(home, &target_root)?;
+    if !vault_path.is_dir() {
+        bail!(
+            "worktree target {} is not protected; run `flash on` there before removing it",
+            target_root.display()
+        );
+    }
+    if project::is_disabled(&vault_path) {
+        bail!(
+            "protection is off for worktree target {}; run `flash on` there before removing it",
+            target_root.display()
+        );
+    }
+    let vault = Vault::open(&vault_path)
+        .with_context(|| format!("open vault for worktree target {}", target_root.display()))?;
+    checkpoint(
+        &vault,
+        &target_root,
+        SnapshotKind::Guard,
+        Some(format!("guard: worktree remove {}", target_root.display())),
+    )
+    .context("checkpoint target worktree failed; Git was not run")?;
+    Ok(())
 }
 
 fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {

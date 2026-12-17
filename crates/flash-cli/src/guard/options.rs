@@ -7,8 +7,10 @@ pub(super) struct ParsedArgs {
 }
 
 impl ParsedArgs {
-    pub(super) fn has_long(&self, name: &str) -> bool {
-        self.long.iter().any(|option| option == name)
+    pub(super) fn has_long(&self, full: &str) -> bool {
+        self.long
+            .iter()
+            .any(|option| !option.is_empty() && full.starts_with(option))
     }
 
     pub(super) fn has_short(&self, flag: char) -> bool {
@@ -16,7 +18,15 @@ impl ParsedArgs {
     }
 
     pub(super) fn first_positional(&self) -> Option<&OsStr> {
-        self.positionals.first().map(OsString::as_os_str)
+        self.positional(0)
+    }
+
+    pub(super) fn positional(&self, index: usize) -> Option<&OsStr> {
+        self.positionals.get(index).map(OsString::as_os_str)
+    }
+
+    pub(super) fn positional_count(&self) -> usize {
+        self.positionals.len()
     }
 }
 
@@ -55,6 +65,10 @@ pub(super) fn parse_args(
     parsed
 }
 
+fn is_value_long(name: &str, value_long: &[&str]) -> bool {
+    !name.is_empty() && value_long.iter().any(|full| full.starts_with(name))
+}
+
 fn parse_option(
     arg: &OsString,
     text: &str,
@@ -68,7 +82,7 @@ fn parse_option(
             None => (long, false),
         };
         parsed.long.push(name.to_string());
-        return if !has_value && value_long.contains(&name) {
+        return if !has_value && is_value_long(name, value_long) {
             2
         } else {
             1

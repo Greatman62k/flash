@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 
-use flash_cli::guard::classify::{AliasMap, Decision, classify, command_line_aliases};
+use flash_cli::guard::classify::{
+    AliasMap, Decision, classify, command_line_aliases, worktree_remove_target,
+};
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
@@ -49,8 +51,48 @@ fn guarded_commands_are_guarded() {
         &["read-tree", "HEAD"],
         &["checkout-index", "-a"],
         &["worktree", "remove", "../wt"],
+        &["worktree", "remove", "--force", "../wt"],
         &["submodule", "update"],
         &["submodule", "deinit"],
+        &["branch", "-C", "old", "new"],
+        &["sparse-checkout"],
+        &["sparse-checkout", "set", "src"],
+        &["sparse-checkout", "add", "src"],
+        &["sparse-checkout", "disable"],
+        &["sparse-checkout", "clean"],
+        &["merge-file", "a", "b", "c"],
+        &["bisect", "start"],
+        &["bisect", "run", "true"],
+        &["bisect", "reset"],
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+        &["symbolic-ref", "-d", "HEAD"],
+        &["symbolic-ref", "--delete", "HEAD"],
+        &["update-index", "--add", "file"],
+        &["repack", "-a", "-d"],
+        &["maintenance", "run"],
+        &["remote", "remove", "origin"],
+        &["remote", "rm", "origin"],
+        &["remote", "prune", "origin"],
+        &["fetch", "--prune"],
+        &["fetch", "-p"],
+        &["fetch", "--prune-tags"],
+        &["fetch", "-P"],
+        &["fetch", "--force"],
+        &["fetch", "-f"],
+        &["notes", "remove", "HEAD"],
+        &["notes", "prune"],
+        &["replace", "abc", "def"],
+        &["replace", "-l"],
+        &["commit", "--am"],
+        &["branch", "--del", "old"],
+        &["branch", "--for", "old", "new"],
+        &["tag", "--del", "v1"],
+        &["tag", "--for", "v1"],
+        &["mv", "--for", "a", "b"],
+        &["fetch", "--pru"],
+        &["fetch", "--for"],
+        &["fetch", "--prune-t"],
+        &["symbolic-ref", "--del", "HEAD"],
     ];
 
     for case in cases {
@@ -77,6 +119,29 @@ fn safe_commands_are_allowed() {
         &["reflog", "show"],
         &["worktree", "add", "../wt"],
         &["submodule", "status"],
+        &["clean", "--dry"],
+        &["clean", "--dry-r"],
+        &["clean", "--dr"],
+        &["commit", "--mess", "--amend"],
+        &["sparse-checkout", "list"],
+        &["sparse-checkout", "list", "--cone"],
+        &["symbolic-ref", "HEAD"],
+        &["symbolic-ref", "--short", "HEAD"],
+        &["symbolic-ref", "-q", "HEAD"],
+        &["remote", "-v"],
+        &["remote", "show", "origin"],
+        &["remote", "add", "origin", "url"],
+        &["remote", "rename", "old", "new"],
+        &["fetch"],
+        &["fetch", "origin", "main"],
+        &["fetch", "--all"],
+        &["fetch", "--dry-run"],
+        &["fetch", "--no-prune"],
+        &["fetch", "--no-force"],
+        &["notes", "list"],
+        &["notes", "show"],
+        &["notes", "add", "-m", "msg"],
+        &["worktree", "list"],
     ];
 
     for case in cases {
@@ -225,4 +290,22 @@ fn command_line_aliases_are_detected_and_resolved() {
     let builtin = args(&["-c", "alias.reset=status", "reset", "--hard"]);
     let aliases = command_line_aliases(&builtin);
     assert_eq!(classify(&builtin, &aliases).decision, Decision::Guard);
+}
+
+#[test]
+fn worktree_remove_target_is_extracted_after_alias_resolution() {
+    let aliases = AliasMap::new();
+    assert_eq!(
+        worktree_remove_target(&args(&["worktree", "remove", "--force", "../wt"]), &aliases),
+        Some(OsString::from("../wt"))
+    );
+    let mut aliases = AliasMap::new();
+    aliases.insert(
+        OsString::from("wt-rm"),
+        args(&["worktree", "remove", "--force"]),
+    );
+    assert_eq!(
+        worktree_remove_target(&args(&["wt-rm", "../wt"]), &aliases),
+        Some(OsString::from("../wt"))
+    );
 }

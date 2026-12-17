@@ -29,3 +29,6 @@
 - CI uses `actions/checkout@v7` (Node 24 runtime) to avoid the Node 20 deprecation warning; the matrix still covers `ubuntu-latest`, `macos-latest`, and `macos-15-intel`.
 - `flash status`, `flash log`, and `flash restore` fall back to a vault's stored `WORKSPACE` path when `.git` is missing, selecting the deepest enrolled workspace that contains the current directory.
 - CLI list output uses a broken-pipe-safe printer: `flash log | head -1` exits 0 without panicking; `log`, `status`, restore/undo previews, and doctor problem output stop quietly when the reader closes the pipe.
+- `worktree remove` requires the target worktree to have a protected vault and takes a guard checkpoint of that target before the main-repository checkpoint and command; unprotected or disabled targets are blocked.
+- Long options are matched by unambiguous-style prefix (`--am` matches `--amend`, `--pru` matches `--prune`), and value-taking long options consume their value by the same prefix matching.
+- Additional guarded commands/options: `branch -C`, `sparse-checkout` except `list`, `merge-file`, `bisect`, `symbolic-ref` writes, `update-index`, `repack`, `maintenance`, `remote remove`/`rm`/`prune`, `fetch` with prune/force, `notes remove`/`prune`, and `replace`.

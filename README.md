@@ -91,6 +91,7 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 - The timeline skips `node_modules`, `target`, similar build folders and files over 256 MiB.
   Guard checkpoints include them.
 - Guarded commands are blocked in linked worktrees and submodules.
+- Force push is not guarded. Flash protects the local workspace, not remote history.
 - macOS extended attributes and file flags are not preserved.
 - Flash is not a backup against disk failure, or a security boundary against a hostile agent.
 

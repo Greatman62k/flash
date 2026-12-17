@@ -4,6 +4,10 @@ use std::ffi::{OsStr, OsString};
 
 use super::aliases::{is_reserved_command, lookup_alias};
 use super::options::{is_global_attached_option, is_global_value_option, parse_args};
+use super::rules::{
+    classify_fetch, classify_notes, classify_remote, classify_sparse_checkout,
+    classify_symbolic_ref,
+};
 
 pub use super::aliases::{AliasMap, command_line_aliases};
 
@@ -22,14 +26,14 @@ pub struct Classification {
 }
 
 impl Classification {
-    fn allow(reason: &'static str) -> Self {
+    pub(super) fn allow(reason: &'static str) -> Self {
         Self {
             decision: Decision::Allow,
             reason,
         }
     }
 
-    fn guard(reason: &'static str) -> Self {
+    pub(super) fn guard(reason: &'static str) -> Self {
         Self {
             decision: Decision::Guard,
             reason,
@@ -73,6 +77,46 @@ fn classify_with_depth(args: &[OsString], aliases: &AliasMap, depth: usize) -> C
     }
 
     classify_subcommand(subcommand, rest)
+}
+
+/// Return the target path of a `worktree remove` invocation, after alias resolution.
+pub fn worktree_remove_target(args: &[OsString], aliases: &AliasMap) -> Option<OsString> {
+    let resolved = resolve_command(args, aliases, 0)?;
+    let (subcommand, rest) = split_command(&resolved)?;
+    if subcommand.to_str() != Some("worktree") {
+        return None;
+    }
+    let parsed = parse_args(rest, &["reason", "expire"], &['b', 'B']);
+    if parsed.first_positional().and_then(OsStr::to_str) != Some("remove") {
+        return None;
+    }
+    parsed.positional(1).map(OsStr::to_os_string)
+}
+
+fn resolve_command(args: &[OsString], aliases: &AliasMap, depth: usize) -> Option<Vec<OsString>> {
+    if depth > MAX_ALIAS_DEPTH {
+        return None;
+    }
+    let (subcommand, rest) = split_command(args)?;
+    if subcommand.to_str().is_some_and(is_reserved_command) {
+        return Some(args.to_vec());
+    }
+    if let Some(expansion) = lookup_alias(aliases, subcommand) {
+        if expansion
+            .first()
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg.starts_with('!'))
+        {
+            return None;
+        }
+        if expansion.is_empty() {
+            return None;
+        }
+        let mut expanded = expansion.clone();
+        expanded.extend_from_slice(rest);
+        return resolve_command(&expanded, aliases, depth + 1);
+    }
+    Some(args.to_vec())
 }
 
 /// Return the global Git options that precede the subcommand.
@@ -142,7 +186,8 @@ fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification 
     match name {
         "reset" | "checkout" | "switch" | "restore" | "rm" | "rebase" | "merge" | "pull"
         | "cherry-pick" | "revert" | "am" | "apply" | "gc" | "prune" | "filter-branch"
-        | "filter-repo" | "update-ref" | "read-tree" | "checkout-index" => {
+        | "filter-repo" | "update-ref" | "read-tree" | "checkout-index" | "merge-file"
+        | "bisect" | "update-index" | "repack" | "maintenance" | "replace" => {
             Classification::guard("guarded Git command")
         }
         "clean" => classify_clean(args),
@@ -154,6 +199,11 @@ fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification 
         "reflog" => classify_reflog(args),
         "worktree" => classify_worktree(args),
         "submodule" => classify_submodule(args),
+        "sparse-checkout" => classify_sparse_checkout(args),
+        "symbolic-ref" => classify_symbolic_ref(args),
+        "remote" => classify_remote(args),
+        "fetch" => classify_fetch(args),
+        "notes" => classify_notes(args),
         _ => Classification::allow("not a guarded Git command"),
     }
 }
@@ -234,6 +284,7 @@ fn classify_branch(args: &[OsString]) -> Classification {
         || parsed.has_short('D')
         || parsed.has_short('f')
         || parsed.has_short('M')
+        || parsed.has_short('C')
         || parsed.has_long("delete")
         || parsed.has_long("force")
     {
