@@ -24,11 +24,14 @@ fn help_and_version_succeed() {
 }
 
 #[test]
-fn daemon_is_an_explicit_stub() {
-    let output = flash().arg("daemon").output().expect("run flash daemon");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("daemon is not implemented"));
+fn daemon_command_has_help() {
+    let output = flash()
+        .args(["daemon", "--help"])
+        .output()
+        .expect("run flash daemon --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("background watcher daemon"));
 }
 
 #[cfg(unix)]

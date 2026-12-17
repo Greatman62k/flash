@@ -19,6 +19,7 @@ fn run_on() -> Result<()> {
     let home = project::flash_home()?;
     let vault_root = project::vault_path(&home, &workspace)?;
     let vault = Vault::create(&vault_root)?;
+    project::write_workspace(&vault_root, &workspace)?;
     if vault.read_head()?.is_none() {
         checkpoint(
             &vault,

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
 
+pub mod daemon;
 pub mod doctor;
 pub mod off;
 pub mod on;
@@ -45,7 +46,7 @@ pub enum Command {
     /// Diagnose wrapper, service, watch limits, and disk.
     Doctor,
 
-    /// Run the background watcher daemon (reserved; not implemented yet).
+    /// Run the background watcher daemon.
     Daemon,
 }
 
@@ -69,9 +70,6 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Off => off::run(),
         Command::Undo { yes } => undo::run(yes),
         Command::Doctor => doctor::run(),
-        Command::Daemon => {
-            eprintln!("flash: daemon is not implemented in this build; do not start it yet");
-            1
-        }
+        Command::Daemon => daemon::run(),
     }
 }

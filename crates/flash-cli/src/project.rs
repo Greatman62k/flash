@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use flash_engine::ObjectId;
@@ -151,4 +152,88 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
+}
+
+/// One enrolled project discovered from vault metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledProject {
+    pub vault_root: PathBuf,
+    pub workspace: PathBuf,
+}
+
+/// Persist a vault's workspace path for the daemon.
+pub fn write_workspace(vault_root: &Path, workspace: &Path) -> Result<()> {
+    let path = vault_root.join("WORKSPACE");
+    fs::write(&path, path_bytes(workspace)).with_context(|| format!("write {}", path.display()))?;
+    flash_engine::platform::set_private_file(&path)
+        .with_context(|| format!("secure {}", path.display()))?;
+    Ok(())
+}
+
+/// List enrolled projects from `FLASH_HOME/projects`.
+pub fn enrolled_projects(flash_home: &Path) -> Result<Vec<EnrolledProject>> {
+    let projects_dir = flash_home.join("projects");
+    let entries = match fs::read_dir(&projects_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", projects_dir.display()));
+        }
+    };
+    let mut enrolled = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", projects_dir.display()))?;
+        let vault_root = entry.path();
+        if !vault_root.is_dir() {
+            continue;
+        }
+        let workspace_file = vault_root.join("WORKSPACE");
+        let bytes = match fs::read(&workspace_file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", workspace_file.display()));
+            }
+        };
+        let bytes = trim_newline(&bytes);
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Ok(workspace) = path_from_bytes(bytes) {
+            enrolled.push(EnrolledProject {
+                vault_root,
+                workspace,
+            });
+        }
+    }
+    enrolled.sort_by(|left, right| left.vault_root.cmp(&right.vault_root));
+    Ok(enrolled)
+}
+
+/// Paths tracked by Git in a workspace.
+pub fn tracked_files(flash_home: &Path, workspace: &Path) -> Result<Vec<PathBuf>> {
+    let real_git = find_real_git(flash_home)?;
+    let output = Command::new(real_git)
+        .arg("-C")
+        .arg(workspace)
+        .args(["ls-files", "-z"])
+        .output()
+        .context("run git ls-files")?;
+    if !output.status.success() {
+        bail!(
+            "git ls-files failed in {}: {}",
+            workspace.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut files = Vec::new();
+    for bytes in output.stdout.split(|byte| *byte == 0) {
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Ok(path) = path_from_bytes(bytes) {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }

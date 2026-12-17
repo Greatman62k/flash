@@ -30,6 +30,9 @@ fn run_setup() -> Result<()> {
         ],
     };
     setup_machine(&paths)?;
+    if let Err(error) = crate::service::install(&paths.flash_home, &paths.current_exe) {
+        eprintln!("flash: warning: background service was not installed: {error}");
+    }
     println!(
         "flash: setup complete; wrapper at {}",
         paths.flash_home.join("bin/git").display()

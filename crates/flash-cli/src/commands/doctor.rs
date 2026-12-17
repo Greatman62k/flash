@@ -38,6 +38,9 @@ fn run_doctor() -> Result<Vec<String>> {
         ],
     };
     let mut problems = doctor_machine(&paths, std::env::var_os("PATH").as_deref()).problems;
+    if let Err(error) = crate::service::check() {
+        problems.push(error.to_string());
+    }
 
     if let Ok(current) = std::env::current_dir()
         && let Ok(workspace) = project::find_workspace(&current)

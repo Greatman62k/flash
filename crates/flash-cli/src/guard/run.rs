@@ -74,7 +74,9 @@ fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
     if available < project::FREE_SPACE_FLOOR {
         bail!("not enough free space to protect this project; free at least 2 GiB and retry");
     }
-    Vault::create(vault_path).context("auto-enroll vault")
+    let vault = Vault::create(vault_path).context("auto-enroll vault")?;
+    project::write_workspace(vault_path, root)?;
+    Ok(vault)
 }
 
 fn read_real_git(home: &Path) -> Result<PathBuf> {
