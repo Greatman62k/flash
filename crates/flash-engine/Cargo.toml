@@ -1,0 +1,5 @@
+[package]
+name = "flash-engine"
+version.workspace = true
+edition.workspace = true
+description = "Flash engine: vault, checkpoints, restore, and watcher"

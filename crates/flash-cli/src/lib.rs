@@ -1,27 +1,21 @@
-//! Flashtrail library.
-//!
-//! The binary has two entry roles selected from `argv[0]`: the normal CLI and
-//! the `git` shim. The daemon is a CLI subcommand so it can share the same
-//! argument parser and error handling.
+#![forbid(unsafe_code)]
+
+//! Flash CLI and Git guard entry points.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-pub mod cli;
-pub mod config;
-pub mod engine;
-pub mod project;
+pub mod commands;
+pub mod guard;
 pub mod service;
-pub mod shim;
-pub mod watch;
 
 /// The role the current process was launched as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Normal `trail` command-line interface.
+    /// Normal `flash` command-line interface.
     Cli,
     /// The process was invoked through a `git` name, so it must guard Git.
-    Shim,
+    Guard,
 }
 
 /// Select the role from `argv[0]`.
@@ -30,7 +24,7 @@ pub enum Role {
 /// need to be converted to text.
 pub fn role_from_argv0(argv0: &OsStr) -> Role {
     if Path::new(argv0).file_stem() == Some(OsStr::new("git")) {
-        Role::Shim
+        Role::Guard
     } else {
         Role::Cli
     }
@@ -42,16 +36,15 @@ pub fn role_from_argv0(argv0: &OsStr) -> Role {
 /// the same entry point without spawning a process.
 pub fn run(mut args: Vec<OsString>) -> u8 {
     if args.is_empty() {
-        args.push(OsString::from("trail"));
+        args.push(OsString::from("flash"));
     }
 
-    let role = match args.first() {
-        Some(argv0) => role_from_argv0(argv0),
-        None => Role::Cli,
-    };
+    let argv0 = args
+        .first()
+        .map_or(OsStr::new("flash"), OsString::as_os_str);
 
-    match role {
-        Role::Shim => shim::run(args),
-        Role::Cli => cli::run(args),
+    match role_from_argv0(argv0) {
+        Role::Guard => guard::run(args),
+        Role::Cli => commands::run(args),
     }
 }

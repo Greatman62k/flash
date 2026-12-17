@@ -1,15 +1,15 @@
-//! Command-line interface for `trail`.
+//! Command-line interface for `flash`.
 
 use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
 
-/// A flight recorder for your code.
+/// Instant undo for your whole workspace.
 #[derive(Debug, Parser)]
 #[command(
-    name = "trail",
+    name = "flash",
     version,
-    about = "A flight recorder for your code",
+    about = "Instant undo for your whole workspace",
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -31,7 +31,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Err(error) => {
             let code = error.exit_code();
             if let Err(print_error) = error.print() {
-                eprintln!("trail: failed to print command-line error: {print_error}");
+                eprintln!("flash: failed to print command-line error: {print_error}");
                 return 1;
             }
             return u8::try_from(code).unwrap_or(1);
@@ -40,7 +40,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
 
     match cli.command {
         Command::Daemon => {
-            eprintln!("trail: daemon is not implemented in this build; do not start it yet");
+            eprintln!("flash: daemon is not implemented in this build; do not start it yet");
             1
         }
     }

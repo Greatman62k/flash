@@ -1,13 +1,13 @@
 use std::ffi::OsStr;
 
-use flashtrail::{Role, role_from_argv0};
+use flash_cli::{Role, role_from_argv0};
 
 #[test]
 fn recognizes_git_by_file_stem() {
-    assert_eq!(role_from_argv0(OsStr::new("git")), Role::Shim);
-    assert_eq!(role_from_argv0(OsStr::new("/usr/bin/git")), Role::Shim);
-    assert_eq!(role_from_argv0(OsStr::new("trail")), Role::Cli);
-    assert_eq!(role_from_argv0(OsStr::new("/usr/bin/trail")), Role::Cli);
+    assert_eq!(role_from_argv0(OsStr::new("git")), Role::Guard);
+    assert_eq!(role_from_argv0(OsStr::new("/usr/bin/git")), Role::Guard);
+    assert_eq!(role_from_argv0(OsStr::new("flash")), Role::Cli);
+    assert_eq!(role_from_argv0(OsStr::new("/usr/bin/flash")), Role::Cli);
 }
 
 #[cfg(unix)]

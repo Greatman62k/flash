@@ -1,38 +1,35 @@
-# Flashtrail: rules for coding agents
+# Flash: rules for coding agents
 
-Read `docs/SPEC.md` fully before writing code. It is the source of truth.
-Flashtrail protects people's code. A bug that loses data is worse than a missing feature.
+Read `FLASH_PLAN.md` fully before writing code. It is the source of truth.
+Flash protects people's code. A bug that loses data is worse than a missing feature.
 
 ## Safety invariants (never break these)
-1. A guarded Git command runs only after its checkpoint is committed. Any error blocks it.
-2. A stored object's content always matches its hash. Write to a temp file, hash that copy, fsync, rename.
-3. Never hardlink between the store and a working tree. Clone or copy only.
-4. The database references an object only after the object is safely on disk.
-5. `undo` and in-place restore take a checkpoint of the current state first.
-6. Garbage collection never removes the latest state or anything a pinned checkpoint uses.
-7. Stored files never leave the machine. Store directories are 0700, files are not readable by others.
-8. Never claim in code, output or README anything a test has not shown.
+1. A guarded Git command runs only after its checkpoint is saved and verified. Any error blocks it.
+2. A stored object's content always matches its name: write to a temp file, hash that copy, fsync, rename.
+3. Nothing references an object until it is safely on disk (`F_FULLFSYNC` once per batch on macOS).
+4. Never hardlink between the vault and a workspace. Clone or copy only.
+5. Never overwrite or delete what was not captured first.
+6. Never report "protected" or "verified" when a known problem exists.
+7. Vault directories are 0700, files are 0600. No network code. Nothing leaves the machine.
 
 ## Safety while developing
-- Never run destructive Git commands or `rm -rf` in this repository or in $HOME.
-- Every test creates its own temp directory and sets `FLASHTRAIL_HOME` inside it.
-- Tests never modify the real PATH, shell files or user services.
-- Agent wrecking tests run only inside a disposable container or VM.
+- Never run destructive Git commands or `rm -rf` in this repository or in the home folder.
+- Every test uses its own temp directory and its own `FLASH_HOME`.
+- Tests never change the real PATH, shell files or user services.
+- Agent wrecking tests run only in a disposable container or VM.
 
 ## Code
-- Rust stable. `cargo fmt` and `cargo clippy --all-targets -- -D warnings` must pass.
-- No `unwrap`, `expect` or `panic!` outside tests. Errors say what failed, on which path, and what to do.
-- Paths are `OsStr`/bytes, never assumed to be UTF-8.
-- Platform code lives only in `src/service/` and clearly marked `cfg` blocks.
-- `engine/` knows nothing about the CLI or the shim.
-- Keep functions small and modules focused. Comment the reason, not the syntax.
-- A new dependency needs one line in `docs/DECISIONS.md` explaining why.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass on Linux and macOS.
+- `#![forbid(unsafe_code)]`. No async runtime.
+- No `unwrap`, `expect` or `panic!` outside tests. Errors say what failed, why, and what to do.
+- Paths are bytes, not assumed UTF-8.
+- No `utils.rs` or `helpers.rs`. Files under 400 lines, functions under 60.
+- A new dependency needs a one-line reason in `docs/DECISIONS.md`.
 
 ## Workflow
-- One milestone task at a time, in the order in SPEC. No extras.
+- One task at a time, in dependency order. No extras.
 - Write the failing test first for anything that saves, restores, deletes or classifies.
-- Small commits, Conventional Commits (`feat:`, `fix:`, `test:`, `docs:`).
-- Never weaken or delete a test to make it pass.
-- If the SPEC is wrong or unclear, stop and ask. Record the answer in `docs/DECISIONS.md`.
-- Done means: fmt, clippy and tests pass, and you report what you did not verify.
-- After each task add a line to `docs/BUILD_LOG.md`: date, task, agent, model (only if known), result.
+- Never weaken a test to make it pass. Small commits, Conventional Commits.
+- If this plan is wrong or unclear, stop and ask the owner, then record the answer.
+- Report what you did not verify. Log each task in `docs/BUILD-LOG.md`: task, agent, model if known,
+  result. Never invent entries.

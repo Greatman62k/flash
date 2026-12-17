@@ -1,29 +1,29 @@
 use std::process::Command;
 
-fn trail() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_trail"))
+fn flash() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_flash"))
 }
 
 #[test]
 fn help_and_version_succeed() {
-    let help = trail().arg("--help").output().expect("run trail --help");
+    let help = flash().arg("--help").output().expect("run flash --help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("A flight recorder for your code"));
+    assert!(stdout.contains("Instant undo for your whole workspace"));
     assert!(stdout.contains("daemon"));
 
-    let version = trail()
+    let version = flash()
         .arg("--version")
         .output()
-        .expect("run trail --version");
+        .expect("run flash --version");
     assert!(version.status.success());
     let stdout = String::from_utf8_lossy(&version.stdout);
-    assert!(stdout.starts_with("trail "));
+    assert!(stdout.starts_with("flash "));
 }
 
 #[test]
 fn daemon_is_an_explicit_stub() {
-    let output = trail().arg("daemon").output().expect("run trail daemon");
+    let output = flash().arg("daemon").output().expect("run flash daemon");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("daemon is not implemented"));
@@ -31,19 +31,19 @@ fn daemon_is_an_explicit_stub() {
 
 #[cfg(unix)]
 #[test]
-fn git_argv0_selects_the_shim_stub() {
+fn git_argv0_selects_the_guard_stub() {
     use std::os::unix::process::CommandExt;
 
-    let output = trail().arg0("git").output().expect("run as git");
+    let output = flash().arg0("git").output().expect("run as git");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("git shim is not implemented"));
+    assert!(stderr.contains("git guard is not implemented"));
 }
 
 #[test]
 fn no_args_shows_usage_and_fails() {
-    let output = trail().output().expect("run trail");
+    let output = flash().output().expect("run flash");
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Usage: trail"));
+    assert!(stderr.contains("Usage: flash"));
 }
