@@ -80,7 +80,7 @@ pub fn create_temp_file(path: &Path) -> io::Result<File> {
 /// Flush a file to durable storage.
 #[cfg(target_os = "macos")]
 pub fn sync_file(file: &File) -> io::Result<()> {
-    rustix::fs::fcntl_fullfsync(file)
+    rustix::fs::fcntl_fullfsync(file).map_err(io::Error::from)
 }
 
 /// Flush a file to durable storage.
