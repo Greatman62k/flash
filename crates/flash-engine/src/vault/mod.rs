@@ -1,6 +1,7 @@
 //! Content-addressed vault storage.
 
 pub mod cache;
+pub(crate) mod fs;
 pub mod objects;
 pub mod snapshot;
 pub mod tree;

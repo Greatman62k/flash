@@ -72,6 +72,15 @@ pub enum Error {
     #[error("invalid workspace path {path}: {reason}; check the workspace and retry")]
     InvalidWorkspace { path: PathBuf, reason: &'static str },
 
+    #[error("snapshot history is invalid: {reason}; repair or replace the vault")]
+    InvalidHistory { reason: &'static str },
+
+    #[error("restore target {path} is not empty; choose a new or empty directory")]
+    TargetNotEmpty { path: PathBuf },
+
+    #[error("invalid restore target {path}: {reason}; choose a writable directory")]
+    InvalidTarget { path: PathBuf, reason: &'static str },
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 

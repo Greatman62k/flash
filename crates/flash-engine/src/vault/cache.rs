@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::types::ObjectId;
-use crate::vault::objects::write_atomic_path;
+use crate::vault::fs::write_atomic_path;
 
 const CACHE_HEADER: &str = "flash-cache 1";
 const RACY_WINDOW_MS: i128 = 1_000;
