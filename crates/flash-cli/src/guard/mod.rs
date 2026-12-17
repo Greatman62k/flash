@@ -4,6 +4,8 @@
 //! then it refuses to pass through so a mistaken installation cannot silently
 //! bypass the protection path.
 
+pub mod classify;
+
 use std::ffi::OsString;
 
 /// Run the guard role.

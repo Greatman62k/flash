@@ -1,0 +1,152 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+
+use flash_cli::guard::classify::{AliasMap, Decision, classify};
+
+fn args(values: &[&str]) -> Vec<OsString> {
+    values.iter().map(OsString::from).collect()
+}
+
+fn classify_args(values: &[&str]) -> Decision {
+    classify(&args(values), &AliasMap::new()).decision
+}
+
+#[test]
+fn guarded_commands_are_guarded() {
+    let cases: &[&[&str]] = &[
+        &["reset", "--hard"],
+        &["clean", "-fdx"],
+        &["checkout", "--", "."],
+        &["switch", "main"],
+        &["restore", "."],
+        &["rm", "file"],
+        &["mv", "-f", "a", "b"],
+        &["stash"],
+        &["stash", "push"],
+        &["rebase", "main"],
+        &["merge", "feature"],
+        &["pull"],
+        &["cherry-pick", "abc"],
+        &["revert", "abc"],
+        &["am", "patch"],
+        &["apply", "patch"],
+        &["commit", "--amend"],
+        &["branch", "-d", "old"],
+        &["branch", "-D", "old"],
+        &["branch", "-f", "old", "new"],
+        &["branch", "-M", "old"],
+        &["tag", "-d", "v1"],
+        &["tag", "-f", "v1"],
+        &["reflog", "expire", "--all"],
+        &["reflog", "delete", "HEAD@{1}"],
+        &["gc"],
+        &["prune"],
+        &["filter-branch"],
+        &["filter-repo"],
+        &["update-ref", "refs/heads/main", "abc"],
+        &["read-tree", "HEAD"],
+        &["checkout-index", "-a"],
+        &["worktree", "remove", "../wt"],
+        &["submodule", "update"],
+        &["submodule", "deinit"],
+    ];
+
+    for case in cases {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+}
+
+#[test]
+fn safe_commands_are_allowed() {
+    let cases: &[&[&str]] = &[
+        &["status"],
+        &["log"],
+        &["diff"],
+        &["add", "file"],
+        &["commit", "-m", "message"],
+        &["clean", "-n"],
+        &["clean", "--dry-run"],
+        &["stash", "list"],
+        &["stash", "show"],
+        &["mv", "a", "b"],
+        &["branch"],
+        &["branch", "-m", "old"],
+        &["tag", "v1"],
+        &["reflog", "show"],
+        &["worktree", "add", "../wt"],
+        &["submodule", "status"],
+    ];
+
+    for case in cases {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn global_options_before_the_subcommand_are_handled() {
+    assert_eq!(
+        classify_args(&["-C", "/tmp/repo", "reset", "--hard"]),
+        Decision::Guard
+    );
+    assert_eq!(
+        classify_args(&["-c", "core.pager=cat", "status"]),
+        Decision::Allow
+    );
+    assert_eq!(
+        classify_args(&["--git-dir=/tmp/repo/.git", "clean", "-fdx"]),
+        Decision::Guard
+    );
+    assert_eq!(
+        classify_args(&["--work-tree", "/tmp/work", "checkout", "--", "."]),
+        Decision::Guard
+    );
+    assert_eq!(classify_args(&["--no-pager", "log"]), Decision::Allow);
+}
+
+#[test]
+fn option_values_are_not_mistaken_for_flags() {
+    assert_eq!(classify_args(&["commit", "-m", "--amend"]), Decision::Allow);
+    assert_eq!(
+        classify_args(&["commit", "--message", "--amend"]),
+        Decision::Allow
+    );
+    assert_eq!(classify_args(&["tag", "-m", "-d", "v1"]), Decision::Allow);
+    assert_eq!(classify_args(&["clean", "-e", "-n", "-f"]), Decision::Guard);
+    assert_eq!(
+        classify_args(&["mv", "-n", "-f", "a", "b"]),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn aliases_are_resolved_and_shell_aliases_are_guarded() {
+    let mut aliases = HashMap::new();
+    aliases.insert(OsString::from("co"), args(&["checkout"]));
+    aliases.insert(OsString::from("st"), args(&["status"]));
+    aliases.insert(OsString::from("wipe"), args(&["!rm -rf ."]));
+    aliases.insert(OsString::from("nested"), args(&["co"]));
+    aliases.insert(OsString::from("cleanup"), args(&["clean"]));
+    aliases.insert(OsString::from("a"), args(&["b"]));
+    aliases.insert(OsString::from("b"), args(&["a"]));
+
+    assert_eq!(
+        classify(&args(&["co", "--", "."]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(classify(&args(&["st"]), &aliases).decision, Decision::Allow);
+    assert_eq!(
+        classify(&args(&["wipe"]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify(&args(&["nested"]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify(&args(&["cleanup", "-n"]), &aliases).decision,
+        Decision::Allow
+    );
+    assert_eq!(classify(&args(&["a"]), &aliases).decision, Decision::Guard);
+}
