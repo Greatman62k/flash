@@ -59,6 +59,19 @@ pub enum Error {
     #[error("invalid stat cache at {path}: {reason}; rebuild the cache by rescanning")]
     InvalidCache { path: PathBuf, reason: &'static str },
 
+    #[error(
+        "malformed snapshot encoding: {reason}; the stored snapshot is damaged and cannot be restored"
+    )]
+    MalformedSnapshot { reason: &'static str },
+
+    #[error(
+        "unsupported snapshot encoding version {version}; use a Flash version that supports this vault"
+    )]
+    UnsupportedSnapshotVersion { version: u8 },
+
+    #[error("invalid workspace path {path}: {reason}; check the workspace and retry")]
+    InvalidWorkspace { path: PathBuf, reason: &'static str },
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 

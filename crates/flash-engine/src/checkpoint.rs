@@ -1,0 +1,174 @@
+//! Checkpoint construction and commit.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::types::{ObjectId, Snapshot, SnapshotKind};
+use crate::vault::cache::{StatCache, now_ms};
+use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
+use crate::workspace::{ScanPolicy, capture_file, capture_symlink, scan_workspace};
+
+/// A snapshot built and stored but not yet made HEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltSnapshot {
+    pub snapshot_id: ObjectId,
+    pub root_tree: ObjectId,
+}
+
+/// Take the project lock, build a snapshot, and make it HEAD.
+pub fn checkpoint(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+) -> Result<ObjectId> {
+    let _lock = vault.lock()?;
+    let built = build_snapshot(vault, workspace, kind, label)?;
+    commit_snapshot(vault, built.snapshot_id)?;
+    Ok(built.snapshot_id)
+}
+
+/// Build and store a snapshot without changing HEAD.
+pub fn build_snapshot(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+) -> Result<BuiltSnapshot> {
+    let cache_path = vault.root().join("cache");
+    let mut cache = match StatCache::load(&cache_path) {
+        Ok(cache) => cache,
+        Err(_) => StatCache::new(),
+    };
+
+    let scanned = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let mut root = Node::Directory(BTreeMap::new());
+    for entry in scanned {
+        let id = match entry.kind() {
+            EntryKind::File | EntryKind::ExecutableFile => {
+                capture_file(vault, entry.absolute_path(), &mut cache)?
+            }
+            EntryKind::Symlink => capture_symlink(vault, entry.absolute_path())?,
+            EntryKind::Directory => continue,
+        };
+        insert_node(
+            &mut root,
+            &path_components(entry.relative_path())?,
+            entry.kind(),
+            id,
+            entry.relative_path(),
+        )?;
+    }
+
+    let root_tree = write_tree(vault, &root)?;
+    let snapshot = Snapshot {
+        root: root_tree,
+        parent: vault.read_head()?,
+        time_ms: now_ms(),
+        kind,
+        label,
+    };
+    let snapshot_id = vault.put_snapshot(&snapshot)?;
+    cache.save(&cache_path)?;
+    Ok(BuiltSnapshot {
+        snapshot_id,
+        root_tree,
+    })
+}
+
+/// Make a built snapshot the new HEAD.
+pub fn commit_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    vault.write_head(snapshot_id)
+}
+
+enum Node {
+    Directory(BTreeMap<Vec<u8>, Node>),
+    File { kind: EntryKind, id: ObjectId },
+}
+
+fn insert_node(
+    node: &mut Node,
+    components: &[Vec<u8>],
+    kind: EntryKind,
+    id: ObjectId,
+    path: &Path,
+) -> Result<()> {
+    let Some((first, rest)) = components.split_first() else {
+        return Err(Error::InvalidWorkspace {
+            path: path.to_path_buf(),
+            reason: "empty relative path",
+        });
+    };
+    let Node::Directory(children) = node else {
+        return Err(Error::InvalidWorkspace {
+            path: path.to_path_buf(),
+            reason: "path collides with a file",
+        });
+    };
+    if rest.is_empty() {
+        if children.contains_key(first) {
+            return Err(Error::InvalidWorkspace {
+                path: path.to_path_buf(),
+                reason: "duplicate workspace path",
+            });
+        }
+        children.insert(first.clone(), Node::File { kind, id });
+        return Ok(());
+    }
+    let child = children
+        .entry(first.clone())
+        .or_insert_with(|| Node::Directory(BTreeMap::new()));
+    insert_node(child, rest, kind, id, path)
+}
+
+fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
+    let Node::Directory(children) = node else {
+        return Err(Error::InvalidWorkspace {
+            path: PathBuf::from("."),
+            reason: "root is not a directory",
+        });
+    };
+    let mut entries = Vec::with_capacity(children.len());
+    for (name, child) in children {
+        match child {
+            Node::Directory(_) => {
+                let id = write_tree(vault, child)?;
+                entries.push(TreeEntry::new(name.clone(), EntryKind::Directory, id));
+            }
+            Node::File { kind, id } => {
+                entries.push(TreeEntry::new(name.clone(), *kind, *id));
+            }
+        }
+    }
+    let tree = Tree::new(entries)?;
+    vault.put_tree(&tree)
+}
+
+fn path_components(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => components.push(component_bytes(name)),
+            _ => {
+                return Err(Error::InvalidWorkspace {
+                    path: path.to_path_buf(),
+                    reason: "path contains a non-normal component",
+                });
+            }
+        }
+    }
+    Ok(components)
+}
+
+#[cfg(unix)]
+fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    name.as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    name.to_string_lossy().as_bytes().to_vec()
+}

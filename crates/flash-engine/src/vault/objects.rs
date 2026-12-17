@@ -7,8 +7,9 @@ use reflink_copy::reflink_or_copy;
 
 use crate::error::{Error, Result};
 use crate::platform;
-use crate::types::ObjectId;
+use crate::types::{ObjectId, Snapshot};
 use crate::vault::cache::FileFingerprint;
+use crate::vault::snapshot::{decode_snapshot, encode_snapshot};
 use crate::vault::tree::Tree;
 
 const FORMAT_BODY: &str = "flash-vault\nversion=1\n";
@@ -201,6 +202,17 @@ impl Vault {
     /// Store a canonical tree object.
     pub fn put_tree(&self, tree: &Tree) -> Result<ObjectId> {
         self.put_bytes(ObjectKind::Tree, &tree.encode())
+    }
+
+    /// Store a snapshot object.
+    pub fn put_snapshot(&self, snapshot: &Snapshot) -> Result<ObjectId> {
+        self.put_bytes(ObjectKind::Snapshot, &encode_snapshot(snapshot))
+    }
+
+    /// Read and decode a snapshot object.
+    pub fn read_snapshot(&self, id: ObjectId) -> Result<Snapshot> {
+        let bytes = self.read_object(ObjectKind::Snapshot, id)?;
+        decode_snapshot(&bytes)
     }
 
     /// Read an object and verify that its bytes match its id.

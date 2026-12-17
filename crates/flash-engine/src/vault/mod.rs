@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod objects;
+pub mod snapshot;
 pub mod tree;
 
 pub use cache::StatCache;
