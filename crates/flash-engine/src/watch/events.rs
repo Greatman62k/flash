@@ -1,21 +1,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use notify::Event;
-
 use super::WatchConfig;
 
-pub(super) fn should_react(event: &Event, workspace: &Path, config: &WatchConfig) -> bool {
-    if event.need_rescan() || event.paths.is_empty() {
-        return true;
-    }
-    event
-        .paths
-        .iter()
-        .any(|path| path_should_react(path, workspace, config))
-}
-
-fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> bool {
+pub(super) fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> bool {
     let Ok(relative) = path.strip_prefix(workspace) else {
         return false;
     };

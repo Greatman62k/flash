@@ -197,6 +197,27 @@ fn fresh_status_without_completed_reconciliation_is_not_protected() {
 }
 
 #[test]
+fn status_disk_size_is_cached_for_five_seconds() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let before = project_status(&vault, 10_000, 5_000)
+        .expect("first status")
+        .disk_bytes;
+
+    let filler = vault.root().join("objects").join("filler");
+    fs::write(&filler, b"more data").expect("write filler");
+    let cached = project_status(&vault, 12_000, 5_000)
+        .expect("cached status")
+        .disk_bytes;
+    assert_eq!(cached, before, "five-second cache must avoid a fresh scan");
+
+    let refreshed = project_status(&vault, 15_001, 5_000)
+        .expect("refreshed status")
+        .disk_bytes;
+    assert!(refreshed >= cached + 9, "{before} {cached} {refreshed}");
+}
+
+#[test]
 fn tracked_files_and_status_write_errors_are_not_protected() {
     let temp = tempdir().expect("temp dir");
     let vault = Vault::create(&temp.path().join("vault")).expect("create vault");

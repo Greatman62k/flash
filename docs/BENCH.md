@@ -22,16 +22,20 @@ The ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median
 
 ## Investigative controlled tests (2026-12-17)
 
-These are direct comparisons on the same host after the performance pass, not replacements for the
-official benchmark above. Each test used a fresh throwaway repository and `FLASH_HOME` on local ext4.
+These are direct same-host comparisons, not replacements for the official benchmark above. Each test
+used a fresh throwaway repository and `FLASH_HOME`. The first performance pass was measured before
+object-verification caching and event-path incremental reconciliation; the final pass includes both.
 
-| Test | Before | After |
+| Test | First pass | Final pass |
 |---|---:|---:|
-| 500 identical files, baseline | 0.239 s | 0.185 s |
-| 500 unique files, baseline | 1.552 s | 1.494 s |
-| 500-file guarded clean + undo | 1.456 s | 0.834 s |
+| 500 identical files, ext4 baseline | 0.239 s | 0.178 s |
+| 500 unique files, ext4 baseline | 1.552 s | 1.485 s |
+| 500-file guarded clean + undo | 1.456 s | 0.781 s |
+| 10,000 unique files, ext4 baseline | not measured at this scope | 29.628 s |
+| One-file event save in 10,000-file workspace | not measured at this scope | 384.0 ms |
+| 50k duplicate-content checkpoint (`bench.sh`) | 1,921.4 ms | 1,413.5 ms |
+| Watcher save after one write (`bench.sh`) | 1,900.9 ms | 1,424.0 ms |
 
-After the change, a separate 10,000 unique-file test measured 29.747 s for baseline and 15.560 s for
-undo, with all SHA-256 hashes matching. A 12-second idle watcher run left HEAD and the snapshot-object
-count unchanged. These tests did not cover the original VM environment, and cache-hit blobs are still
-fully rehashed.
+The 10,000-file undo measured 15.560 s after the first pass; it was not rerun in the final pass. A
+12-second idle watcher run left HEAD and the snapshot-object count unchanged. All SHA-256 recovery
+comparisons matched. These tests did not cover the original VM environment.

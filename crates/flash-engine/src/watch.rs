@@ -1,5 +1,6 @@
 //! Filesystem watcher and automatic timeline snapshots.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,9 +19,9 @@ use crate::workspace::ScanPolicy;
 
 mod config;
 mod events;
+mod incremental;
 mod status;
 pub use config::WatchConfig;
-use events::should_react;
 pub use status::WatcherStatus;
 
 const EVENT_QUEUE_CAPACITY: usize = 256;
@@ -214,6 +215,8 @@ struct LoopState {
     last_reconcile_ms: Option<u64>,
     last_reconcile_started_ms: Option<u64>,
     last_skipped: Vec<PathBuf>,
+    pending_paths: HashSet<PathBuf>,
+    force_full_save: bool,
     pending: bool,
     oldest_pending_ms: Option<u64>,
     last_event_ms: Option<u64>,
@@ -268,6 +271,8 @@ impl LoopState {
             last_reconcile_ms: None,
             last_reconcile_started_ms: None,
             last_skipped: Vec::new(),
+            pending_paths: HashSet::new(),
+            force_full_save: true,
             pending: false,
             oldest_pending_ms: None,
             last_event_ms: None,
@@ -284,9 +289,10 @@ impl LoopState {
         }
     }
 
-    fn save(&mut self) -> bool {
+    fn save(&mut self, full: bool, paths: &[PathBuf]) -> bool {
         let started_ms = crate::vault::cache::now_ms();
-        let result = save_if_changed(&self.vault, &self.workspace, &self.config);
+        let result =
+            save_if_changed_events(&self.vault, &self.workspace, &self.config, full, paths);
         let completed_ms = crate::vault::cache::now_ms();
         self.last_check_ms = completed_ms;
         let success = match result {
@@ -356,8 +362,8 @@ impl LoopState {
         self.watcher = watcher;
     }
 
-    fn save_and_report(&mut self) -> bool {
-        let success = self.save();
+    fn save_and_report(&mut self, full: bool, paths: &[PathBuf]) -> bool {
+        let success = self.save(full, paths);
         if success && self.coverage_ok() {
             self.event_error = None;
         }
@@ -419,13 +425,40 @@ impl LoopState {
     fn handle(&mut self, message: Message) -> bool {
         match message {
             Message::Event(Ok(event)) => {
-                if should_react(&event, &self.workspace, &self.config) {
+                if event.need_rescan() || event.paths.is_empty() {
+                    self.force_full_save = true;
                     self.mark_pending();
+                    return true;
                 }
+                let mut paths = Vec::new();
+                for path in &event.paths {
+                    let Ok(relative) = path.strip_prefix(&self.workspace) else {
+                        continue;
+                    };
+                    if relative.as_os_str().is_empty() {
+                        self.force_full_save = true;
+                        continue;
+                    }
+                    if events::path_should_react(path, &self.workspace, &self.config) {
+                        paths.push(relative.to_path_buf());
+                    }
+                }
+                if paths.is_empty() {
+                    return true;
+                }
+                if paths.len() > 1_000 {
+                    self.force_full_save = true;
+                } else {
+                    for path in paths {
+                        self.pending_paths.insert(path);
+                    }
+                }
+                self.mark_pending();
                 true
             }
             Message::Event(Err(error)) => {
                 self.event_error = Some(error.to_string());
+                self.force_full_save = true;
                 self.degraded = true;
                 self.reconciling = true;
                 self.mark_pending();
@@ -436,6 +469,7 @@ impl LoopState {
                 true
             }
             Message::Rescan => {
+                self.force_full_save = true;
                 self.attempt_save(Instant::now());
                 true
             }
@@ -458,6 +492,7 @@ impl LoopState {
                     }
                 }
                 self.mark_pending();
+                self.force_full_save = true;
                 self.recompute_degraded();
                 self.write_status(crate::vault::cache::now_ms());
                 true
@@ -467,10 +502,18 @@ impl LoopState {
 
     fn attempt_save(&mut self, now: Instant) {
         let sequence_before = self.event_seq.load(Ordering::Relaxed);
-        let success = self.save_and_report();
+        let full = self.force_full_save || !self.coverage_ok() || self.pending_paths.is_empty();
+        let paths: Vec<PathBuf> = self.pending_paths.iter().cloned().collect();
+        let success = self.save_and_report(full, &paths);
         self.last_rescan = now;
-        if success && self.event_seq.load(Ordering::Relaxed) == sequence_before {
-            self.clear_pending();
+        if success {
+            self.pending_paths.clear();
+            self.force_full_save = false;
+            if self.event_seq.load(Ordering::Relaxed) == sequence_before {
+                self.clear_pending();
+            }
+        } else {
+            self.force_full_save = true;
         }
         self.write_status(crate::vault::cache::now_ms());
     }
@@ -554,10 +597,13 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
     let mut state = LoopState::new(context);
     let _ = state.write_status(crate::vault::cache::now_ms());
     let initial_sequence = state.event_seq.load(Ordering::Relaxed);
-    let initial_success = state.save_and_report();
+    let initial_success = state.save_and_report(true, &[]);
     state.last_rescan = Instant::now();
-    if initial_success && state.event_seq.load(Ordering::Relaxed) == initial_sequence {
-        state.clear_pending();
+    if initial_success {
+        state.force_full_save = false;
+        if state.event_seq.load(Ordering::Relaxed) == initial_sequence {
+            state.clear_pending();
+        }
     }
     let _ = state.write_status(crate::vault::cache::now_ms());
     while !stop.load(Ordering::Relaxed) {
@@ -581,7 +627,18 @@ fn tracked_files_equal(current: &[PathBuf], next: &[PathBuf]) -> bool {
     current.len() == next.len() && current.iter().zip(next).all(|(left, right)| left == right)
 }
 
+#[cfg(test)]
 fn save_if_changed(vault: &Vault, workspace: &Path, config: &WatchConfig) -> Result<SaveOutcome> {
+    save_if_changed_events(vault, workspace, config, true, &[])
+}
+
+fn save_if_changed_events(
+    vault: &Vault,
+    workspace: &Path,
+    config: &WatchConfig,
+    full: bool,
+    event_paths: &[PathBuf],
+) -> Result<SaveOutcome> {
     let _lock = vault.lock()?;
     let previous_root = match vault.read_head()? {
         Some(id) => Some(vault.read_snapshot(id)?.root),
@@ -593,15 +650,42 @@ fn save_if_changed(vault: &Vault, workspace: &Path, config: &WatchConfig) -> Res
         skip_git_locks: true,
         max_file_bytes: Some(config.max_timeline_bytes),
     };
-    let report = build_tree_report(vault, workspace, &policy)?;
+    let Some(previous_root) = previous_root.filter(|_| !full) else {
+        return save_full_tree(vault, workspace, &policy);
+    };
+    let (root_tree, skipped_files) =
+        incremental::incremental_tree(vault, workspace, previous_root, event_paths, &policy)?;
+    if previous_root == root_tree {
+        return Ok(SaveOutcome {
+            snapshot: None,
+            skipped_files,
+        });
+    }
+    commit_auto_tree(vault, root_tree, skipped_files)
+}
+
+fn save_full_tree(vault: &Vault, workspace: &Path, policy: &ScanPolicy) -> Result<SaveOutcome> {
+    let report = build_tree_report(vault, workspace, policy)?;
+    let previous_root = match vault.read_head()? {
+        Some(id) => Some(vault.read_snapshot(id)?.root),
+        None => None,
+    };
     if previous_root == Some(report.root_tree) {
         return Ok(SaveOutcome {
             snapshot: None,
             skipped_files: report.skipped_files,
         });
     }
+    commit_auto_tree(vault, report.root_tree, report.skipped_files)
+}
+
+fn commit_auto_tree(
+    vault: &Vault,
+    root_tree: ObjectId,
+    skipped_files: Vec<PathBuf>,
+) -> Result<SaveOutcome> {
     let snapshot = Snapshot {
-        root: report.root_tree,
+        root: root_tree,
         parent: vault.read_head()?,
         time_ms: crate::vault::cache::now_ms(),
         kind: SnapshotKind::Auto,
@@ -611,7 +695,7 @@ fn save_if_changed(vault: &Vault, workspace: &Path, config: &WatchConfig) -> Res
     commit_snapshot(vault, snapshot_id)?;
     Ok(SaveOutcome {
         snapshot: Some(snapshot_id),
-        skipped_files: report.skipped_files,
+        skipped_files,
     })
 }
 
@@ -670,7 +754,7 @@ mod tests {
         fs::write(workspace.join("initial.txt"), b"initial").expect("write initial");
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let mut state = test_state(&workspace, &vault);
-        assert!(state.save_and_report());
+        assert!(state.save_and_report(true, &[]));
 
         fs::write(workspace.join("new.txt"), b"new").expect("write new");
         #[cfg(unix)]
@@ -732,7 +816,7 @@ mod tests {
         fs::write(workspace.join("file.txt"), b"content").expect("write file");
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let mut state = test_state(&workspace, &vault);
-        assert!(state.save_and_report());
+        assert!(state.save_and_report(true, &[]));
 
         state.last_check_ms = 10_000;
         state.last_capture_ms = Some(10_000);
@@ -771,7 +855,7 @@ mod tests {
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let mut state = test_state(&workspace, &vault);
         let before = crate::vault::cache::now_ms();
-        assert!(state.save_and_report());
+        assert!(state.save_and_report(true, &[]));
         state.write_status(crate::vault::cache::now_ms());
         let status = WatcherStatus::read(vault.root())
             .expect("read status")
@@ -814,7 +898,7 @@ mod tests {
             fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500))
                 .expect("lock blob dir");
         }
-        assert!(!state.save_and_report());
+        assert!(!state.save_and_report(true, &[]));
         assert!(state.pending);
         assert!(state.retry_at.is_some());
         assert!(state.oldest_pending_ms.is_some());
@@ -880,6 +964,110 @@ mod tests {
     }
 
     #[test]
+    fn relevant_event_paths_are_retained_for_incremental_save() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let file = workspace.join("file.txt");
+        fs::write(&file, b"content").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let mut state = test_state(&workspace, &vault);
+        state.force_full_save = false;
+        let event = notify::Event {
+            kind: notify::EventKind::Any,
+            paths: vec![file],
+            attrs: Default::default(),
+        };
+        state.handle(Message::Event(Ok(event)));
+        assert!(!state.force_full_save);
+        assert!(
+            state.pending_paths.contains(Path::new("file.txt")),
+            "relevant event path was not retained"
+        );
+    }
+
+    #[test]
+    fn incremental_save_updates_changed_paths_and_removals() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("nested")).expect("create workspace");
+        fs::write(workspace.join("nested/file.txt"), b"old").expect("write old");
+        fs::write(workspace.join("deleted.txt"), b"delete").expect("write delete");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        assert!(
+            save_if_changed(&vault, &workspace, &fast_config())
+                .expect("baseline")
+                .snapshot
+                .is_some()
+        );
+
+        fs::write(workspace.join("nested/file.txt"), b"new").expect("modify");
+        fs::remove_file(workspace.join("deleted.txt")).expect("remove");
+        fs::write(workspace.join("created.txt"), b"created").expect("create");
+        let outcome = save_if_changed_events(
+            &vault,
+            &workspace,
+            &fast_config(),
+            false,
+            &[
+                PathBuf::from("nested/file.txt"),
+                PathBuf::from("deleted.txt"),
+                PathBuf::from("created.txt"),
+            ],
+        )
+        .expect("incremental save");
+        assert!(outcome.snapshot.is_some());
+
+        let target = temp.path().join("restored");
+        let snapshot_id = vault.read_head().expect("head").expect("snapshot");
+        crate::restore::restore_to_new_dir(&vault, snapshot_id, &target)
+            .expect("restore incremental snapshot");
+        assert_eq!(
+            fs::read(target.join("nested/file.txt")).expect("read nested"),
+            b"new"
+        );
+        assert_eq!(
+            fs::read(target.join("created.txt")).expect("read created"),
+            b"created"
+        );
+        assert!(!target.join("deleted.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_save_preserves_parent_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        let nested = workspace.join("private");
+        fs::create_dir_all(&nested).expect("create workspace");
+        fs::write(nested.join("file.txt"), b"old").expect("write file");
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).expect("set private mode");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        save_if_changed(&vault, &workspace, &fast_config()).expect("baseline");
+
+        fs::write(nested.join("file.txt"), b"new").expect("modify");
+        save_if_changed_events(
+            &vault,
+            &workspace,
+            &fast_config(),
+            false,
+            &[PathBuf::from("private/file.txt")],
+        )
+        .expect("incremental save");
+        let target = temp.path().join("restored");
+        let snapshot_id = vault.read_head().expect("head").expect("snapshot");
+        crate::restore::restore_to_new_dir(&vault, snapshot_id, &target)
+            .expect("restore incremental snapshot");
+        let mode = fs::metadata(target.join("private"))
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
     fn unchanged_tracked_refresh_does_not_mark_pending() {
         let temp = tempdir().expect("temp dir");
         let workspace = temp.path().join("workspace");
@@ -887,7 +1075,7 @@ mod tests {
         fs::write(workspace.join("file.txt"), b"content").expect("write file");
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let mut state = test_state(&workspace, &vault);
-        assert!(state.save_and_report());
+        assert!(state.save_and_report(true, &[]));
         let head_before = vault.read_head().expect("read head");
         let snap_count_before = object_count(&vault, "snap");
         state.pending = false;

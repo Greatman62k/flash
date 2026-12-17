@@ -73,7 +73,25 @@ pub(crate) fn rename_temp(mut temp: TempPath, target: &Path, parent: &Path) -> R
     platform::sync_dir(parent).map_err(|error| io_error("sync directory", parent, error))
 }
 
+#[cfg(test)]
+thread_local! {
+    static HASH_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_hash_file_failure(fail: bool) {
+    HASH_FAILURE.with(|slot| slot.set(fail));
+}
+
 pub(crate) fn hash_file(path: &Path) -> Result<ObjectId> {
+    #[cfg(test)]
+    if HASH_FAILURE.with(std::cell::Cell::get) {
+        return Err(Error::Io {
+            action: "hash",
+            path: path.to_path_buf(),
+            source: io::Error::other("hash failure injected by test"),
+        });
+    }
     let mut file = File::open(path).map_err(|error| io_error("open", path, error))?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; 64 * 1024];

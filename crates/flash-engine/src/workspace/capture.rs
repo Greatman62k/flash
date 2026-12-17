@@ -39,7 +39,7 @@ fn capture_file_with(
         && vault.object_path(ObjectKind::Blob, id).is_file()
     {
         // A cache hit must not hide a damaged object: verify before reuse.
-        vault.verify_object(ObjectKind::Blob, id)?;
+        vault.verify_object_cached(ObjectKind::Blob, id)?;
         return Ok(id);
     }
 

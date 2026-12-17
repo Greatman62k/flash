@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,16 @@ const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_PINS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+const MAX_VERIFIED_OBJECTS: usize = 100_000;
+static VERIFIED_OBJECTS: OnceLock<Mutex<HashMap<VerifiedObjectKey, FileFingerprint>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VerifiedObjectKey {
+    vault: PathBuf,
+    kind: ObjectKind,
+    id: ObjectId,
+}
 
 /// The kind of object stored in the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -227,7 +237,7 @@ impl Vault {
             }
             let target = self.object_path(ObjectKind::Blob, id);
             if self.object_exists(&target)? {
-                self.verify_object(ObjectKind::Blob, id)?;
+                self.verify_object_cached(ObjectKind::Blob, id)?;
                 return Ok(CapturedBlob {
                     id,
                     fingerprint: before,
@@ -240,6 +250,7 @@ impl Vault {
                 .map_err(|error| io_error("sync temporary file", temp.path(), error))?;
             drop(file);
             rename_temp(temp, &target, &self.object_dir(ObjectKind::Blob))?;
+            self.remember_verified_object(ObjectKind::Blob, id)?;
             return Ok(CapturedBlob {
                 id,
                 fingerprint: before,
@@ -256,7 +267,7 @@ impl Vault {
         let id = ObjectId::from_content(bytes);
         let target = self.object_path(kind, id);
         if self.object_exists(&target)? {
-            self.verify_object(kind, id)?;
+            self.verify_object_cached(kind, id)?;
             return Ok(id);
         }
 
@@ -267,6 +278,7 @@ impl Vault {
             .map_err(|error| io_error("sync temporary file", temp.path(), error))?;
         drop(file);
         rename_temp(temp, &target, &self.object_dir(kind))?;
+        self.remember_verified_object(kind, id)?;
         Ok(id)
     }
 
@@ -313,6 +325,78 @@ impl Vault {
                 expected: id,
                 actual,
             });
+        }
+        Ok(())
+    }
+
+    /// Verify an object once per unchanged metadata fingerprint.
+    ///
+    /// Object files are private and content-addressed. This cache avoids
+    /// re-reading every unchanged blob on each automatic checkpoint; restore
+    /// still hashes every byte it hands back to a workspace.
+    pub(crate) fn verify_object_cached(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
+        let path = self.object_path(kind, id);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::CorruptObject {
+                    path,
+                    expected: id,
+                    actual: ObjectId::from_bytes([0; 32]),
+                });
+            }
+            Err(error) => return Err(io_error("read", &path, error)),
+        };
+        if !metadata.is_file() {
+            return Err(Error::InvalidVaultLayout {
+                path,
+                reason: "object is not a regular file",
+            });
+        }
+        let fingerprint = FileFingerprint::from_metadata(&metadata);
+        let key = VerifiedObjectKey {
+            vault: self.root.clone(),
+            kind,
+            id,
+        };
+        if let Some(cache) = VERIFIED_OBJECTS.get()
+            && let Ok(entries) = cache.lock()
+            && entries.get(&key).copied() == Some(fingerprint)
+        {
+            return Ok(());
+        }
+        self.verify_object(kind, id)?;
+        let cache = VERIFIED_OBJECTS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut entries) = cache.lock() {
+            if entries.len() >= MAX_VERIFIED_OBJECTS {
+                entries.clear();
+            }
+            entries.insert(key, fingerprint);
+        }
+        Ok(())
+    }
+
+    fn remember_verified_object(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
+        let path = self.object_path(kind, id);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| io_error("stat", &path, error))?;
+        if !metadata.is_file() {
+            return Err(Error::InvalidVaultLayout {
+                path,
+                reason: "object is not a regular file",
+            });
+        }
+        let key = VerifiedObjectKey {
+            vault: self.root.clone(),
+            kind,
+            id,
+        };
+        let cache = VERIFIED_OBJECTS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut entries) = cache.lock() {
+            if entries.len() >= MAX_VERIFIED_OBJECTS {
+                entries.clear();
+            }
+            entries.insert(key, FileFingerprint::from_metadata(&metadata));
         }
         Ok(())
     }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::vault::Vault;
+use crate::vault::fs::write_atomic_path_unsynced;
 use crate::watch::WatcherStatus;
 
 /// Health summary for one project vault.
@@ -72,7 +73,7 @@ pub fn project_status(
         watch_error: health.watch_error,
         tracked_files_error: health.tracked_files_error,
         status_error: health.status_error,
-        disk_bytes: directory_size(vault.root())?,
+        disk_bytes: cached_directory_size(vault, now_ms)?,
         free_bytes,
         low_disk,
         skipped_files,
@@ -229,6 +230,32 @@ fn watcher_health(
         };
     }
     health
+}
+
+const DISK_SIZE_CACHE_MS: u64 = 5_000;
+
+fn cached_directory_size(vault: &Vault, now_ms: u64) -> Result<u64> {
+    let cache_path = vault.root().join("SIZE_CACHE");
+    if let Ok(contents) = fs::read_to_string(&cache_path) {
+        let mut updated = None;
+        let mut bytes = None;
+        for line in contents.lines() {
+            if let Some(value) = line.strip_prefix("updated_ms=") {
+                updated = value.parse::<u64>().ok();
+            } else if let Some(value) = line.strip_prefix("disk_bytes=") {
+                bytes = value.parse::<u64>().ok();
+            }
+        }
+        if let (Some(updated), Some(bytes)) = (updated, bytes)
+            && now_ms.saturating_sub(updated) <= DISK_SIZE_CACHE_MS
+        {
+            return Ok(bytes);
+        }
+    }
+    let bytes = directory_size(vault.root())?;
+    let contents = format!("updated_ms={now_ms}\ndisk_bytes={bytes}\n");
+    let _ = write_atomic_path_unsynced(&cache_path, contents.as_bytes());
+    Ok(bytes)
 }
 
 fn directory_size(path: &Path) -> Result<u64> {

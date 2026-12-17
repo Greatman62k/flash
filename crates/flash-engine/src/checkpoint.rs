@@ -655,4 +655,31 @@ mod tests {
         assert!(restored.join("keep.txt").is_file());
         assert!(!restored.join("vanish.txt").exists());
     }
+    #[test]
+    fn unchanged_checkpoint_reuses_verified_object_cache() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let file = workspace.join("file.txt");
+        fs::write(&file, b"content").expect("write file");
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open file");
+        handle
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10)),
+            )
+            .expect("set old mtime");
+        drop(handle);
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("baseline");
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+        crate::vault::fs::set_hash_file_failure(true);
+        let result = checkpoint(&vault, &workspace, SnapshotKind::Manual, None);
+        crate::vault::fs::set_hash_file_failure(false);
+        result.expect("unchanged cached object must not be rehashed");
+    }
 }

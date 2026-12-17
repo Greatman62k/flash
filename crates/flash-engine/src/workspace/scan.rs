@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -9,6 +8,7 @@ use std::cell::RefCell;
 use crate::error::{Error, Result};
 use crate::vault::EntryKind;
 use crate::vault::cache::FileFingerprint;
+use crate::workspace::tracked::TrackedIndex;
 
 /// Policy for walking a workspace.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +119,143 @@ pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanRep
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     report.skipped_large_files.sort();
     Ok(report)
+}
+
+/// Scan only the requested root-relative paths and their descendants.
+///
+/// This is used by the watcher to reconcile event paths. It intentionally does
+/// not attempt to detect unrelated out-of-band changes; the periodic full scan
+/// provides that recovery path.
+pub fn scan_paths_report(
+    root: &Path,
+    paths: &[PathBuf],
+    policy: &ScanPolicy,
+) -> Result<ScanReport> {
+    let tracked = TrackedIndex::new(&policy.tracked_files);
+    let mut report = ScanReport::default();
+    for path in paths {
+        if path.as_os_str().is_empty() || !is_relative_normal(path) {
+            return Err(Error::InvalidWorkspace {
+                path: root.join(path),
+                reason: "incremental scan path is not a normal relative path",
+            });
+        }
+        let absolute = root.join(path);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(scan_error("stat", &absolute, error)),
+        };
+        let inside = inside_skipped_directory(path, policy);
+        scan_relative_entry(root, path, &metadata, policy, &tracked, &mut report, inside)?;
+        if metadata.file_type().is_dir() {
+            scan_dir(root, path, policy, &tracked, &mut report, inside)?;
+        }
+    }
+    report
+        .entries
+        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    report
+        .entries
+        .dedup_by(|left, right| left.relative_path == right.relative_path);
+    report.skipped_large_files.sort();
+    report.skipped_large_files.dedup();
+    Ok(report)
+}
+
+fn scan_relative_entry(
+    root: &Path,
+    relative: &Path,
+    metadata: &fs::Metadata,
+    policy: &ScanPolicy,
+    tracked: &TrackedIndex,
+    report: &mut ScanReport,
+    inside_skipped: bool,
+) -> Result<()> {
+    let absolute = root.join(relative);
+    let fingerprint = FileFingerprint::from_metadata(metadata);
+    if metadata.file_type().is_dir() {
+        if inside_skipped && !tracked.has_under(relative) {
+            return Ok(());
+        }
+        report.entries.push(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind: EntryKind::Directory,
+            mode: metadata_mode(metadata, EntryKind::Directory),
+            fingerprint,
+            symlink_target: None,
+        });
+        return Ok(());
+    }
+    if inside_skipped && !tracked.contains(relative) {
+        return Ok(());
+    }
+    if metadata.file_type().is_file() {
+        if policy.skip_git_locks && is_git_lock(relative) {
+            return Ok(());
+        }
+        if policy
+            .max_file_bytes
+            .is_some_and(|limit| metadata.len() > limit)
+        {
+            report.skipped_large_files.push(relative.to_path_buf());
+            return Ok(());
+        }
+        let kind = if is_executable(metadata) {
+            EntryKind::ExecutableFile
+        } else {
+            EntryKind::File
+        };
+        report.entries.push(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind,
+            mode: metadata_mode(metadata, kind),
+            fingerprint,
+            symlink_target: None,
+        });
+    } else if metadata.file_type().is_symlink() {
+        let target = fs::read_link(&absolute)
+            .map_err(|error| scan_error("read symlink", &absolute, error))?;
+        report.entries.push(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind: EntryKind::Symlink,
+            mode: metadata_mode(metadata, EntryKind::Symlink),
+            fingerprint,
+            symlink_target: Some(target),
+        });
+    } else {
+        return Err(Error::UnsupportedFileType {
+            path: absolute,
+            kind: file_type_name(metadata),
+        });
+    }
+    Ok(())
+}
+
+fn is_relative_normal(path: &Path) -> bool {
+    path.components().all(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
+fn inside_skipped_directory(relative: &Path, policy: &ScanPolicy) -> bool {
+    let mut prefix = PathBuf::new();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        prefix.push(name);
+        if is_skip_directory(name, policy) {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_dir(
@@ -273,41 +410,6 @@ fn file_type_name(_metadata: &fs::Metadata) -> &'static str {
 
 fn is_skip_directory(name: &OsStr, policy: &ScanPolicy) -> bool {
     policy.skip_directories.iter().any(|skip| skip == name)
-}
-
-/// Immutable prefix index for one tracked-file scan pass.
-#[derive(Debug, Default)]
-struct TrackedIndex {
-    files: HashSet<PathBuf>,
-    directories: HashSet<PathBuf>,
-}
-
-impl TrackedIndex {
-    fn new(tracked_files: &[PathBuf]) -> Self {
-        let mut index = Self::default();
-        for tracked in tracked_files {
-            index.files.insert(tracked.clone());
-            let mut prefix = PathBuf::new();
-            for component in tracked.components() {
-                match component {
-                    Component::Normal(name) => prefix.push(name),
-                    _ => continue,
-                }
-                if prefix != tracked.as_path() {
-                    index.directories.insert(prefix.clone());
-                }
-            }
-        }
-        index
-    }
-
-    fn has_under(&self, directory: &Path) -> bool {
-        self.directories.contains(directory)
-    }
-
-    fn contains(&self, path: &Path) -> bool {
-        self.files.contains(path)
-    }
 }
 
 fn is_git_lock(relative: &Path) -> bool {
