@@ -26,7 +26,12 @@ ln -s "$FLASH_BIN" "$FLASH_HOME_DIR/bin/git"
 
 export FLASH_HOME="$FLASH_HOME_DIR"
 cd "$REPO"
-"$FLASH_BIN" on >/dev/null
+on_output=$("$FLASH_BIN" on 2>&1) || {
+  case "$on_output" in
+    *"baseline saved; watcher not active"*) ;;
+    *) printf '%s\n' "$on_output" >&2; exit 1 ;;
+  esac
+}
 
 printf 'uncommitted work\n' > "$REPO/tracked.txt"
 "$FLASH_HOME_DIR/bin/git" reset --hard HEAD >/dev/null
