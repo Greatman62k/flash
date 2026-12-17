@@ -1,0 +1,35 @@
+use anyhow::{Context, Result};
+use flash_engine::{SnapshotKind, Vault, checkpoint};
+
+use crate::project;
+
+pub fn run() -> u8 {
+    match run_checkpoint() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("flash: {error}");
+            1
+        }
+    }
+}
+
+fn run_checkpoint() -> Result<()> {
+    let current = std::env::current_dir().context("read current directory")?;
+    let workspace = project::find_workspace(&current)?;
+    let home = project::flash_home()?;
+    let vault_root = project::vault_path(&home, &workspace)?;
+    let vault = Vault::open(&vault_root).with_context(|| {
+        format!(
+            "project {} is not protected; run `flash on` there",
+            workspace.display()
+        )
+    })?;
+    let id = checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Manual,
+        Some("manual".to_string()),
+    )?;
+    println!("flash: checkpoint {id}");
+    Ok(())
+}

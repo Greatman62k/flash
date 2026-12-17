@@ -1,13 +1,18 @@
 //! Command-line interface for `flash`.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
+pub mod log;
 pub mod off;
 pub mod on;
+mod prompt;
+pub mod restore;
 pub mod setup;
 pub mod status;
 pub mod undo;
@@ -36,6 +41,33 @@ pub enum Command {
 
     /// Stop protecting this project.
     Off,
+
+    /// Save a checkpoint now.
+    Checkpoint,
+
+    /// List snapshots and file versions.
+    Log {
+        /// Optional path filter.
+        path: Option<PathBuf>,
+    },
+
+    /// Restore a snapshot by id.
+    Restore {
+        /// Snapshot id.
+        snapshot: String,
+        /// Restore into a new or empty directory.
+        #[arg(long)]
+        to: Option<PathBuf>,
+        /// Restore in place.
+        #[arg(long)]
+        in_place: bool,
+        /// Remove files not in the snapshot when restoring in place.
+        #[arg(long)]
+        exact: bool,
+        /// Confirm without an interactive terminal.
+        #[arg(long)]
+        yes: bool,
+    },
 
     /// Return to the state before the last guarded command.
     Undo {
@@ -72,6 +104,15 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Setup => setup::run(),
         Command::On => on::run(),
         Command::Off => off::run(),
+        Command::Checkpoint => checkpoint::run(),
+        Command::Log { path } => log::run(path.as_deref()),
+        Command::Restore {
+            snapshot,
+            to,
+            in_place,
+            exact,
+            yes,
+        } => restore::run(&snapshot, to.as_deref(), in_place, exact, yes),
         Command::Undo { yes } => undo::run(yes),
         Command::Status => status::run(),
         Command::Doctor => doctor::run(),

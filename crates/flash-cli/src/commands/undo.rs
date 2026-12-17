@@ -1,11 +1,9 @@
-use std::io::{self, IsTerminal, Write};
-
-use anyhow::{Context, Result, bail};
-use flash_engine::{
-    RestoreAction, RestorePreview, Vault, latest_guard_snapshot, preview_restore, restore_in_place,
-};
+use anyhow::{Context, Result};
+use flash_engine::{Vault, latest_guard_snapshot, preview_restore, restore_in_place};
 
 use crate::project;
+
+use super::prompt::{confirm, print_preview};
 
 /// Run `flash undo`.
 pub fn run(yes: bool) -> u8 {
@@ -47,29 +45,4 @@ fn run_undo(yes: bool) -> Result<()> {
         report.pre_restore_snapshot
     );
     Ok(())
-}
-
-fn print_preview(preview: &RestorePreview) {
-    for change in &preview.changes {
-        let marker = match change.action {
-            RestoreAction::Add => '+',
-            RestoreAction::Modify => '~',
-            RestoreAction::Remove => '-',
-        };
-        println!("{marker} {}", change.path.display());
-    }
-}
-
-fn confirm() -> Result<bool> {
-    if !io::stdin().is_terminal() {
-        bail!("undo needs an interactive terminal; pass --yes to confirm");
-    }
-    print!("Restore these changes? [y/N] ");
-    io::stdout().flush().context("flush confirmation prompt")?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .context("read confirmation")?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
 }
