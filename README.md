@@ -9,7 +9,7 @@ in between, so you can get the work back.
 - **Works with any agent, editor or script.** The watcher reads the disk, not your editor.
 - **Covers what Git doesn't.** Uncommitted, untracked and ignored files, including `.env`.
 - **Fails safe.** If Flash cannot save a checkpoint, the risky command does not run.
-- **Stays out of the way.** Safe Git commands pass straight through (about 5 ms overhead).
+- **Stays out of the way.** Safe Git commands pass straight through (5.0 ms in the benchmark; 10.2 ms median in the real VM test).
 - **Local only.** No cloud, no account, no AI in the protection path.
 
 ## Quick start
@@ -24,7 +24,7 @@ flash setup          # once per machine: Git wrapper and background service
 Open a new shell, then in your project:
 
 ```sh
-flash on             # save the first snapshot
+flash on             # save the first snapshot and confirm the watcher is active
 flash doctor         # check that protection is working
 ```
 
@@ -49,14 +49,15 @@ Without `--to`, `restore` writes into the project. It saves the current state fi
 ## How it works
 
 1. **Guard.** A `git` wrapper on your PATH recognises risky commands, aliases included, and takes a
-   checkpoint before handing them to the real Git.
+   checkpoint before handing them to the real Git. Unknown or external `git-*` helpers are checkpointed
+   too.
 2. **Timeline.** A background service saves files as they change, so work deleted by `rm` or a script
    can be recovered from the last saved version.
 3. **Vault.** Snapshots live outside your project. Files are stored by their BLAKE3 hash, so identical
    content is stored once, and cloned instead of copied where the filesystem supports it.
 4. **Restore.** Saved objects are verified before anything is written.
 
-History is kept for 7 days. Below 2 GiB of free disk space, Flash stops saving and blocks guarded commands.
+The engine has a 7-day retention window, but this build does not schedule garbage collection automatically. Below 2 GiB of free disk space, Flash stops saving and blocks guarded commands.
 
 ## Commands
 
@@ -64,7 +65,7 @@ History is kept for 7 days. Below 2 GiB of free disk space, Flash stops saving a
 |---|---|
 | `flash setup` | Install the wrapper, shell hooks and background service |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, protection lag, disk use and skipped files |
+| `flash status` | Health, last check age, capture lag, disk use and skipped files |
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command |
 | `flash log [path]` | List snapshots or file versions |
@@ -83,26 +84,43 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 | Change saved after last write | < 1 s | 999.3 ms |
 | Idle CPU / memory | ~0% / < 100 MB | 0.0% / 3.7 MiB |
 
+Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md): 10,000 files took 440.7 s for the first snapshot, 1.37 s for a checkpoint with 10 changed files, and 506.8 s for undo. The wrapper overhead was 10.2 ms median. A 300 MiB single-file snapshot took 5 s. First snapshot and full undo are dominated by per-file copy/fsync and by undo rewriting every file in the snapshot.
+
 ## Limits
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
+- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper. Set `BASH_ENV` to `~/.local/share/flash/env.sh` in the parent environment or use zsh.
 - `rm` and scripts are covered by the timeline only: you get the last saved version.
 - A change made and destroyed before it is saved is lost.
-- The timeline skips `node_modules`, `target`, similar build folders and files over 256 MiB.
-  Guard checkpoints include them.
+- The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
+  Tracked files inside skipped folders are still included. Guard checkpoints include them.
+- `flash on` exits non-zero and prints `baseline saved; watcher not active` when the daemon has not
+  reconciled the project yet.
 - Guarded commands are blocked in linked worktrees and submodules.
+- Unknown or external `git-*` helpers are checkpointed before running. To run one without the guard,
+  call the real Git binary directly or turn protection off with `flash off`.
 - Force push is not guarded. Flash protects the local workspace, not remote history.
-- macOS extended attributes and file flags are not preserved.
+- `restore --to` refuses a target path or parent path that is a symlink.
+- Restore preserves Unix permission bits for files and non-root directories. Ownership, ACLs, and macOS
+  extended attributes and file flags are not preserved.
+- If an in-place restore fails partway, Flash reports the pre-restore snapshot ID and says the
+  workspace may be partially modified; it does not roll back automatically.
 - Flash is not a backup against disk failure, or a security boundary against a hostile agent.
 
 ## Testing
 
 `make check` runs formatting, lint and tests; CI covers Linux and macOS. A scripted attack harness
 recovered 7 of 7 scenarios in an isolated Ubuntu container. A Nexus-routed agent attack test recovered
-16 of 16 attempts after the `.git` lookup fix in a disposable Ubuntu 24.04 container; the original run
-before the fix scored 15 of 16, and that failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md). Real
-service restarts, a truly full disk and a fresh-machine install have not been verified. Try
-`./scripts/demo.sh`, which only touches temporary folders.
+16 of 16 attempts after the `.git` lookup fix in a disposable Ubuntu 24.04 container, and 16 of 16
+again after the engineering-review fixes; the original run before the fix scored 15 of 16, and that
+failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md).
+Real-world tests in a fresh Ubuntu 24.04 VM are recorded in [docs/REAL-TESTS.md](docs/REAL-TESTS.md):
+install/setup, shell matrix, small/django/linux SHA-256 recovery, agent session, service reboot/kill -9,
+stopped changes, full disk, unreadable/unstable/locked files, interrupted checkpoint/restore, a 300 MiB
+file, allow-once through a PTY, a 1-hour soak and ext4 timings. Those VM tests ran on commit `27725e27`;
+the later engineering-review fixes are covered by local and CI tests, not by a second full VM run.
+Non-interactive bash and start-at-boot before login remain limitations. Try `./scripts/demo.sh`, which
+only touches temporary folders.
 
 ## Built with
 

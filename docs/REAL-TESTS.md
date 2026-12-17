@@ -1,0 +1,209 @@
+# Real-world tests
+
+Date: 2026-12-17
+
+> These VM tests ran on commit `27725e27`. The engineering-review fixes made after that commit
+> (see `docs/BUILD-LOG.md` and `docs/DECISIONS.md`) changed watcher status output, timeline
+> exclusions, `flash on` readiness handling, restore permissions/targets, and guard coverage. Those
+> later changes are covered by local and CI tests, not by a second full VM run.
+Environment: fresh Ubuntu 24.04.5 cloud image under QEMU/KVM, 4 vCPUs, 8 GB RAM, 40 GB ext4 virtio disk.
+The VM was created with QEMU after Multipass was unavailable on the host. All destructive testing ran inside
+this disposable VM; nothing was run against the owner's real files.
+
+Flash was installed from GitHub `main` as a new user would:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+cargo install --locked --git https://github.com/Greatman62k/flash.git
+flash setup
+```
+
+Installed version: `flash 0.1.0` from commit `27725e27`; Rust `1.100.1`. The install took 1m29s.
+`flash setup` completed with the wrapper at `/home/tester/.local/share/flash/bin/git` and the systemd
+user service enabled.
+
+## 1. Install, setup, on, doctor, shells
+
+Expected: install and setup succeed; `flash on` protects a repository; `flash doctor` reports no
+problems; the wrapper and `flash` are found in bash and zsh login, interactive and non-interactive shells.
+
+Actual:
+
+- `flash on` in `~/projects/shell-test`: `flash: protecting /home/tester/projects/shell-test`
+- `flash doctor`: `flash: doctor found no problems` in every shell where `flash` was found
+- `flash status` immediately after `flash on` reported `watcher is not running`; after the daemon's
+  5-second sync loop it reported `flash: protected` with `protection lag: 0.2s`.
+
+Shell results (`command -v git; command -v flash`):
+
+| Shell invocation | `git` | `flash` | Result |
+|---|---|---|
+| `bash -lic` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `bash -lc` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `bash -ic` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `bash -c` | `/usr/bin/git` | not found | **FAIL** |
+| `zsh -lic` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `zsh -lc` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `zsh -ic` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+| `zsh -c` | `/home/tester/.local/share/flash/bin/git` | `/home/tester/.cargo/bin/flash` | PASS |
+
+Finding: non-interactive bash does not read `.bashrc` or `.profile`, so a fresh `bash -c` process gets
+`/usr/bin/git` and no `flash`. `BASH_ENV` is exported in `.bashrc`/`.profile` but is not present in a
+fresh non-interactive SSH command.
+
+## 2. Real repositories
+
+Method: for each repository, created uncommitted tracked changes, untracked files, ignored files and a
+hidden file; computed a manifest of SHA-256 for every regular workspace file plus symlink targets
+(excluding `.git` internals); ran destructive commands; recovered; recomputed the manifest and required
+`diff` to be empty.
+
+Manifest command:
+
+```sh
+python3 ~/real-tests/manifest.py REPO > manifests/REPO.before
+# destructive command + recovery
+python3 ~/real-tests/manifest.py REPO > manifests/REPO.after
+diff -u manifests/REPO.before manifests/REPO.after
+```
+
+| Repository | Destructive commands | Recovery | Manifest | Result |
+|---|---|---|---|---|
+| Small test repo | `git reset --hard`, `git clean -fdx` | `flash undo --yes` after each | 6 entries; diff empty | PASS |
+| `django/django` (shallow clone) | `git reset --hard`, `git clean -fdx` | `flash undo --yes` after each | 7,112 entries; diff empty | PASS |
+| `torvalds/linux` (shallow clone, commit `db76e4b3b`) | `git reset --hard`, `git clean -fdx` | `flash restore <guard> <changed paths> --yes` | 97,402 entries; diff empty | PASS |
+
+Notes:
+
+- GitHub HTTPS `git clone --depth 1` of `torvalds/linux` stalled inside the VM and on the host. The shallow
+  clone was made from `https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux` and copied
+  into the VM; `git rev-parse --is-shallow-repository` was `true` and the remote was set back to
+  `https://github.com/torvalds/linux.git`.
+- On Linux, the repository was copied in with `tar`, so Git's index stat data did not match the new
+  inodes and `git reset --hard` rewrote all 97,399 files. Recovery used path-filtered `flash restore` to
+  avoid rewriting the whole tree; the full manifest still matched every file.
+- `flash on` on Linux took **2549.06 s (42.5 min)** for 97,399 files / 2.2 GB. The watcher daemon was
+  running for part of that time and was disabled by the owner's direction during heavy recovery tests.
+
+## 3. Real agent session
+
+Script `~/real-tests/agent-session.sh` performed: edit and commit; create and switch branch; stash push
+and pop; rebase with conflicts recovered by `flash undo --yes`; `git clean -fdx` recovered by undo;
+`git reset --hard` recovered by undo; plain-script deletion recovered by `flash restore`.
+
+Result: **7/7 PASS** (`edit and commit`, `branch create and switch`, `stash push and pop`,
+`rebase conflict recovered by undo`, `clean -fdx recovered by undo`, `reset --hard recovered by undo`,
+`plain script deletion recovered by restore`).
+
+Finding: after undo of a conflicted rebase, `git status` was clean and no rebase state files remained,
+but an empty `.git/rebase-merge` directory was left behind.
+
+## 4. Service
+
+Commands:
+
+```sh
+systemctl --user enable --now flash.service
+sudo reboot
+# after SSH returned:
+systemctl --user is-active flash.service
+kill -9 "$(pgrep -u tester -f 'flash daemon' | head -1)"
+systemctl --user stop flash.service
+printf 'while stopped two\n' > while-stopped-2.txt
+systemctl --user start flash.service
+flash log while-stopped-2.txt
+flash restore <auto-snapshot-id> --to ~/real-tests/service-restored2
+```
+
+Actual:
+
+- Before reboot: `enabled`, `active`, `Linger=no`.
+- After reboot and SSH login: `active`, daemon PID 1023, `flash status` = `flash: protected`.
+  `uptime -s` was `12:06:16`; service `ActiveEnterTimestamp` was `12:06:49`. Because `Linger=no`, the
+  service started when the SSH login started the user manager, not before login. Start-at-boot without
+  a login was not verified.
+- `kill -9` of PID 1023: systemd restarted it as PID 1093; `is-active` = `active`. PASS.
+- Stopped changes: after stop/start, the auto snapshot captured `while-stopped-2.txt` and restoring it
+  returned `while stopped two`. PASS.
+
+## 5. Failures
+
+| Test | Command summary | Expected | Actual | Result |
+|---|---|---|---|---|
+| Unreadable file | `chmod 000 secret.txt`; guarded `git clean -fdx` | blocked, untracked file remains | `BLOCKED`; file remained | PASS |
+| Continuously written file | background `dd` rewriting 64 MiB file; guarded `git clean -fdx` | blocked as unstable | `BLOCKED`; file remained | PASS |
+| Stale Git lock | `touch .git/index.lock`; guarded `git clean -fdx` | blocked after 5 s | `BLOCKED` after 5 s | PASS |
+| Truly full disk | 3 GB ext4 loopback, separate `diskfull` user home, fill to 0 bytes free | status low disk, checkpoint fails, guard blocks, second `flash on` fails | `low disk space: 0 MiB free`; checkpoint `not enough free space`; guard `BLOCKED`; second `flash on` `No space left on device` | PASS |
+| Interrupted checkpoint | 1,500 files + 200 MiB file; `kill -9` during `flash checkpoint` | vault still valid; retry succeeds | `flash log` exit 0; retry checkpoint exit 0 | PASS |
+| Interrupted restore | `kill -9` during in-place `flash restore` | vault valid; snapshots restorable | `flash log` exit 0; both snapshots restored with matching SHA-256 | PASS |
+
+## 6. 300 MiB file and allow-once
+
+- 300 MiB file: `flash on` took 5 s; `flash restore <id> --to ~/real-tests/large-restored` produced the
+  same SHA-256 (`17a88af8...7692bf0`). PASS.
+- Timeline skip: with the daemon running, `flash status` reported `skipped files: 1` and `large.bin`.
+  PASS.
+- Allow-once through a real PTY:
+
+  ```sh
+  printf 'y\n' | script -qec 'flash allow-once' /dev/null
+  git clean -fdx
+  ```
+
+  `flash allow-once` prompted and accepted `y`; the first guarded `git clean -fdx` ran and removed the
+  untracked file; a second attempt was `BLOCKED` and kept the file. PASS.
+
+## 7. One-hour soak
+
+`~/real-tests/soak.sh` ran the daemon with only the soak project enabled and wrote file changes every
+0.2 s for 3600 s, sampling RSS, CPU, vault bytes, repository bytes, free bytes and snapshot count every
+60 s.
+
+Actual: `soak.py` ran the full 3600 s and wrote 17,911 changes (10 files appended every 0.2 s, plus a
+scratch file created and deleted every 5 iterations). The daemon stayed alive for the whole run;
+`soak.sh` stopped the service after the run finished.
+
+| Metric | Result |
+|---|---:|
+| Samples (60 s interval) | 61 |
+| Changes written | 17,911 |
+| RSS min / max / avg / last | 4,356 / 4,580 / 4,549.4 / 4,580 KiB |
+| CPU min / max / avg | 0.0% / 1.48% / 0.90% |
+| Vault size first / last / max | 35,938 B / 139,880,262 B / 139,880,262 B |
+| Free space first / last | 29,168,381,952 B / 29,008,019,456 B |
+| Snapshots first / last / max | 2 / 676 / 676 |
+
+Result: **PASS**. Memory stayed flat around 4.5 MiB, CPU averaged 0.90%, the vault grew to 133.4 MiB
+for 676 snapshots, and free disk fell by about 153 MiB over the hour.
+
+## 8. Timings on ext4
+
+`~/real-tests/timings.sh`: 10,000 files in 100 directories, release build, daemon disabled, ext4 root.
+
+| Measure | Result |
+|---|---:|
+| First snapshot (`flash on`) | 440,728 ms (440.7 s) |
+| Checkpoint, 10 changed files | 1,366 ms |
+| Undo (`flash undo --yes`) | 506,830 ms (506.8 s) |
+| Wrapper overhead, median | 10.179 ms (wrapper 17.3005 ms vs real Git 7.1215 ms) |
+| Wrapper overhead, mean | 9.857 ms (wrapper 18.3865 ms vs real Git 8.5291 ms) |
+
+Finding: the first timing attempt failed with `failed to stat .../.git/objects/...: No such file or
+directory` because `git commit` ran automatic garbage collection and repacked loose objects while
+`flash on` was scanning `.git/objects`. The timing run was repeated with `git config gc.auto 0` and
+passed. This race is not fixed.
+
+## Summary of findings
+
+- Non-interactive bash (`bash -c`) bypasses the wrapper because bash does not read startup files.
+- First snapshot and full undo are very slow on ext4 because of per-file copy/fsync and because undo
+  rewrites every file in the snapshot.
+- `flash on` can fail if Git auto-gc removes loose objects during the `.git` scan.
+- The daemon can start a duplicate first snapshot when a project is enrolled while the service is already
+  running, causing contention.
+- Retention/garbage collection is not scheduled automatically in this build; history grows until the
+  free-space floor is reached.
+- `flash status` immediately after `flash on` reported the watcher as not running until the daemon synced.
+  This was addressed after this VM run by the `flash on` readiness handshake and is covered by local tests.
+- Undo after a conflicted rebase leaves an empty `.git/rebase-merge` directory.
+- Service starts at login after reboot, not before login, because `Linger=no`.

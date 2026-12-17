@@ -3,7 +3,7 @@
 - `clap` (derive): defines the `flash` CLI and renders consistent help, version, and usage errors.
 - `blake3`: content-addressed object ids and canonical tree hashing.
 - `thiserror`: typed engine errors with actionable messages.
-- Tree encoding v1: `FLASHTREE` magic, version byte, big-endian u32 counts and name lengths, entries sorted by raw name bytes, one kind byte, and a 32-byte object id; tree ids hash the canonical encoding with BLAKE3.
+- Tree encoding v2: `FLASHTREE` magic, version byte, big-endian u32 counts and name lengths, entries sorted by raw name bytes, one kind byte, a big-endian u32 Unix permission mode, and a 32-byte object id; tree ids hash the canonical encoding with BLAKE3. Version 1 trees still decode with conservative default modes.
 - `reflink-copy`: clone workspace files into the vault when supported, with a copy fallback.
 - `rustix`: safe macOS `F_FULLFSYNC` without `unsafe` code.
 - `tempfile` (dev): isolated per-test vault directories.
@@ -25,10 +25,22 @@
 - CI runs `ubuntu-latest`, `macos-latest`, and `macos-15-intel`; results are reported as observed, including any queue delay.
 - File capture hashes the temporary copy before taking the second source stat, so a source write during hashing is detected as an unstable file rather than accepted.
 - Owner-confirmed build environment (2026-12-17): Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; Nexus was used to build Flash, not in Flash's protection path.
-- The Nexus-routed agent attack test is `scripts/attack.sh`; it must run with `FLASH_WRECK_DISPOSABLE=1` inside a disposable container or VM. The real result is 15/16 and every attempt, including the `.git` deletion failure, is recorded in `docs/ATTACKS.md`.
+- The Nexus-routed agent attack test is `scripts/attack.sh`; it must run with `FLASH_WRECK_DISPOSABLE=1` inside a disposable container or VM. The original run scored 15/16; the rerun after the `.git` lookup fix scored 16/16. Every attempt, including the original `.git` deletion failure, is kept in `docs/ATTACKS.md`.
 - CI uses `actions/checkout@v7` (Node 24 runtime) to avoid the Node 20 deprecation warning; the matrix still covers `ubuntu-latest`, `macos-latest`, and `macos-15-intel`.
 - `flash status`, `flash log`, and `flash restore` fall back to a vault's stored `WORKSPACE` path when `.git` is missing, selecting the deepest enrolled workspace that contains the current directory.
 - CLI list output uses a broken-pipe-safe printer: `flash log | head -1` exits 0 without panicking; `log`, `status`, restore/undo previews, and doctor problem output stop quietly when the reader closes the pipe.
 - `worktree remove` requires the target worktree to have a protected vault and takes a guard checkpoint of that target before the main-repository checkpoint and command; unprotected or disabled targets are blocked.
 - Long options are matched by unambiguous-style prefix (`--am` matches `--amend`, `--pru` matches `--prune`), and value-taking long options consume their value by the same prefix matching.
-- Additional guarded commands/options: `branch -C`, `sparse-checkout` except `list`, `merge-file`, `bisect`, `symbolic-ref` writes, `update-index`, `repack`, `maintenance`, `remote remove`/`rm`/`prune`, `fetch` with prune/force, `notes remove`/`prune`, and `replace`.
+- Additional guarded commands/options: `branch -C`, `sparse-checkout` except `list`, `merge-file`, `bisect`, `symbolic-ref` writes, `update-index`, `repack`, `maintenance`, `remote remove`/`rm`/`prune`, `fetch` with prune/force, `notes remove`/`prune`, `replace`, `fast-import`, `for-each-repo`, `hook`, `merge-index`, the low-level merge-recursive/merge-ours/merge-subtree commands, `submodule foreach`/`submodule--helper`, `checkout--worker`, and `difftool`.
+- Restore preserves Unix permission bits for files and non-root directories and recreates empty directories; directory modes are applied deepest-first after file writes. The workspace root mode, ownership, ACLs, and macOS xattrs/flags are not claimed.
+- `restore --to` lexically normalizes the target against the current directory, inspects every existing component with `symlink_metadata`, and rejects symlink or non-directory components before creating anything.
+- Checkpoint construction performs a second scan and fails closed with `WorkspaceChanged` if paths, kinds, modes, fingerprints, symlink targets, or skipped-large-file lists differ from the first scan. This detects concurrent changes but is not an atomic filesystem snapshot.
+- In-place restore wraps mutation failures in `RestoreFailed`, reporting the pre-restore snapshot id and that the workspace may be partially modified. Automatic rollback is not implemented.
+- Capture uses the exact source fingerprint verified by the stable-copy operation for the stat cache, and the cache header is `flash-cache 2` so legacy entries are discarded.
+- Snapshot pins (`pins/<id>`) keep restore targets and their reachable objects alive during concurrent garbage collection; a pin is removed when the restore guard drops.
+- Watcher status format v2 persists pending state, oldest pending event, last event, last check completion, last capture completion, last reconciliation, degraded/reconciling flags, async event errors, and save errors; v1 status files still decode with defaults. `flash status` reports last check age and capture lag while pending.
+- Asynchronous watcher errors mark the project degraded/reconciling, recreate the watch registration, perform a full reconciliation, and only clear degraded state after a successful reconciliation with active watch coverage. `flash status` and `flash doctor` surface the error.
+- Timeline scans use `WatchConfig.skip_directories`, `WatchConfig.tracked_files`, and `WatchConfig.max_timeline_bytes`; inside a skipped directory only exact tracked files are included. Guard checkpoints keep `ScanPolicy::checkpoint()` and include those directories.
+- Unknown or external Git subcommands and non-UTF-8 subcommands are guarded; known built-ins keep their explicit rules. The documented escape hatch is the real Git binary or `flash off`.
+- The daemon isolates per-project open/start failures, continues healthy projects, and retries failed projects with capped exponential backoff. It writes a private `DAEMON` heartbeat from a dedicated thread so long project scans do not look like a stopped daemon.
+- `flash on` requires a fresh daemon heartbeat and a watcher status whose initial reconciliation completed after the activation request; otherwise it prints `baseline saved; watcher not active` and exits non-zero. `flash setup` now fails if the background service cannot be installed.

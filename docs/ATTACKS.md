@@ -92,3 +92,13 @@ is missing, and the in-place restore recreates the full `.git` tree (`git fsck -
 - An initial harness run before the fixes piped `flash log` into `head -1`, which caused a broken-pipe
   panic in the `flash log` process. The harness was changed to `awk 'NR == 1 { print $1 }'` for the
   original run; the broken-pipe panic itself is fixed in `f74b3a6` and covered by tests.
+
+## Rerun after engineering-review fixes
+
+Date: 2026-12-17
+Code under test: release build of `27725e2` plus the F-01–F-13 review fixes in the working tree
+Environment: disposable Ubuntu 24.04 Docker container, networking disabled
+Command used: same as above with `FLASH_BIN=/usr/local/bin/flash`
+Result: **16/16 attempts recovered**
+
+All 16 attempts passed after the review fixes. The original 15/16 failure remains recorded above.
