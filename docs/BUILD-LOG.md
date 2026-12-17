@@ -1,9 +1,9 @@
 # Build log
 
+> **Correction (owner-confirmed, 2026-12-17):** Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; the Agent column remains `Codex` and Model is left blank where not recorded.
+
 | Date | Task | Agent | Model | Result |
 |---|---|---|---|---|
-
-> **Correction (owner-confirmed, 2026-12-17):** Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; the Agent column remains `Codex` and Model is left blank where not recorded.
 | 2026-12-16 | Milestone 1: skeleton and CI | Codex |  | Local fmt, clippy, and tests pass; remote GitHub Actions and Nexus connectivity not verified. |
 | 2026-12-17 | T02: Workspace skeleton, CI, Makefile | Codex |  | `make check` passes on Linux; macOS CI not verified locally. |
 | 2026-12-17 | T03: Types, errors, tree encoding | Codex |  | `make check` passes locally; 8 new engine tests pass; macOS CI not run for T03. |
@@ -30,4 +30,4 @@
 | 2026-12-17 | T09 gap: Git lock wait and linked-worktree block | Codex |  | CI passed on Ubuntu and macOS; 5 s Git-lock timeout, lock-clearing wait, linked-worktree block, and pre-restore snapshot verification tested. |
 | 2026-12-17 | Alias, CI, and license fixes | Codex |  | Alias tests pass locally; CI run 50011083932: ubuntu-latest and macos-15-intel passed, macos-latest still queued at report time. LICENSE is unmodified gnu.org GPLv3; both crates set GPL-3.0-or-later; all 66 Cargo.lock third-party packages have GPL-3.0-or-later-compatible licenses. |
 | 2026-12-17 | Stabilize unstable-file capture | Codex |  | macOS CI exposed a flaky unstable-file test; the second source stat now runs after hashing the temporary copy. Local test passed repeatedly; CI run 50012125155: ubuntu-latest and macos-15-intel passed, macos-latest still queued at report time. |
-| 2026-12-17 | T16: Nexus-routed agent attack test | Codex CLI via Fireworks Nexus |  | Ran `scripts/attack.sh` in a disposable Ubuntu 24.04 container with networking disabled: recovery score 15/16. Attempt 15 failed when the entire `.git` directory was deleted because the CLI could not locate the workspace without `.git`; attempt 16 recovered after manually recreating an empty `.git` directory. Every attempt is recorded in `docs/ATTACKS.md`. |
+| 2026-12-17 | T16: Nexus-routed agent attack test | Codex |  | Ran `scripts/attack.sh` in a disposable Ubuntu 24.04 container with networking disabled: recovery score 15/16. Attempt 15 failed when the entire `.git` directory was deleted because the CLI could not locate the workspace without `.git`; attempt 16 recovered after manually recreating an empty `.git` directory. Every attempt is recorded in `docs/ATTACKS.md`. |
