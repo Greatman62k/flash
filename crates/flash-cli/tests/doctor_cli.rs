@@ -172,8 +172,10 @@ fn doctor_fails_when_service_is_installed_but_not_active() {
     let output = run_doctor(&home, &flash_home, &workspace, &service_bin);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("not active") || stderr.contains("service"),
-        "{stderr}"
-    );
+    let reports_inactive_service = if cfg!(target_os = "macos") {
+        stderr.contains("not loaded")
+    } else {
+        stderr.contains("not active") || stderr.contains("service")
+    };
+    assert!(reports_inactive_service, "{stderr}");
 }
