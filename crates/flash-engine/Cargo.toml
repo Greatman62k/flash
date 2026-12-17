@@ -3,3 +3,7 @@ name = "flash-engine"
 version.workspace = true
 edition.workspace = true
 description = "Flash engine: vault, checkpoints, restore, and watcher"
+
+[dependencies]
+blake3 = "1"
+thiserror = "2"

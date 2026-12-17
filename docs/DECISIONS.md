@@ -1,3 +1,6 @@
 # Decisions
 
 - `clap` (derive): defines the `flash` CLI and renders consistent help, version, and usage errors.
+- `blake3`: content-addressed object ids and canonical tree hashing.
+- `thiserror`: typed engine errors with actionable messages.
+- Tree encoding v1: `FLASHTREE` magic, version byte, big-endian u32 counts and name lengths, entries sorted by raw name bytes, one kind byte, and a 32-byte object id; tree ids hash the canonical encoding with BLAKE3.
