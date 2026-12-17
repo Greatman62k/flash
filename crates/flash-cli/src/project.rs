@@ -44,12 +44,55 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 
 /// Find the nearest Git workspace root from `start`.
 pub fn find_workspace(start: &Path) -> Result<PathBuf> {
+    find_git_workspace(start).ok_or_else(not_a_project)
+}
+
+/// Find a workspace from `.git`, or from a vault's stored `WORKSPACE` path.
+pub fn find_workspace_from_vault(home: &Path, start: &Path) -> Result<PathBuf> {
+    if let Some(workspace) = find_git_workspace(start) {
+        return Ok(workspace);
+    }
+    find_enrolled_workspace(home, start)
+}
+
+fn find_git_workspace(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
         if dir.join(".git").exists() {
-            return Ok(dir.to_path_buf());
+            return Some(dir.to_path_buf());
         }
     }
-    bail!("not inside a Git repository; run this command from a project")
+    None
+}
+
+fn find_enrolled_workspace(home: &Path, start: &Path) -> Result<PathBuf> {
+    let start = canonical_or_owned(start);
+    let mut best: Option<(usize, PathBuf)> = None;
+    for project in enrolled_projects(home)? {
+        let workspace = canonical_or_owned(&project.workspace);
+        if !start.starts_with(&workspace) {
+            continue;
+        }
+        let depth = workspace.components().count();
+        if best
+            .as_ref()
+            .is_none_or(|(best_depth, _)| depth > *best_depth)
+        {
+            best = Some((depth, workspace));
+        }
+    }
+    best.map(|(_, workspace)| workspace)
+        .ok_or_else(not_a_project)
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn not_a_project() -> anyhow::Error {
+    anyhow::anyhow!("not inside a Git repository; run this command from a project")
 }
 
 /// Free-space floor used before auto-enrollment and protected writes.

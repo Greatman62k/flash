@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 
+use crate::output;
 use crate::project;
 
 pub fn run() -> u8 {
@@ -18,10 +19,16 @@ fn run_off() -> Result<()> {
     let home = project::flash_home()?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
-        println!("flash: {} is not protected", workspace.display());
+        let _ = output::line(format_args!(
+            "flash: {} is not protected",
+            workspace.display()
+        ))?;
         return Ok(());
     }
     project::disable(&vault_root)?;
-    println!("flash: protection off for {}", workspace.display());
+    let _ = output::line(format_args!(
+        "flash: protection off for {}",
+        workspace.display()
+    ))?;
     Ok(())
 }

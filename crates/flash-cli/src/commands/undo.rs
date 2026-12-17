@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use flash_engine::{Vault, latest_guard_snapshot, preview_restore, restore_in_place};
 
+use crate::output;
 use crate::project;
 
 use super::prompt::{confirm, print_preview};
@@ -30,19 +31,21 @@ fn run_undo(yes: bool) -> Result<()> {
         latest_guard_snapshot(&vault)?.context("no guarded command is available to undo")?;
     let preview = preview_restore(&vault, guard, &workspace, false)?;
     if preview.changes.is_empty() {
-        println!("flash: nothing to undo");
+        let _ = output::line(format_args!("flash: nothing to undo"))?;
         return Ok(());
     }
-    print_preview(&preview);
+    if !print_preview(&preview)? {
+        return Ok(());
+    }
     if !yes && !confirm()? {
-        println!("flash: undo cancelled");
+        let _ = output::line(format_args!("flash: undo cancelled"))?;
         return Ok(());
     }
     let report = restore_in_place(&vault, guard, &workspace, false)?;
-    println!(
+    let _ = output::line(format_args!(
         "flash: restored {} path(s); pre-restore snapshot {}",
         report.restored.len(),
         report.pre_restore_snapshot
-    );
+    ))?;
     Ok(())
 }

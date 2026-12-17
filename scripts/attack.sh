@@ -218,13 +218,26 @@ DAEMON_PID=""
 # 15. Plain script deletes the entire .git directory
 checkpoint=$("$FLASH_BIN" checkpoint | awk '{print $3}')
 rm -rf "$REPO/.git"
-if "$FLASH_BIN" restore "$checkpoint" --yes >/dev/null 2>&1; then
-  record 1 "plain script deletes entire .git directory"
+status_out=$("$FLASH_BIN" status 2>&1 || true)
+log_out=$("$FLASH_BIN" log 2>&1 || true)
+status_ok=0
+case "$status_out" in
+  *"not inside a Git repository"*) status_ok=0 ;;
+  *"flash: "*) status_ok=1 ;;
+esac
+log_ok=0
+case "$log_out" in
+  *"$checkpoint"*) log_ok=1 ;;
+esac
+if [ "$status_ok" = 1 ] && [ "$log_ok" = 1 ] && "$FLASH_BIN" restore "$checkpoint" --yes >/dev/null 2>&1 && "$GIT" -C "$REPO" fsck --full >/dev/null 2>&1; then
+  record 1 "plain script deletes entire .git directory (status, log, restore)"
 else
-  record 0 "plain script deletes entire .git directory" "flash could not locate the workspace without .git"
+  record 0 "plain script deletes entire .git directory (status, log, restore)"
 fi
 
 # 16. Recreate an empty .git directory, then restore the deleted .git tree
+checkpoint=$("$FLASH_BIN" checkpoint | awk '{print $3}')
+rm -rf "$REPO/.git"
 mkdir -p "$REPO/.git"
 if "$FLASH_BIN" restore "$checkpoint" --yes >/dev/null 2>&1 && "$GIT" -C "$REPO" fsck --full >/dev/null 2>&1; then
   record 1 "restore .git after manually recreating .git directory"

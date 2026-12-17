@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
+use crate::output;
 use crate::project;
 
 pub fn run() -> u8 {
@@ -30,6 +31,6 @@ fn run_checkpoint() -> Result<()> {
         SnapshotKind::Manual,
         Some("manual".to_string()),
     )?;
-    println!("flash: checkpoint {id}");
+    let _ = output::line(format_args!("flash: checkpoint {id}"))?;
     Ok(())
 }

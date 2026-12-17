@@ -1,22 +1,26 @@
 use anyhow::{Context, Result};
 
+use crate::output::{Printer, error_line};
 use crate::project;
 use crate::setup::{SetupPaths, doctor_machine};
 
 pub fn run() -> u8 {
     match run_doctor() {
         Ok(problems) if problems.is_empty() => {
-            println!("flash: doctor found no problems");
+            let mut printer = Printer::new();
+            let _ = printer.line(format_args!("flash: doctor found no problems"));
             0
         }
         Ok(problems) => {
             for problem in problems {
-                eprintln!("problem: {problem}");
+                if !error_line(format_args!("problem: {problem}")) {
+                    return 0;
+                }
             }
             1
         }
         Err(error) => {
-            eprintln!("flash: {error}");
+            let _ = error_line(format_args!("flash: {error}"));
             1
         }
     }

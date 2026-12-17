@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
+use crate::output;
 use crate::project;
 
 pub fn run() -> u8 {
@@ -29,6 +30,6 @@ fn run_on() -> Result<()> {
         )?;
     }
     project::enable(&vault_root)?;
-    println!("flash: protecting {}", workspace.display());
+    let _ = output::line(format_args!("flash: protecting {}", workspace.display()))?;
     Ok(())
 }

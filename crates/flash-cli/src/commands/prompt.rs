@@ -3,15 +3,21 @@ use std::io::{self, IsTerminal, Write};
 use anyhow::{Context, Result, bail};
 use flash_engine::{RestoreAction, RestorePreview};
 
-pub fn print_preview(preview: &RestorePreview) {
+use crate::output::Printer;
+
+pub fn print_preview(preview: &RestorePreview) -> Result<bool> {
+    let mut printer = Printer::new();
     for change in &preview.changes {
         let marker = match change.action {
             RestoreAction::Add => '+',
             RestoreAction::Modify => '~',
             RestoreAction::Remove => '-',
         };
-        println!("{marker} {}", change.path.display());
+        if !printer.line(format_args!("{marker} {}", change.path.display()))? {
+            return Ok(false);
+        }
     }
+    Ok(true)
 }
 
 pub fn confirm() -> Result<bool> {

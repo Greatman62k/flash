@@ -2,6 +2,7 @@ use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 
+use crate::output;
 use crate::project;
 
 pub fn run() -> u8 {
@@ -45,10 +46,12 @@ fn run_allow_once() -> Result<()> {
         .context("read confirmation")?;
     let answer = line.trim().to_ascii_lowercase();
     if answer != "y" && answer != "yes" {
-        println!("flash: not allowed");
+        let _ = output::line(format_args!("flash: not allowed"))?;
         return Ok(());
     }
     project::write_allow_once(&vault_root)?;
-    println!("flash: the next blocked Git command will run once");
+    let _ = output::line(format_args!(
+        "flash: the next blocked Git command will run once"
+    ))?;
     Ok(())
 }

@@ -7,6 +7,7 @@ use flash_engine::{
     restore_to_new_dir_filtered, snapshot_at_or_before,
 };
 
+use crate::output;
 use crate::project;
 use crate::time::parse_time_ms;
 
@@ -38,8 +39,8 @@ fn run_restore(
     yes: bool,
 ) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?).with_context(|| {
         format!(
             "project {} is not protected; run `flash on` there",
@@ -51,26 +52,31 @@ fn run_restore(
     match (to, in_place) {
         (Some(target), false) => {
             restore_to_new_dir_filtered(&vault, id, target, &paths)?;
-            println!("flash: restored {id} into {}", target.display());
+            let _ = output::line(format_args!(
+                "flash: restored {id} into {}",
+                target.display()
+            ))?;
         }
         (Some(_), true) => bail!("choose either --to or --in-place, not both"),
         (None, _) => {
             let preview = preview_restore_filtered(&vault, id, &workspace, exact, &paths)?;
             if preview.changes.is_empty() {
-                println!("flash: nothing to restore");
+                let _ = output::line(format_args!("flash: nothing to restore"))?;
                 return Ok(());
             }
-            print_preview(&preview);
+            if !print_preview(&preview)? {
+                return Ok(());
+            }
             if !yes && !confirm()? {
-                println!("flash: restore cancelled");
+                let _ = output::line(format_args!("flash: restore cancelled"))?;
                 return Ok(());
             }
             let report = restore_in_place_filtered(&vault, id, &workspace, exact, &paths)?;
-            println!(
+            let _ = output::line(format_args!(
                 "flash: restored {} path(s); pre-restore snapshot {}",
                 report.restored.len(),
                 report.pre_restore_snapshot
-            );
+            ))?;
         }
     }
     Ok(())

@@ -1,14 +1,16 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use flash_engine::{Vault, project_status};
+use flash_engine::{ProjectStatus, Vault, project_status};
 
+use crate::output::Printer;
 use crate::project;
 
 pub fn run() -> u8 {
     match run_status() {
-        Ok(true) => 0,
-        Ok(false) => 1,
+        Ok(Some(true)) => 0,
+        Ok(Some(false)) => 1,
+        Ok(None) => 0,
         Err(error) => {
             eprintln!("flash: {error}");
             1
@@ -16,41 +18,87 @@ pub fn run() -> u8 {
     }
 }
 
-fn run_status() -> Result<bool> {
+fn run_status() -> Result<Option<bool>> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
-        println!("flash: not protected: no vault for {}", workspace.display());
-        return Ok(false);
+        let mut printer = Printer::new();
+        let printed = printer.line(format_args!(
+            "flash: not protected: no vault for {}",
+            workspace.display()
+        ))?;
+        return Ok(if printed { Some(false) } else { None });
     }
     let vault = Vault::open(&vault_root)?;
     let status = project_status(&vault, current_ms(), 5_000)?;
+    if !print_status(&status)? {
+        return Ok(None);
+    }
+    Ok(Some(status.protected))
+}
+
+fn print_status(status: &ProjectStatus) -> Result<bool> {
+    let mut printer = Printer::new();
     if status.protected {
-        println!("flash: protected");
-    } else {
-        println!(
-            "flash: not protected: {}",
-            status.reason.as_deref().unwrap_or("unknown")
-        );
+        if !printer.line(format_args!("flash: protected"))? {
+            return Ok(false);
+        }
+    } else if !printer.line(format_args!(
+        "flash: not protected: {}",
+        status.reason.as_deref().unwrap_or("unknown")
+    ))? {
+        return Ok(false);
     }
     match status.last_snapshot_ms {
-        Some(last) => println!("  last snapshot: {last} ms"),
-        None => println!("  last snapshot: none"),
-    }
-    println!("  protection lag: {:.1}s", status.lag_ms as f64 / 1000.0);
-    println!("  disk used: {} MiB", status.disk_bytes / (1024 * 1024));
-    println!("  disk free: {} MiB", status.free_bytes / (1024 * 1024));
-    if status.skipped_files.is_empty() {
-        println!("  skipped files: none");
-    } else {
-        println!("  skipped files: {}", status.skipped_files.len());
-        for path in &status.skipped_files {
-            println!("    {}", path.display());
+        Some(last) => {
+            if !printer.line(format_args!("  last snapshot: {last} ms"))? {
+                return Ok(false);
+            }
+        }
+        None => {
+            if !printer.line(format_args!("  last snapshot: none"))? {
+                return Ok(false);
+            }
         }
     }
-    Ok(status.protected)
+    if !printer.line(format_args!(
+        "  protection lag: {:.1}s",
+        status.lag_ms as f64 / 1000.0
+    ))? {
+        return Ok(false);
+    }
+    if !printer.line(format_args!(
+        "  disk used: {} MiB",
+        status.disk_bytes / (1024 * 1024)
+    ))? {
+        return Ok(false);
+    }
+    if !printer.line(format_args!(
+        "  disk free: {} MiB",
+        status.free_bytes / (1024 * 1024)
+    ))? {
+        return Ok(false);
+    }
+    if status.skipped_files.is_empty() {
+        if !printer.line(format_args!("  skipped files: none"))? {
+            return Ok(false);
+        }
+    } else {
+        if !printer.line(format_args!(
+            "  skipped files: {}",
+            status.skipped_files.len()
+        ))? {
+            return Ok(false);
+        }
+        for path in &status.skipped_files {
+            if !printer.line(format_args!("    {}", path.display()))? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn current_ms() -> u64 {
