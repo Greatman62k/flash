@@ -12,6 +12,8 @@ pub struct ScanPolicy {
     pub skip_directories: Vec<OsString>,
     /// Skip Git lock files under `.git`.
     pub skip_git_locks: bool,
+    /// Skip regular files larger than this many bytes.
+    pub max_file_bytes: Option<u64>,
 }
 
 impl ScanPolicy {
@@ -20,6 +22,7 @@ impl ScanPolicy {
         Self {
             skip_directories: Vec::new(),
             skip_git_locks: true,
+            max_file_bytes: None,
         }
     }
 }
@@ -49,19 +52,34 @@ impl ScannedEntry {
     }
 }
 
+/// Scan result including files left out because they are too large.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub entries: Vec<ScannedEntry>,
+    pub skipped_large_files: Vec<PathBuf>,
+}
+
 /// Walk a workspace without following symlinks.
 pub fn scan_workspace(root: &Path, policy: &ScanPolicy) -> Result<Vec<ScannedEntry>> {
-    let mut entries = Vec::new();
-    scan_dir(root, Path::new(""), policy, &mut entries)?;
-    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    Ok(entries)
+    Ok(scan_workspace_report(root, policy)?.entries)
+}
+
+/// Walk a workspace and report files skipped by the size policy.
+pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanReport> {
+    let mut report = ScanReport::default();
+    scan_dir(root, Path::new(""), policy, &mut report)?;
+    report
+        .entries
+        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    report.skipped_large_files.sort();
+    Ok(report)
 }
 
 fn scan_dir(
     root: &Path,
     relative: &Path,
     policy: &ScanPolicy,
-    entries: &mut Vec<ScannedEntry>,
+    report: &mut ScanReport,
 ) -> Result<()> {
     let dir = root.join(relative);
     let read_dir = fs::read_dir(&dir).map_err(|error| io_error("read directory", &dir, error))?;
@@ -78,9 +96,16 @@ fn scan_dir(
             if policy.skip_directories.iter().any(|skip| skip == &name) {
                 continue;
             }
-            scan_dir(root, &child_relative, policy, entries)?;
+            scan_dir(root, &child_relative, policy, report)?;
         } else if metadata.file_type().is_file() {
             if policy.skip_git_locks && is_git_lock(&child_relative) {
+                continue;
+            }
+            if policy
+                .max_file_bytes
+                .is_some_and(|limit| metadata.len() > limit)
+            {
+                report.skipped_large_files.push(child_relative);
                 continue;
             }
             let kind = if is_executable(&metadata) {
@@ -88,13 +113,13 @@ fn scan_dir(
             } else {
                 EntryKind::File
             };
-            entries.push(ScannedEntry {
+            report.entries.push(ScannedEntry {
                 relative_path: child_relative,
                 absolute_path: absolute,
                 kind,
             });
         } else if metadata.file_type().is_symlink() {
-            entries.push(ScannedEntry {
+            report.entries.push(ScannedEntry {
                 relative_path: child_relative,
                 absolute_path: absolute,
                 kind: EntryKind::Symlink,

@@ -8,13 +8,20 @@ use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
-use crate::workspace::{ScanPolicy, capture_file, capture_symlink, scan_workspace};
+use crate::workspace::{ScanPolicy, capture_file, capture_symlink, scan_workspace_report};
 
 /// A snapshot built and stored but not yet made HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltSnapshot {
     pub snapshot_id: ObjectId,
     pub root_tree: ObjectId,
+}
+
+/// A built snapshot plus files the scan policy skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotBuildReport {
+    pub built: BuiltSnapshot,
+    pub skipped_files: Vec<PathBuf>,
 }
 
 /// Take the project lock, build a snapshot, and make it HEAD.
@@ -37,6 +44,17 @@ pub fn build_snapshot(
     kind: SnapshotKind,
     label: Option<String>,
 ) -> Result<BuiltSnapshot> {
+    Ok(build_snapshot_report(vault, workspace, kind, label, &ScanPolicy::checkpoint())?.built)
+}
+
+/// Build and store a snapshot with an explicit scan policy.
+pub fn build_snapshot_report(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    policy: &ScanPolicy,
+) -> Result<SnapshotBuildReport> {
     ensure_free_space(vault.root())?;
     let cache_path = vault.root().join("cache");
     let mut cache = match StatCache::load(&cache_path) {
@@ -44,9 +62,9 @@ pub fn build_snapshot(
         Err(_) => StatCache::new(),
     };
 
-    let scanned = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let scan = scan_workspace_report(workspace, policy)?;
     let mut root = Node::Directory(BTreeMap::new());
-    for entry in scanned {
+    for entry in scan.entries {
         let id = match entry.kind() {
             EntryKind::File | EntryKind::ExecutableFile => {
                 capture_file(vault, entry.absolute_path(), &mut cache)?
@@ -73,9 +91,12 @@ pub fn build_snapshot(
     };
     let snapshot_id = vault.put_snapshot(&snapshot)?;
     cache.save(&cache_path)?;
-    Ok(BuiltSnapshot {
-        snapshot_id,
-        root_tree,
+    Ok(SnapshotBuildReport {
+        built: BuiltSnapshot {
+            snapshot_id,
+            root_tree,
+        },
+        skipped_files: scan.skipped_large_files,
     })
 }
 

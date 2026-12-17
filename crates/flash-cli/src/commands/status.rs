@@ -42,6 +42,14 @@ fn run_status() -> Result<bool> {
     println!("  protection lag: {:.1}s", status.lag_ms as f64 / 1000.0);
     println!("  disk used: {} MiB", status.disk_bytes / (1024 * 1024));
     println!("  disk free: {} MiB", status.free_bytes / (1024 * 1024));
+    if status.skipped_files.is_empty() {
+        println!("  skipped files: none");
+    } else {
+        println!("  skipped files: {}", status.skipped_files.len());
+        for path in &status.skipped_files {
+            println!("    {}", path.display());
+        }
+    }
     Ok(status.protected)
 }
 

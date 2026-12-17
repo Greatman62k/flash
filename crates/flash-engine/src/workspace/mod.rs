@@ -6,4 +6,4 @@ pub mod scan;
 
 pub use capture::{capture_file, capture_symlink};
 pub use filter::PathFilter;
-pub use scan::{ScanPolicy, ScannedEntry, scan_workspace};
+pub use scan::{ScanPolicy, ScanReport, ScannedEntry, scan_workspace, scan_workspace_report};

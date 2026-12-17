@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ fn s11_status_never_says_protected_without_a_fresh_watcher() {
         last_snapshot_ms: Some(10_000),
         error: None,
         watch_error: None,
+        skipped_files: Vec::new(),
     };
     fresh.write(vault.root()).expect("write fresh status");
     assert!(
@@ -86,4 +88,22 @@ fn watcher_writes_a_fresh_status() {
     assert!(status.error.is_none());
     assert!(status.watch_error.is_none());
     assert!(status.is_fresh(status.updated_ms, 5_000));
+}
+
+#[test]
+fn status_reports_skipped_files() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 10_000,
+        last_snapshot_ms: None,
+        error: None,
+        watch_error: None,
+        skipped_files: vec![PathBuf::from("big.bin")],
+    };
+    status.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert_eq!(project.skipped_files, vec![PathBuf::from("big.bin")]);
 }

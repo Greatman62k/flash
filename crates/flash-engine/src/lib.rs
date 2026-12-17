@@ -13,7 +13,10 @@ pub mod vault;
 pub mod watch;
 pub mod workspace;
 
-pub use checkpoint::{BuiltSnapshot, build_snapshot, checkpoint, commit_snapshot};
+pub use checkpoint::{
+    BuiltSnapshot, SnapshotBuildReport, build_snapshot, build_snapshot_report, checkpoint,
+    commit_snapshot,
+};
 pub use error::{Error, Result};
 pub use history::{
     HistoryEntry, PathHistoryEntry, history, history_for_path, latest_guard_snapshot,
@@ -32,5 +35,6 @@ pub use vault::{
 };
 pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{
-    PathFilter, ScanPolicy, ScannedEntry, capture_file, capture_symlink, scan_workspace,
+    PathFilter, ScanPolicy, ScanReport, ScannedEntry, capture_file, capture_symlink,
+    scan_workspace, scan_workspace_report,
 };

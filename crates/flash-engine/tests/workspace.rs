@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use flash_engine::vault::{ObjectKind, StatCache, Vault};
-use flash_engine::workspace::{ScanPolicy, capture_file, scan_workspace};
+use flash_engine::workspace::{ScanPolicy, capture_file, scan_workspace, scan_workspace_report};
 use flash_engine::{EntryKind, Error, ObjectId};
 use tempfile::tempdir;
 
@@ -138,4 +138,23 @@ fn a_file_rewritten_mid_read_is_never_accepted() {
 
     stop.store(true, Ordering::Relaxed);
     writer.join().expect("join writer");
+}
+
+#[test]
+fn scan_report_lists_large_files_skipped_by_policy() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("small.txt"), b"abc").expect("write small");
+    fs::write(workspace.join("large.bin"), b"0123456789").expect("write large");
+    let policy = ScanPolicy {
+        max_file_bytes: Some(4),
+        ..ScanPolicy::checkpoint()
+    };
+    let report = scan_workspace_report(&workspace, &policy).expect("scan report");
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].relative_path(), Path::new("small.txt"));
+    assert_eq!(report.skipped_large_files, vec![PathBuf::from("large.bin")]);
+    let full = scan_workspace(&workspace, &ScanPolicy::checkpoint()).expect("full scan");
+    assert_eq!(full.len(), 2);
 }

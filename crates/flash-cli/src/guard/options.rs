@@ -50,35 +50,42 @@ pub(super) fn parse_args(
             index += 1;
             continue;
         }
-        if let Some(long) = text.strip_prefix("--") {
-            let (name, has_value) = match long.split_once('=') {
-                Some((name, _)) => (name, true),
-                None => (long, false),
-            };
-            parsed.long.push(name.to_string());
-            index += if !has_value && value_long.contains(&name) {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if text.starts_with('-') && text.len() > 1 {
-            let chars: Vec<char> = text[1..].chars().collect();
-            let mut consume_next = false;
-            for (position, flag) in chars.iter().enumerate() {
-                parsed.short.push(*flag);
-                if value_short.contains(flag) {
-                    consume_next = position + 1 == chars.len();
-                    break;
-                }
-            }
-            index += if consume_next { 2 } else { 1 };
-            continue;
-        }
-        parsed.positionals.push(arg.clone());
-        index += 1;
+        index += parse_option(arg, text, &mut parsed, value_long, value_short);
     }
-
     parsed
+}
+
+fn parse_option(
+    arg: &OsString,
+    text: &str,
+    parsed: &mut ParsedArgs,
+    value_long: &[&str],
+    value_short: &[char],
+) -> usize {
+    if let Some(long) = text.strip_prefix("--") {
+        let (name, has_value) = match long.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (long, false),
+        };
+        parsed.long.push(name.to_string());
+        return if !has_value && value_long.contains(&name) {
+            2
+        } else {
+            1
+        };
+    }
+    if text.starts_with('-') && text.len() > 1 {
+        let chars: Vec<char> = text[1..].chars().collect();
+        let mut consume_next = false;
+        for (position, flag) in chars.iter().enumerate() {
+            parsed.short.push(*flag);
+            if value_short.contains(flag) {
+                consume_next = position + 1 == chars.len();
+                break;
+            }
+        }
+        return if consume_next { 2 } else { 1 };
+    }
+    parsed.positionals.push(arg.clone());
+    1
 }

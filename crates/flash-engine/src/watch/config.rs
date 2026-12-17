@@ -1,0 +1,43 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Timeline watcher settings.
+#[derive(Debug, Clone)]
+pub struct WatchConfig {
+    pub debounce: Duration,
+    pub max_delay: Duration,
+    pub rescan_interval: Duration,
+    pub fallback_scan_interval: Duration,
+    pub heartbeat_interval: Duration,
+    pub skip_directories: Vec<OsString>,
+    pub tracked_files: Vec<PathBuf>,
+    pub max_timeline_bytes: u64,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            debounce: Duration::from_millis(500),
+            max_delay: Duration::from_secs(5),
+            rescan_interval: Duration::from_secs(10 * 60),
+            fallback_scan_interval: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(1),
+            skip_directories: [
+                "node_modules",
+                "target",
+                "dist",
+                "build",
+                ".next",
+                ".venv",
+                "__pycache__",
+                ".git",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+            tracked_files: Vec::new(),
+            max_timeline_bytes: 256 * 1024 * 1024,
+        }
+    }
+}

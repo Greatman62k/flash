@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flash_engine::vault::Vault;
-use flash_engine::watch::{WatchConfig, WatcherHandle};
+use flash_engine::watch::{WatchConfig, WatcherHandle, WatcherStatus};
 use flash_engine::{HistoryEntry, history, restore_to_new_dir};
 use tempfile::tempdir;
 
@@ -83,4 +83,51 @@ fn s10_nested_file_and_rescan_are_captured() {
         fs::read(restored.join("a/b/c/deep.txt")).expect("read nested file"),
         b"deep"
     );
+}
+
+#[test]
+fn large_files_are_left_out_of_timeline_and_reported() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("small.txt"), b"small").expect("write small");
+    fs::write(workspace.join("large.bin"), vec![b'x'; 64]).expect("write large");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let config = WatchConfig {
+        max_timeline_bytes: 16,
+        ..fast_config()
+    };
+
+    let watcher = WatcherHandle::start(&vault, &workspace, config).expect("start watcher");
+    let entries = wait_for_snapshots(&vault, 1);
+    let status = wait_for_status(&vault);
+    watcher.stop();
+
+    assert_eq!(
+        status.skipped_files,
+        vec![std::path::PathBuf::from("large.bin")]
+    );
+    let latest = entries.first().expect("latest snapshot").id;
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, latest, &restored).expect("restore latest snapshot");
+    assert_eq!(
+        fs::read(restored.join("small.txt")).expect("read small"),
+        b"small"
+    );
+    assert!(!restored.join("large.bin").exists());
+}
+
+fn wait_for_status(vault: &Vault) -> WatcherStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = WatcherStatus::read(vault.root()).expect("read status")
+            && !status.skipped_files.is_empty()
+        {
+            return status;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!("timed out waiting for watcher status with skipped files");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
