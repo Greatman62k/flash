@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use flash_engine::ObjectId;
 
 /// Resolve the Flash home directory.
@@ -39,4 +39,14 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 #[cfg(not(unix))]
 fn path_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
+}
+
+/// Find the nearest Git workspace root from `start`.
+pub fn find_workspace(start: &Path) -> Result<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join(".git").exists() {
+            return Ok(dir.to_path_buf());
+        }
+    }
+    bail!("not inside a Git repository; run this command from a project")
 }

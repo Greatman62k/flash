@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::error::{Error, Result};
-use crate::types::{ObjectId, Snapshot};
+use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::Vault;
 
 /// One snapshot in the HEAD chain.
@@ -31,4 +31,12 @@ pub fn history(vault: &Vault) -> Result<Vec<HistoryEntry>> {
     }
 
     Ok(entries)
+}
+
+/// Return the newest Guard snapshot in the history chain.
+pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
+    Ok(history(vault)?
+        .into_iter()
+        .find(|entry| entry.snapshot.kind == SnapshotKind::Guard)
+        .map(|entry| entry.id))
 }

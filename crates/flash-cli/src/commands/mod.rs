@@ -4,6 +4,8 @@ use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
 
+pub mod undo;
+
 /// Instant undo for your whole workspace.
 #[derive(Debug, Parser)]
 #[command(
@@ -20,6 +22,13 @@ pub struct Cli {
 /// Commands available in this build.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Return to the state before the last guarded command.
+    Undo {
+        /// Confirm without an interactive terminal.
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Run the background watcher daemon (reserved; not implemented yet).
     Daemon,
 }
@@ -39,6 +48,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
     };
 
     match cli.command {
+        Command::Undo { yes } => undo::run(yes),
         Command::Daemon => {
             eprintln!("flash: daemon is not implemented in this build; do not start it yet");
             1

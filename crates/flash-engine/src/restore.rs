@@ -112,6 +112,12 @@ pub fn restore_to_new_dir(vault: &Vault, snapshot_id: ObjectId, target: &Path) -
     Ok(())
 }
 
+/// Restore the newest Guard snapshot in place.
+pub fn undo_in_place(vault: &Vault, workspace: &Path) -> Result<RestoreReport> {
+    let guard = crate::history::latest_guard_snapshot(vault)?.ok_or(Error::NoGuardSnapshot)?;
+    restore_in_place(vault, guard, workspace, false)
+}
+
 /// Restore a snapshot in place after saving a pre-restore snapshot.
 pub fn restore_in_place(
     vault: &Vault,

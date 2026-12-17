@@ -13,7 +13,7 @@ pub mod workspace;
 
 pub use checkpoint::{BuiltSnapshot, build_snapshot, checkpoint, commit_snapshot};
 pub use error::{Error, Result};
-pub use history::{HistoryEntry, history};
+pub use history::{HistoryEntry, history, latest_guard_snapshot};
 pub use restore::{
     RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore, restore_in_place,
     restore_to_new_dir, verify_snapshot,

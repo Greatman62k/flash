@@ -1,0 +1,169 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use flash_engine::SnapshotKind;
+use flash_engine::checkpoint::checkpoint;
+use flash_engine::restore::undo_in_place;
+use flash_engine::vault::Vault;
+use tempfile::tempdir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo");
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.email", "flash@example.com"]);
+    git(dir, &["config", "user.name", "Flash Test"]);
+}
+
+fn commit_all(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", message]);
+}
+
+fn guard_snapshot(vault: &Vault, workspace: &Path) {
+    checkpoint(
+        vault,
+        workspace,
+        SnapshotKind::Guard,
+        Some("guard: test".to_string()),
+    )
+    .expect("guard checkpoint");
+}
+
+#[test]
+fn s8_reset_hard_is_undone() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    commit_all(&workspace, "initial");
+    fs::write(workspace.join("file.txt"), b"uncommitted work").expect("write work");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    git(&workspace, &["reset", "--hard", "HEAD"]);
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read reset file"),
+        b"committed"
+    );
+
+    undo_in_place(&vault, &workspace).expect("undo reset");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read undone file"),
+        b"uncommitted work"
+    );
+}
+
+#[test]
+fn s8_clean_fdx_is_undone() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join(".gitignore"), b"ignored.log\n").expect("write gitignore");
+    commit_all(&workspace, "initial");
+    fs::write(workspace.join("untracked.txt"), b"untracked").expect("write untracked");
+    fs::write(workspace.join("ignored.log"), b"ignored").expect("write ignored");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    git(&workspace, &["clean", "-fdx"]);
+    assert!(!workspace.join("untracked.txt").exists());
+    assert!(!workspace.join("ignored.log").exists());
+
+    undo_in_place(&vault, &workspace).expect("undo clean");
+    assert_eq!(
+        fs::read(workspace.join("untracked.txt")).expect("read untracked"),
+        b"untracked"
+    );
+    assert_eq!(
+        fs::read(workspace.join("ignored.log")).expect("read ignored"),
+        b"ignored"
+    );
+}
+
+#[test]
+fn s8_checkout_dot_is_undone() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    commit_all(&workspace, "initial");
+    fs::write(workspace.join("file.txt"), b"changed").expect("write changed");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    git(&workspace, &["checkout", "--", "."]);
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read checked out"),
+        b"committed"
+    );
+
+    undo_in_place(&vault, &workspace).expect("undo checkout");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read undone"),
+        b"changed"
+    );
+}
+
+#[test]
+fn s8_restore_dot_is_undone() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    commit_all(&workspace, "initial");
+    fs::write(workspace.join("file.txt"), b"changed").expect("write changed");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    git(&workspace, &["restore", "."]);
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read restored"),
+        b"committed"
+    );
+
+    undo_in_place(&vault, &workspace).expect("undo restore");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read undone"),
+        b"changed"
+    );
+}
+
+#[test]
+fn s8_branch_delete_is_undone() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"main").expect("write main");
+    commit_all(&workspace, "main");
+    git(&workspace, &["checkout", "-b", "feature"]);
+    fs::write(workspace.join("feature.txt"), b"feature").expect("write feature");
+    commit_all(&workspace, "feature");
+    git(&workspace, &["checkout", "main"]);
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    git(&workspace, &["branch", "-D", "feature"]);
+    assert!(!git(&workspace, &["branch", "--list", "feature"]).contains("feature"));
+
+    undo_in_place(&vault, &workspace).expect("undo branch delete");
+    assert!(git(&workspace, &["branch", "--list", "feature"]).contains("feature"));
+}

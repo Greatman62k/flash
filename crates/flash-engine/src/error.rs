@@ -81,6 +81,9 @@ pub enum Error {
     #[error("invalid restore target {path}: {reason}; choose a writable directory")]
     InvalidTarget { path: PathBuf, reason: &'static str },
 
+    #[error("no guarded command is available to undo; run a guarded Git command first")]
+    NoGuardSnapshot,
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 
