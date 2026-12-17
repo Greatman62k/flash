@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::ffi::OsStr;
 
 use flash_cli::{Role, role_from_argv0};
