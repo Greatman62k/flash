@@ -100,7 +100,8 @@ Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md): 10,0
 - Unknown or external `git-*` helpers are checkpointed before running. To run one without the guard,
   call the real Git binary directly or turn protection off with `flash off`.
 - Force push is not guarded. Flash protects the local workspace, not remote history.
-- `restore --to` refuses a target path or parent path that is a symlink.
+- `restore --to` refuses a symlinked target or a symlinked parent component. Top-level system symlinks
+  such as `/var` and `/tmp` on macOS are allowed.
 - Restore preserves Unix permission bits for files and non-root directories. Ownership, ACLs, and macOS
   extended attributes and file flags are not preserved.
 - If an in-place restore fails partway, Flash reports the pre-restore snapshot ID and says the

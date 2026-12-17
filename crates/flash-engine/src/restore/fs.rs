@@ -25,10 +25,18 @@ pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
         current.push(component);
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::InvalidTarget {
-                    path: target.to_path_buf(),
-                    reason: "target path contains a symlink",
-                });
+                // macOS exposes /var and /tmp as top-level symlinks. Allow a
+                // symlink directly under the filesystem root, but reject any
+                // deeper symlink in the target path.
+                let root_level = current
+                    .parent()
+                    .is_some_and(|parent| parent.parent().is_none());
+                if !root_level {
+                    return Err(Error::InvalidTarget {
+                        path: target.to_path_buf(),
+                        reason: "target path contains a symlink",
+                    });
+                }
             }
             Ok(metadata) if metadata.file_type().is_dir() => {}
             Ok(_) => {
