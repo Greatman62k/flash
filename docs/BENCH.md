@@ -39,3 +39,9 @@ object-verification caching and event-path incremental reconciliation; the final
 The 10,000-file undo measured 15.560 s after the first pass; it was not rerun in the final pass. A
 12-second idle watcher run left HEAD and the snapshot-object count unchanged. All SHA-256 recovery
 comparisons matched. These tests did not cover the original VM environment.
+
+## Latest host benchmark run (current build)
+
+Run with `scripts/bench.sh` after the persistent verified-object cache and event-path watcher changes:
+wrapper overhead **2.6 ms** median, 50k duplicate-content checkpoint **1,404.9 ms**, change saved after
+last write **1,490.9 ms** (missed the 1 s target on this run), idle CPU **0.0%**, idle RSS **4.3 MiB**.

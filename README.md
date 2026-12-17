@@ -80,12 +80,12 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 | Measure | Target | Result |
 |---|---:|---:|
 | Overhead on safe commands (tmpfs benchmark) | < 10 ms | 5.0 ms |
-| Overhead on safe commands (ext4 VM) | < 10 ms | 10.2 ms, **missed** |
+| Overhead on safe commands (ext4 VM) | < 10 ms | 7.1 ms |
 | Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 935.8 ms, **missed** |
 | Change saved after last write | < 1 s | 999.3 ms |
 | Idle CPU / memory | ~0% / < 100 MB | 0.0% / 3.7 MiB |
 
-Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md): 10,000 files took 440.7 s for the first snapshot, 1.37 s for a checkpoint with 10 changed files, and 506.8 s for undo. The wrapper overhead was 10.2 ms median. A 300 MiB single-file snapshot took 5 s. First snapshot and full undo are dominated by per-file copy/fsync and by undo rewriting every file in the snapshot.
+Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). On the current build, 10,000 files took 143.5 s for the first snapshot, 3.02 s for a checkpoint with 10 changed files, and 6.99 s for undo; wrapper overhead was 7.1 ms median. The original 440.7 s first snapshot and 506.8 s undo remain recorded as the pre-fix baseline. Cold capture is still dominated by per-file copy/fsync; undo now skips matching files.
 
 ## Limits
 

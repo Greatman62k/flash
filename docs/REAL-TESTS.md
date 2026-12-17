@@ -196,6 +196,23 @@ passed. This race was later addressed by retrying snapshot builds when workspace
 consistency pass reports `WorkspaceChanged`; the fix is covered by local tests and was not rerun in
 this VM.
 
+### Rerun on current build (2026-12-17)
+
+Build: `d3c4caa` (release). Environment: existing Ubuntu 24.04 QEMU VM, 4 vCPU, 8 GiB RAM,
+40 GiB qcow2 disk, ext4 root. The same `timings.sh` workload (10,000 files in 100 directories) was
+run with the Flash user service active so `flash on` could complete its readiness handshake.
+
+| Measure | Original | Current build |
+|---|---:|---:|
+| First snapshot (`flash on`) | 440,728 ms | 143,544 ms |
+| Checkpoint, 10 changed files | 1,366 ms | 3,022 ms |
+| Undo (`flash undo --yes`) | 506,830 ms | 6,986 ms |
+| Wrapper overhead, median | 10.179 ms | 7.090 ms (wrapper 17.1605 ms vs real Git 10.0705 ms) |
+| Wrapper overhead, mean | 9.857 ms | 5.896 ms (wrapper 18.7764 ms vs real Git 12.8805 ms) |
+
+The checkpoint result is slower than the original run and remains recorded as measured. The first
+snapshot and undo improved substantially; undo now skips files that already match the target.
+
 ## Summary of findings
 
 - Non-interactive bash (`bash -c`) bypasses the wrapper because bash does not read startup files.
