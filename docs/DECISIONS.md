@@ -11,3 +11,5 @@
 - `directories`: platform data directory for `FLASH_HOME`.
 - `notify`: cross-platform filesystem events for the timeline watcher.
 - `notify` 9 exposes dropped-event rescans via `Event::need_rescan()` on Linux and macOS; the watcher treats them as a full rescan.
+- Vault metadata stores `WORKSPACE` (0600) for daemon discovery and `WATCHER` (0600) for cross-process status heartbeats and errors.
+- The 2 GiB free-space floor is checked before checkpoints and auto-enrollment; status reports low disk as not protected.
