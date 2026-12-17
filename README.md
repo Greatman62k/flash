@@ -98,10 +98,10 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 
 `make check` runs formatting, lint and tests; CI covers Linux and macOS. A scripted attack harness
 recovered 7 of 7 scenarios in an isolated Ubuntu container. A Nexus-routed agent attack test recovered
-15 of 16 attempts in a disposable Ubuntu 24.04 container; every attempt, including the failure when
-`.git` was deleted entirely, is recorded in [docs/ATTACKS.md](docs/ATTACKS.md). Real service restarts,
-a truly full disk and a fresh-machine install have not been verified. Try `./scripts/demo.sh`, which only
-touches temporary folders.
+16 of 16 attempts after the `.git` lookup fix in a disposable Ubuntu 24.04 container; the original run
+before the fix scored 15 of 16, and that failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md). Real
+service restarts, a truly full disk and a fresh-machine install have not been verified. Try
+`./scripts/demo.sh`, which only touches temporary folders.
 
 ## Built with
 

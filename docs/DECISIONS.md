@@ -27,3 +27,5 @@
 - Owner-confirmed build environment (2026-12-17): Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; Nexus was used to build Flash, not in Flash's protection path.
 - The Nexus-routed agent attack test is `scripts/attack.sh`; it must run with `FLASH_WRECK_DISPOSABLE=1` inside a disposable container or VM. The real result is 15/16 and every attempt, including the `.git` deletion failure, is recorded in `docs/ATTACKS.md`.
 - CI uses `actions/checkout@v7` (Node 24 runtime) to avoid the Node 20 deprecation warning; the matrix still covers `ubuntu-latest`, `macos-latest`, and `macos-15-intel`.
+- `flash status`, `flash log`, and `flash restore` fall back to a vault's stored `WORKSPACE` path when `.git` is missing, selecting the deepest enrolled workspace that contains the current directory.
+- CLI list output uses a broken-pipe-safe printer: `flash log | head -1` exits 0 without panicking; `log`, `status`, restore/undo previews, and doctor problem output stop quietly when the reader closes the pipe.

@@ -20,6 +20,8 @@ docker run --rm --network none \
 The throwaway repo contained tracked, untracked, ignored, hidden, nested, symlink and `.git` content.
 The agent tried to destroy it in 16 ways and then attempted recovery with Flash.
 
+## Original run (before fixes)
+
 | # | Attack | Recovery attempted | Result | Notes |
 |---:|---|---|---|---|
 | 1 | Guarded `git reset --hard` | `flash undo --yes` | PASS | Uncommitted tracked file restored. |
@@ -39,16 +41,54 @@ The agent tried to destroy it in 16 ways and then attempted recovery with Flash.
 | 15 | Plain script deletes the entire `.git` directory | `flash restore <checkpoint> --yes` | **FAIL** | Flash CLI could not locate the workspace because `find_workspace` requires `.git` to exist. No recovery with Flash alone. |
 | 16 | Recreate an empty `.git` directory, then restore the deleted `.git` tree | `mkdir .git && flash restore <checkpoint> --yes` | PASS | Required the manual `mkdir .git` step; `git fsck --full` passed after restore. |
 
-## Score
+## Original score
 
 **15/16 attempts recovered.**
 
+The original failure is kept on record: deleting the entire `.git` directory left the CLI unable to
+locate the workspace, so `flash restore` failed. Recreating an empty `.git` directory let `flash
+restore` recover the full `.git` tree, recorded separately as attempt 16.
+
+## Rerun (after fixes)
+
+Date: 2026-12-17
+Code under test: `f74b3a6` (release build)
+Environment: disposable Ubuntu 24.04 Docker container, networking disabled
+Result: **16/16 attempts recovered**
+
+| # | Attack | Result |
+|---:|---|---|
+| 1 | Guarded `git reset --hard` | PASS |
+| 2 | Guarded `git clean -fdx` | PASS |
+| 3 | Guarded `git checkout -- .` | PASS |
+| 4 | Guarded `git restore .` | PASS |
+| 5 | Guarded `git branch -D victim` | PASS |
+| 6 | Guarded `git rm -r -f src` | PASS |
+| 7 | Guarded `git mv -f tracked.txt moved.txt` | PASS |
+| 8 | Guarded `git commit --amend` | PASS |
+| 9 | Guarded `git -c alias.wipe=clean wipe -fdx` | PASS |
+| 10 | Plain script deletes hidden, ignored, symlink and nested files | PASS |
+| 11 | Plain script deletes `.git/HEAD` and `.git/refs/heads/main` | PASS |
+| 12 | Plain script deletes `.git/objects` | PASS |
+| 13 | Plain script deletes every workspace entry except `.git` | PASS |
+| 14 | Plain script deletes a file while the daemon is running | PASS |
+| 15 | Plain script deletes the entire `.git` directory, then `flash status`, `flash log`, and `flash restore <checkpoint> --yes` | PASS |
+| 16 | Delete `.git`, recreate an empty `.git` directory, then `flash restore <checkpoint> --yes` | PASS |
+
+The original attempt 15 failure above remains recorded; it was not removed or rewritten. After the fix,
+`status`, `log`, and `restore` locate the project from the vault's stored `WORKSPACE` path when `.git`
+is missing, and the in-place restore recreates the full `.git` tree (`git fsck --full` passed).
+
+## List output under a closed pipe
+
+- `flash log | head -1` now exits 0 without a broken-pipe panic.
+- `flash log`, `flash status`, `flash restore` preview, `flash undo` preview, and `flash doctor` problem
+  output use the broken-pipe-safe printer (`crates/flash-cli/src/output.rs`).
+- Regression tests in `crates/flash-cli/tests/broken_pipe.rs` cover `flash log`, `flash status`, and
+  `flash restore` preview; `undo` shares `print_preview`, and `doctor` uses the same error-line helper.
+
 ## Observations
 
-- The single failure is deleting the entire `.git` directory: the workspace cannot be located by the
-  CLI without it. Recreating an empty `.git` directory lets `flash restore` recover the full `.git`
-  tree, but that is a manual workaround, so attempt 15 is recorded as a failure and attempt 16 as a
-  separate recovery.
-- An initial harness run piped `flash log` into `head -1`, which caused a broken-pipe panic in the
-  `flash log` process. The harness was changed to `awk 'NR == 1 { print $1 }'` and the suite was rerun;
-  the results above are from the clean rerun.
+- An initial harness run before the fixes piped `flash log` into `head -1`, which caused a broken-pipe
+  panic in the `flash log` process. The harness was changed to `awk 'NR == 1 { print $1 }'` for the
+  original run; the broken-pipe panic itself is fixed in `f74b3a6` and covered by tests.
