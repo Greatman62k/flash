@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -110,8 +111,9 @@ pub fn scan_workspace(root: &Path, policy: &ScanPolicy) -> Result<Vec<ScannedEnt
 
 /// Walk a workspace and report files skipped by the size policy.
 pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanReport> {
+    let tracked = TrackedIndex::new(&policy.tracked_files);
     let mut report = ScanReport::default();
-    scan_dir(root, Path::new(""), policy, &mut report, false)?;
+    scan_dir(root, Path::new(""), policy, &tracked, &mut report, false)?;
     report
         .entries
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
@@ -123,6 +125,7 @@ fn scan_dir(
     root: &Path,
     relative: &Path,
     policy: &ScanPolicy,
+    tracked: &TrackedIndex,
     report: &mut ScanReport,
     inside_skipped: bool,
 ) -> Result<()> {
@@ -159,7 +162,7 @@ fn scan_dir(
 
         if metadata.file_type().is_dir() {
             let dir_is_skipped = inside_skipped || is_skip_directory(&name, policy);
-            if dir_is_skipped && !has_tracked_under(&child_relative, policy) {
+            if dir_is_skipped && !tracked.has_under(&child_relative) {
                 continue;
             }
             report.entries.push(ScannedEntry {
@@ -170,10 +173,17 @@ fn scan_dir(
                 fingerprint,
                 symlink_target: None,
             });
-            scan_dir(root, &child_relative, policy, report, dir_is_skipped)?;
+            scan_dir(
+                root,
+                &child_relative,
+                policy,
+                tracked,
+                report,
+                dir_is_skipped,
+            )?;
             continue;
         }
-        if inside_skipped && !is_tracked(&child_relative, policy) {
+        if inside_skipped && !tracked.contains(&child_relative) {
             continue;
         }
         if metadata.file_type().is_file() {
@@ -265,18 +275,39 @@ fn is_skip_directory(name: &OsStr, policy: &ScanPolicy) -> bool {
     policy.skip_directories.iter().any(|skip| skip == name)
 }
 
-fn has_tracked_under(relative: &Path, policy: &ScanPolicy) -> bool {
-    policy
-        .tracked_files
-        .iter()
-        .any(|tracked| tracked.starts_with(relative))
+/// Immutable prefix index for one tracked-file scan pass.
+#[derive(Debug, Default)]
+struct TrackedIndex {
+    files: HashSet<PathBuf>,
+    directories: HashSet<PathBuf>,
 }
 
-fn is_tracked(relative: &Path, policy: &ScanPolicy) -> bool {
-    policy
-        .tracked_files
-        .iter()
-        .any(|tracked| tracked == relative)
+impl TrackedIndex {
+    fn new(tracked_files: &[PathBuf]) -> Self {
+        let mut index = Self::default();
+        for tracked in tracked_files {
+            index.files.insert(tracked.clone());
+            let mut prefix = PathBuf::new();
+            for component in tracked.components() {
+                match component {
+                    Component::Normal(name) => prefix.push(name),
+                    _ => continue,
+                }
+                if prefix != tracked.as_path() {
+                    index.directories.insert(prefix.clone());
+                }
+            }
+        }
+        index
+    }
+
+    fn has_under(&self, directory: &Path) -> bool {
+        self.directories.contains(directory)
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.files.contains(path)
+    }
 }
 
 fn is_git_lock(relative: &Path) -> bool {

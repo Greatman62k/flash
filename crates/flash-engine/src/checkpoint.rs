@@ -31,6 +31,13 @@ pub struct SnapshotBuildReport {
     pub skipped_files: Vec<PathBuf>,
 }
 
+/// A built root tree plus files the scan policy skipped, without snapshot metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeBuildReport {
+    pub root_tree: ObjectId,
+    pub skipped_files: Vec<PathBuf>,
+}
+
 /// Take the project lock, build a snapshot, and make it HEAD.
 pub fn checkpoint(
     vault: &Vault,
@@ -112,6 +119,16 @@ pub fn build_snapshot_report(
     build_snapshot_report_with_modes(vault, workspace, kind, label, policy, &HashMap::new())
 }
 
+/// Build and store a root tree without writing snapshot metadata. Callers decide
+/// whether that tree represents a change worth committing.
+pub(crate) fn build_tree_report(
+    vault: &Vault,
+    workspace: &Path,
+    policy: &ScanPolicy,
+) -> Result<TreeBuildReport> {
+    build_tree_report_with_modes(vault, workspace, policy, &HashMap::new())
+}
+
 fn build_snapshot_report_with_modes(
     vault: &Vault,
     workspace: &Path,
@@ -169,6 +186,71 @@ fn build_snapshot_attempt(
     cache: &mut StatCache,
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<SnapshotBuildReport> {
+    let (root_tree, skipped_files) =
+        build_tree_parts(vault, workspace, policy, cache, mode_overrides)?;
+    let snapshot = Snapshot {
+        root: root_tree,
+        parent: vault.read_head()?,
+        time_ms: now_ms(),
+        kind,
+        label,
+    };
+    let snapshot_id = vault.put_snapshot(&snapshot)?;
+    Ok(SnapshotBuildReport {
+        built: BuiltSnapshot {
+            snapshot_id,
+            root_tree,
+        },
+        skipped_files,
+    })
+}
+
+fn build_tree_report_with_modes(
+    vault: &Vault,
+    workspace: &Path,
+    policy: &ScanPolicy,
+    mode_overrides: &HashMap<PathBuf, u32>,
+) -> Result<TreeBuildReport> {
+    let cache_path = vault.root().join("cache");
+    let mut cache = match StatCache::load(&cache_path) {
+        Ok(cache) => cache,
+        Err(_) => StatCache::new(),
+    };
+    let mut last_error = None;
+    for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+        match build_tree_parts(vault, workspace, policy, &mut cache, mode_overrides) {
+            Ok((root_tree, skipped_files)) => {
+                cache.save(&cache_path)?;
+                return Ok(TreeBuildReport {
+                    root_tree,
+                    skipped_files,
+                });
+            }
+            Err(error)
+                if matches!(error, Error::WorkspaceChanged { .. })
+                    && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS =>
+            {
+                last_error = Some(error);
+                std::thread::sleep(retry_delay(attempt));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Err(Error::WorkspaceChanged {
+            path: workspace.to_path_buf(),
+        }),
+    }
+}
+
+fn build_tree_parts(
+    vault: &Vault,
+    workspace: &Path,
+    policy: &ScanPolicy,
+    cache: &mut StatCache,
+    mode_overrides: &HashMap<PathBuf, u32>,
+) -> Result<(ObjectId, Vec<PathBuf>)> {
     let scan = scan_workspace_report(workspace, policy)?;
     let mut root = Node::Directory {
         children: BTreeMap::new(),
@@ -206,21 +288,7 @@ fn build_snapshot_attempt(
     ensure_unchanged(&scan, &after, &captured)?;
 
     let root_tree = write_tree(vault, &root)?;
-    let snapshot = Snapshot {
-        root: root_tree,
-        parent: vault.read_head()?,
-        time_ms: now_ms(),
-        kind,
-        label,
-    };
-    let snapshot_id = vault.put_snapshot(&snapshot)?;
-    Ok(SnapshotBuildReport {
-        built: BuiltSnapshot {
-            snapshot_id,
-            root_tree,
-        },
-        skipped_files: scan.skipped_large_files,
-    })
+    Ok((root_tree, scan.skipped_large_files))
 }
 
 fn retry_delay(attempt: usize) -> Duration {

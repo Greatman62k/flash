@@ -390,7 +390,7 @@ pub fn write_daemon_heartbeat(flash_home: &Path) -> Result<()> {
         .with_context(|| format!("create {}", flash_home.display()))?;
     let path = flash_home.join("DAEMON");
     let contents = format!("pid={}\nupdated_ms={}\n", std::process::id(), current_ms());
-    write_private_atomic(&path, contents.as_bytes())
+    write_private_unsynced(&path, contents.as_bytes())
 }
 
 /// Whether the daemon heartbeat is recent enough to trust.
@@ -429,6 +429,31 @@ pub fn clear_workspace(vault_root: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
     }
+}
+
+/// Replace a rebuildable liveness marker without durability barriers.
+/// A crash may leave either the old or new value; readers treat both as stale.
+pub(crate) fn write_private_unsynced(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("metadata path has no parent directory")?;
+    flash_engine::platform::create_private_dir_all(parent)
+        .with_context(|| format!("create {}", parent.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("metadata");
+    let sequence = NEXT_METADATA_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{name}-{}-{sequence}", std::process::id()));
+    let mut file = flash_engine::platform::create_temp_file(&temp)
+        .with_context(|| format!("create {}", temp.display()))?;
+    let written = file.write_all(contents);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("write {}", temp.display()));
+    }
+    fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
 }
 
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {

@@ -117,8 +117,25 @@ fn lexical_absolute(target: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
+    match write_snapshot_file_deferred(vault, root, file)? {
+        Some(directory) => platform::sync_dir(&directory)
+            .map_err(|error| io_error("sync directory", &directory, error)),
+        None => Ok(()),
+    }
+}
+
+/// Write one entry without syncing its parent directory. The caller must sync
+/// every returned directory before reporting the batch successful.
+pub(super) fn write_snapshot_file_deferred(
+    vault: &Vault,
+    root: &Path,
+    file: &SnapshotFile,
+) -> Result<Option<PathBuf>> {
     match file.kind {
-        EntryKind::Directory => create_directory(root, &file.path),
+        EntryKind::Directory => {
+            create_directory(root, &file.path)?;
+            Ok(None)
+        }
         EntryKind::File | EntryKind::ExecutableFile => write_file_streaming(vault, root, file),
         EntryKind::Symlink => {
             let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
@@ -524,7 +541,11 @@ fn create_directory(root: &Path, relative: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
+fn write_file_streaming(
+    vault: &Vault,
+    root: &Path,
+    file: &SnapshotFile,
+) -> Result<Option<PathBuf>> {
     use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
 
     let root_fd = open_root(root)?;
@@ -547,7 +568,7 @@ fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Resu
     let mut temp_file = fs::File::from(temp_fd);
     let object_path = vault.object_path(ObjectKind::Blob, file.id);
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Option<PathBuf>> {
         let mut source =
             fs::File::open(&object_path).map_err(|error| io_error("open", &object_path, error))?;
         let mut hasher = blake3::Hasher::new();
@@ -582,9 +603,7 @@ fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Resu
         drop(temp_file);
         renameat(&parent_fd, &temp_name, &parent_fd, &name)
             .map_err(|error| io_error("rename", &root.join(&file.path), error.into()))?;
-        platform::sync_dir(&root.join(&parent))
-            .map_err(|error| io_error("sync directory", &root.join(&parent), error))?;
-        Ok(())
+        Ok(Some(root.join(parent)))
     })();
     if result.is_err() {
         let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
@@ -605,7 +624,11 @@ fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Resu
 }
 
 #[cfg(unix)]
-fn write_symlink_atomic(root: &Path, relative: &Path, link_target: &Path) -> Result<()> {
+fn write_symlink_atomic(
+    root: &Path,
+    relative: &Path,
+    link_target: &Path,
+) -> Result<Option<PathBuf>> {
     use rustix::fs::{AtFlags, renameat, symlinkat, unlinkat};
 
     let root_fd = open_root(root)?;
@@ -619,8 +642,7 @@ fn write_symlink_atomic(root: &Path, relative: &Path, link_target: &Path) -> Res
         let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
         return Err(io_error("rename symlink", &target_path, error.into()));
     }
-    platform::sync_dir(&root.join(&parent))
-        .map_err(|error| io_error("sync directory", &root.join(&parent), error))
+    Ok(Some(root.join(parent)))
 }
 
 #[cfg(not(unix))]

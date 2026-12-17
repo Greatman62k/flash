@@ -2,7 +2,7 @@
 
 mod fs;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs as std_fs;
 use std::io::Write as _;
@@ -15,6 +15,7 @@ use crate::checkpoint::checkpoint_locked_with_modes;
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::{ObjectId, SnapshotKind};
+use crate::vault::cache::FileFingerprint;
 use crate::vault::{EntryKind, ObjectKind, Tree, Vault};
 use crate::workspace::capture::hash_file_nofollow;
 use crate::workspace::{PathFilter, ScanPolicy, ScannedEntry, scan_workspace};
@@ -22,12 +23,18 @@ use crate::workspace::{PathFilter, ScanPolicy, ScannedEntry, scan_workspace};
 use fs::{
     RelaxedModes, apply_directory_modes, apply_final_directory_modes, io_error, name_to_path,
     path_to_bytes, prepare_new_target, relax_unreadable_directories, remove_workspace_entry,
-    should_remove_extra, write_snapshot_file,
+    should_remove_extra, write_snapshot_file, write_snapshot_file_deferred,
 };
 
 const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
 const GIT_LOCK_POLL: Duration = Duration::from_millis(100);
 static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static RESTORE_WRITES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A change that a restore would make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +138,10 @@ pub fn preview_restore_filtered(
     for file in &files {
         let action = match current.get(&file.path) {
             None => Some(RestoreAction::Add),
-            Some((kind, id, mode))
-                if *kind == file.kind && *id == file.id && *mode == file.mode =>
+            Some(current)
+                if current.kind == file.kind
+                    && current.id == file.id
+                    && current.mode == file.mode =>
             {
                 None
             }
@@ -270,18 +279,25 @@ fn apply_in_place(
         .map(|file| (file.path.clone(), file.kind))
         .collect();
     let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
-    let current = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
-    let plan = removal_plan(&current, &snapshot_kinds, filter, exact, snapshot_has_git);
+    let current_entries = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let current = current_entries_map(&current_entries)?;
+    let plan = removal_plan(
+        &current_entries,
+        &snapshot_kinds,
+        filter,
+        exact,
+        snapshot_has_git,
+    );
 
     let mut removed = Vec::new();
-    for entry in &current {
+    for entry in &current_entries {
         let path = entry.relative_path();
         if plan.contains(path) && entry.kind() != EntryKind::Directory {
             remove_workspace_entry(workspace, path, false)?;
             removed.push(path.to_path_buf());
         }
     }
-    let mut directories: Vec<&ScannedEntry> = current
+    let mut directories: Vec<&ScannedEntry> = current_entries
         .iter()
         .filter(|entry| {
             plan.contains(entry.relative_path()) && entry.kind() == EntryKind::Directory
@@ -300,10 +316,37 @@ fn apply_in_place(
         removed.push(path.to_path_buf());
     }
 
-    let mut restored = Vec::new();
-    for file in files {
-        write_snapshot_file(vault, workspace, file)?;
-        restored.push(file.path.clone());
+    let mut dirty_directories = BTreeSet::new();
+    let apply_result = (|| -> Result<Vec<PathBuf>> {
+        let mut restored = Vec::new();
+        for file in files {
+            if let Some(state) = current.get(&file.path)
+                && entry_matches_target(workspace, &file.path, file, state)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            restore_write_record(&file.path);
+            if file.kind == EntryKind::Directory {
+                dirty_directories.insert(workspace.join(&file.path));
+            }
+            if let Some(directory) = write_snapshot_file_deferred(vault, workspace, file)? {
+                dirty_directories.insert(directory);
+            }
+            restored.push(file.path.clone());
+        }
+        Ok(restored)
+    })();
+    let sync_result = dirty_directories
+        .iter()
+        .try_for_each(|directory| platform::sync_dir(directory));
+    let restored = apply_result?;
+    if let Err(error) = sync_result {
+        return Err(Error::Io {
+            action: "sync restored directories",
+            path: workspace.to_path_buf(),
+            source: error,
+        });
     }
     let references: Vec<&SnapshotFile> = files.iter().collect();
     apply_final_directory_modes(workspace, &references, relaxed)?;
@@ -405,9 +448,15 @@ fn collect_files(
     Ok(())
 }
 
-fn current_entries_map(
-    entries: &[ScannedEntry],
-) -> Result<HashMap<PathBuf, (EntryKind, ObjectId, u32)>> {
+#[derive(Debug, Clone, Copy)]
+struct CurrentEntry {
+    kind: EntryKind,
+    id: ObjectId,
+    mode: u32,
+    fingerprint: FileFingerprint,
+}
+
+fn current_entries_map(entries: &[ScannedEntry]) -> Result<HashMap<PathBuf, CurrentEntry>> {
     let mut files = HashMap::new();
     for entry in entries {
         let id = match entry.kind() {
@@ -427,10 +476,28 @@ fn current_entries_map(
         };
         files.insert(
             entry.relative_path().to_path_buf(),
-            (entry.kind(), id, entry.mode()),
+            CurrentEntry {
+                kind: entry.kind(),
+                id,
+                mode: entry.mode(),
+                fingerprint: entry.fingerprint(),
+            },
         );
     }
     Ok(files)
+}
+
+fn entry_matches_target(
+    workspace: &Path,
+    path: &Path,
+    target: &SnapshotFile,
+    current: &CurrentEntry,
+) -> bool {
+    current.kind == target.kind
+        && current.id == target.id
+        && current.mode == target.mode
+        && std_fs::symlink_metadata(workspace.join(path))
+            .is_ok_and(|metadata| FileFingerprint::from_metadata(&metadata) == current.fingerprint)
 }
 
 fn pin_locked(vault: &Vault, id: ObjectId) -> Result<LockedPin> {
@@ -565,11 +632,60 @@ fn take_fail_apply() -> bool {
 }
 
 #[cfg(test)]
+fn restore_write_record(path: &Path) {
+    RESTORE_WRITES.with(|writes| writes.borrow_mut().push(path.to_path_buf()));
+}
+
+#[cfg(test)]
+fn restore_written_names() -> Vec<String> {
+    RESTORE_WRITES.with(|writes| {
+        writes
+            .borrow()
+            .iter()
+            .filter_map(|path| path.to_str().map(str::to_string))
+            .collect()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::checkpoint::checkpoint;
+
+    #[test]
+    fn in_place_restore_skips_files_that_already_match() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        for name in ["unchanged-a", "unchanged-b", "changed"] {
+            std::fs::write(workspace.join(format!("{name}.txt")), format!("{name} old"))
+                .expect("write initial");
+        }
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let guard =
+            checkpoint(&vault, &workspace, SnapshotKind::Guard, None).expect("guard checkpoint");
+        std::fs::write(workspace.join("changed.txt"), b"changed new").expect("modify one");
+        restore_in_place(&vault, guard, &workspace, true).expect("restore in place");
+        let working_writes = restore_written_names()
+            .into_iter()
+            .filter(|path| path.ends_with(".txt"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            working_writes,
+            vec!["changed.txt".to_string()],
+            "only the changed working file should be rewritten"
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("changed.txt")).expect("read restored"),
+            b"changed old"
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("unchanged-a.txt")).expect("read unchanged"),
+            b"unchanged-a old"
+        );
+    }
 
     #[test]
     fn in_place_restore_holds_lock_and_pins_pre_restore_snapshot() {

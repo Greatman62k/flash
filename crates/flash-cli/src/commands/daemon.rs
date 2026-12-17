@@ -96,6 +96,9 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
                 Ok(watcher) => {
                     state.failures.remove(&vault_root);
                     state.watchers.insert(vault_root.clone(), watcher);
+                    // The watcher already read tracked files at startup; avoid an
+                    // immediate duplicate refresh in the next sync pass.
+                    state.last_tracked_refresh.insert(vault_root.clone(), now);
                 }
                 Err(error) => {
                     let attempts = state

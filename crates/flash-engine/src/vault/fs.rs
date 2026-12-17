@@ -30,6 +30,22 @@ pub(crate) fn write_atomic_path(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Create a new temp file in `dir`, retrying unique names on collision.
+/// Replace a rebuildable liveness marker without durability barriers.
+/// Crash may leave either the old or new marker; readers treat both as stale.
+pub(crate) fn write_atomic_path_unsynced(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or(Error::InvalidVaultLayout {
+        path: target.to_path_buf(),
+        reason: "target has no parent directory",
+    })?;
+    let (mut temp, mut file) = create_unique_temp_file(parent)?;
+    file.write_all(bytes)
+        .map_err(|error| io_error("write temporary file", temp.path(), error))?;
+    drop(file);
+    fs::rename(temp.path(), target).map_err(|error| io_error("rename", target, error))?;
+    temp.disarm();
+    Ok(())
+}
+
 pub(crate) fn create_unique_temp_file(dir: &Path) -> Result<(TempPath, File)> {
     let mut last_path = dir.to_path_buf();
     for _ in 0..MAX_TEMP_NAME_ATTEMPTS {

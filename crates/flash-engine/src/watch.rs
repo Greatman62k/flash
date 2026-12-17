@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
 
-use crate::checkpoint::{build_snapshot_report, commit_snapshot};
+use crate::checkpoint::{build_tree_report, commit_snapshot};
 use crate::error::{Error, Result};
-use crate::types::{ObjectId, SnapshotKind};
+use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::Vault;
 use crate::workspace::ScanPolicy;
 
@@ -442,10 +442,18 @@ impl LoopState {
             Message::TrackedFiles(result) => {
                 match result {
                     Ok(files) => {
+                        if self.tracked_files_error.is_none()
+                            && tracked_files_equal(&self.config.tracked_files, &files)
+                        {
+                            return true;
+                        }
                         self.config.tracked_files = files;
                         self.tracked_files_error = None;
                     }
                     Err(error) => {
+                        if self.tracked_files_error.as_deref() == Some(error.as_str()) {
+                            return true;
+                        }
                         self.tracked_files_error = Some(error);
                     }
                 }
@@ -569,6 +577,10 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
     }
 }
 
+fn tracked_files_equal(current: &[PathBuf], next: &[PathBuf]) -> bool {
+    current.len() == next.len() && current.iter().zip(next).all(|(left, right)| left == right)
+}
+
 fn save_if_changed(vault: &Vault, workspace: &Path, config: &WatchConfig) -> Result<SaveOutcome> {
     let _lock = vault.lock()?;
     let previous_root = match vault.read_head()? {
@@ -581,16 +593,24 @@ fn save_if_changed(vault: &Vault, workspace: &Path, config: &WatchConfig) -> Res
         skip_git_locks: true,
         max_file_bytes: Some(config.max_timeline_bytes),
     };
-    let report = build_snapshot_report(vault, workspace, SnapshotKind::Auto, None, &policy)?;
-    if previous_root == Some(report.built.root_tree) {
+    let report = build_tree_report(vault, workspace, &policy)?;
+    if previous_root == Some(report.root_tree) {
         return Ok(SaveOutcome {
             snapshot: None,
             skipped_files: report.skipped_files,
         });
     }
-    commit_snapshot(vault, report.built.snapshot_id)?;
+    let snapshot = Snapshot {
+        root: report.root_tree,
+        parent: vault.read_head()?,
+        time_ms: crate::vault::cache::now_ms(),
+        kind: SnapshotKind::Auto,
+        label: None,
+    };
+    let snapshot_id = vault.put_snapshot(&snapshot)?;
+    commit_snapshot(vault, snapshot_id)?;
     Ok(SaveOutcome {
-        snapshot: Some(report.built.snapshot_id),
+        snapshot: Some(snapshot_id),
         skipped_files: report.skipped_files,
     })
 }
@@ -857,6 +877,57 @@ mod tests {
             state.config.tracked_files,
             vec![PathBuf::from("tracked.txt")]
         );
+    }
+
+    #[test]
+    fn unchanged_tracked_refresh_does_not_mark_pending() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"content").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let mut state = test_state(&workspace, &vault);
+        assert!(state.save_and_report());
+        let head_before = vault.read_head().expect("read head");
+        let snap_count_before = object_count(&vault, "snap");
+        state.pending = false;
+        state.handle(Message::TrackedFiles(Ok(state
+            .config
+            .tracked_files
+            .clone())));
+        assert!(
+            !state.pending,
+            "unchanged tracked files must not be pending"
+        );
+        assert_eq!(vault.read_head().expect("read head"), head_before);
+        assert_eq!(object_count(&vault, "snap"), snap_count_before);
+    }
+
+    #[test]
+    fn no_op_timeline_save_does_not_write_snapshot_object() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"content").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        assert!(
+            save_if_changed(&vault, &workspace, &fast_config())
+                .expect("baseline")
+                .snapshot
+                .is_some()
+        );
+        let head_before = vault.read_head().expect("read head");
+        let snap_count_before = object_count(&vault, "snap");
+        let outcome = save_if_changed(&vault, &workspace, &fast_config()).expect("no-op save");
+        assert_eq!(outcome.snapshot, None);
+        assert_eq!(vault.read_head().expect("read head"), head_before);
+        assert_eq!(object_count(&vault, "snap"), snap_count_before);
+    }
+
+    fn object_count(vault: &Vault, kind: &str) -> usize {
+        std::fs::read_dir(vault.root().join("objects").join(kind))
+            .expect("read object directory")
+            .count()
     }
 
     #[test]

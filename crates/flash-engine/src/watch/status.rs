@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::vault::fs::write_atomic_path;
+use crate::vault::fs::write_atomic_path_unsynced;
 
 /// Last reported watcher state, stored for `flash status`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -78,7 +78,7 @@ impl WatcherStatus {
         for path in skipped {
             let _ = writeln!(&mut text, "skipped={}", hex_encode(&path_to_bytes(&path)));
         }
-        write_atomic_path(&vault_root.join("WATCHER"), text.as_bytes())
+        write_atomic_path_unsynced(&vault_root.join("WATCHER"), text.as_bytes())
     }
 
     /// Read the status file, returning `None` when it does not exist.
