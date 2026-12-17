@@ -8,6 +8,7 @@ use reflink_copy::reflink_or_copy;
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::ObjectId;
+use crate::vault::cache::FileFingerprint;
 use crate::vault::tree::Tree;
 
 const FORMAT_BODY: &str = "flash-vault\nversion=1\n";
@@ -315,9 +316,16 @@ fn format_contents() -> String {
     format!("{FORMAT_BODY}hash={}\n", hash.to_hex())
 }
 
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let target = dir.join(name);
-    let temp = TempPath::new(unique_temp_path(dir));
+pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    write_atomic_path(&dir.join(name), bytes)
+}
+
+pub(crate) fn write_atomic_path(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().ok_or(Error::InvalidVaultLayout {
+        path: target.to_path_buf(),
+        reason: "target has no parent directory",
+    })?;
+    let temp = TempPath::new(unique_temp_path(parent));
     let mut file = platform::create_temp_file(temp.path())
         .map_err(|error| io_error("create temporary file", temp.path(), error))?;
     file.write_all(bytes)
@@ -325,7 +333,7 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     platform::sync_file(&file)
         .map_err(|error| io_error("sync temporary file", temp.path(), error))?;
     drop(file);
-    rename_temp(temp, &target, dir)
+    rename_temp(temp, target, parent)
 }
 
 fn rename_temp(mut temp: TempPath, target: &Path, parent: &Path) -> Result<()> {
@@ -411,48 +419,6 @@ impl Drop for TempPath {
     fn drop(&mut self) {
         if self.remove_on_drop {
             let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    #[cfg(unix)]
-    mtime: i64,
-    #[cfg(unix)]
-    mtime_nsec: i64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(not(unix))]
-    modified: Option<std::time::SystemTime>,
-}
-
-impl FileFingerprint {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-
-            Self {
-                len: metadata.len(),
-                mtime: metadata.mtime(),
-                mtime_nsec: metadata.mtime_nsec(),
-                ctime: metadata.ctime(),
-                ctime_nsec: metadata.ctime_nsec(),
-                inode: metadata.ino(),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {
-                len: metadata.len(),
-                modified: metadata.modified().ok(),
-            }
         }
     }
 }

@@ -56,6 +56,9 @@ pub enum Error {
         actual: ObjectId,
     },
 
+    #[error("invalid stat cache at {path}: {reason}; rebuild the cache by rescanning")]
+    InvalidCache { path: PathBuf, reason: &'static str },
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 
