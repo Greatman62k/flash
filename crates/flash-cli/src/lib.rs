@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub mod commands;
 pub mod guard;
+pub mod project;
 pub mod service;
 
 /// The role the current process was launched as.

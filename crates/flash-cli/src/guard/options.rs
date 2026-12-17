@@ -1,0 +1,84 @@
+use std::ffi::{OsStr, OsString};
+
+pub(super) struct ParsedArgs {
+    long: Vec<String>,
+    short: Vec<char>,
+    positionals: Vec<OsString>,
+}
+
+impl ParsedArgs {
+    pub(super) fn has_long(&self, name: &str) -> bool {
+        self.long.iter().any(|option| option == name)
+    }
+
+    pub(super) fn has_short(&self, flag: char) -> bool {
+        self.short.contains(&flag)
+    }
+
+    pub(super) fn first_positional(&self) -> Option<&OsStr> {
+        self.positionals.first().map(OsString::as_os_str)
+    }
+}
+
+pub(super) fn parse_args(
+    args: &[OsString],
+    value_long: &[&str],
+    value_short: &[char],
+) -> ParsedArgs {
+    let mut parsed = ParsedArgs {
+        long: Vec::new(),
+        short: Vec::new(),
+        positionals: Vec::new(),
+    };
+    let mut options_done = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if options_done {
+            parsed.positionals.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            parsed.positionals.push(arg.clone());
+            index += 1;
+            continue;
+        };
+        if text == "--" {
+            options_done = true;
+            index += 1;
+            continue;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, has_value) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            parsed.long.push(name.to_string());
+            index += if !has_value && value_long.contains(&name) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            let chars: Vec<char> = text[1..].chars().collect();
+            let mut consume_next = false;
+            for (position, flag) in chars.iter().enumerate() {
+                parsed.short.push(*flag);
+                if value_short.contains(flag) {
+                    consume_next = position + 1 == chars.len();
+                    break;
+                }
+            }
+            index += if consume_next { 2 } else { 1 };
+            continue;
+        }
+        parsed.positionals.push(arg.clone());
+        index += 1;
+    }
+
+    parsed
+}

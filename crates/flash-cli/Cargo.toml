@@ -9,5 +9,10 @@ name = "flash"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+directories = "6"
 flash-engine = { path = "../flash-engine" }
+
+[dev-dependencies]
+tempfile = "3"

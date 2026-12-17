@@ -7,3 +7,5 @@
 - `reflink-copy`: clone workspace files into the vault when supported, with a copy fallback.
 - `rustix`: safe macOS `F_FULLFSYNC` without `unsafe` code.
 - `tempfile` (dev): isolated per-test vault directories.
+- `anyhow` (CLI only): concise user-facing guard and command error context.
+- `directories`: platform data directory for `FLASH_HOME`.

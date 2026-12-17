@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 
+use super::options::parse_args;
+
 /// Git aliases mapped to their expansion tokens.
 pub type AliasMap = HashMap<OsString, Vec<OsString>>;
 
@@ -68,6 +70,39 @@ fn classify_with_depth(args: &[OsString], aliases: &AliasMap, depth: usize) -> C
     }
 
     classify_subcommand(subcommand, rest)
+}
+
+/// Return the global Git options that precede the subcommand.
+pub fn global_options(args: &[OsString]) -> Vec<OsString> {
+    let mut options = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let bytes = arg.as_encoded_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        if is_global_value_option(arg) {
+            options.push(arg.clone());
+            if let Some(value) = args.get(index + 1) {
+                options.push(value.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if is_global_attached_option(arg) {
+            options.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if bytes.starts_with(b"-") && bytes.len() > 1 {
+            options.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    options
 }
 
 fn split_command(args: &[OsString]) -> Option<(&OsStr, &[OsString])> {
@@ -285,83 +320,4 @@ fn classify_submodule(args: &[OsString]) -> Classification {
         Some("update" | "deinit") => Classification::guard("submodule update or deinit"),
         _ => Classification::allow("submodule"),
     }
-}
-
-struct ParsedArgs {
-    long: Vec<String>,
-    short: Vec<char>,
-    positionals: Vec<OsString>,
-}
-
-impl ParsedArgs {
-    fn has_long(&self, name: &str) -> bool {
-        self.long.iter().any(|option| option == name)
-    }
-
-    fn has_short(&self, flag: char) -> bool {
-        self.short.contains(&flag)
-    }
-
-    fn first_positional(&self) -> Option<&OsStr> {
-        self.positionals.first().map(OsString::as_os_str)
-    }
-}
-
-fn parse_args(args: &[OsString], value_long: &[&str], value_short: &[char]) -> ParsedArgs {
-    let mut parsed = ParsedArgs {
-        long: Vec::new(),
-        short: Vec::new(),
-        positionals: Vec::new(),
-    };
-    let mut options_done = false;
-    let mut index = 0;
-
-    while index < args.len() {
-        let arg = &args[index];
-        if options_done {
-            parsed.positionals.push(arg.clone());
-            index += 1;
-            continue;
-        }
-        let Some(text) = arg.to_str() else {
-            parsed.positionals.push(arg.clone());
-            index += 1;
-            continue;
-        };
-        if text == "--" {
-            options_done = true;
-            index += 1;
-            continue;
-        }
-        if let Some(long) = text.strip_prefix("--") {
-            let (name, has_value) = match long.split_once('=') {
-                Some((name, _)) => (name, true),
-                None => (long, false),
-            };
-            parsed.long.push(name.to_string());
-            index += if !has_value && value_long.contains(&name) {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if text.starts_with('-') && text.len() > 1 {
-            let chars: Vec<char> = text[1..].chars().collect();
-            let mut consume_next = false;
-            for (position, flag) in chars.iter().enumerate() {
-                parsed.short.push(*flag);
-                if value_short.contains(flag) {
-                    consume_next = position + 1 == chars.len();
-                    break;
-                }
-            }
-            index += if consume_next { 2 } else { 1 };
-            continue;
-        }
-        parsed.positionals.push(arg.clone());
-        index += 1;
-    }
-
-    parsed
 }

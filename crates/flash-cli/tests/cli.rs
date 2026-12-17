@@ -33,13 +33,19 @@ fn daemon_is_an_explicit_stub() {
 
 #[cfg(unix)]
 #[test]
-fn git_argv0_selects_the_guard_stub() {
+fn git_argv0_selects_the_guard() {
     use std::os::unix::process::CommandExt;
 
-    let output = flash().arg0("git").output().expect("run as git");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let output = flash()
+        .arg0("git")
+        .env("FLASH_HOME", temp.path())
+        .output()
+        .expect("run as git");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("git guard is not implemented"));
+    assert!(stderr.contains("BLOCKED"));
+    assert!(stderr.contains("run `flash setup`"));
 }
 
 #[test]
