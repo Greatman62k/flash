@@ -1,13 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::Command;
 
-use super::options::{is_global_attached_option, is_global_value_option};
+use super::config::{GitConfig, os_string_from_bytes};
 
 /// Git aliases mapped to their expansion tokens.
 pub type AliasMap = HashMap<OsString, Vec<OsString>>;
 
+/// Sentinel expansion inserted when an alias value cannot be parsed safely.
+pub(super) const BAD_ALIAS_TOKEN: &str = "\u{1}flash-bad-alias";
+
 /// Git commands and scripts that aliases must never override.
 ///
+/// This is the fallback set when the running Git cannot list its own commands.
 /// Git resolves built-ins and `git-*` commands before aliases, so an alias with
 /// one of these names must not change how the guard classifies the command.
 const RESERVED_COMMANDS: &[&str] = &[
@@ -162,14 +168,56 @@ const RESERVED_COMMANDS: &[&str] = &[
     "write-tree",
 ];
 
-/// Whether a command name must be treated as Git itself, not an alias.
-pub(super) fn is_reserved_command(name: &str) -> bool {
-    RESERVED_COMMANDS.contains(&name)
+/// Deprecated commands that Git still lets aliases override.
+const ALIAS_OVERRIDABLE: &[&str] = &["whatchanged"];
+
+/// The set of command names Git resolves before aliases.
+#[derive(Debug, Clone)]
+pub struct CommandSet {
+    names: HashSet<String>,
 }
 
-/// Whether Git knows this subcommand as a built-in or bundled helper.
-pub(super) fn is_known_builtin(name: &str) -> bool {
-    RESERVED_COMMANDS.contains(&name)
+impl CommandSet {
+    pub fn from_names(names: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// Fallback set used by pure classification tests and old Git versions.
+    pub fn static_set() -> Self {
+        Self::from_names(RESERVED_COMMANDS.iter().map(|name| (*name).to_string()))
+    }
+
+    /// Ask the running Git which commands it knows, including external helpers.
+    pub fn load(real_git: &Path) -> Self {
+        let output = Command::new(real_git)
+            .args(["--list-cmds=builtins,main,others"])
+            .output();
+        let Ok(output) = output else {
+            return Self::static_set();
+        };
+        if !output.status.success() {
+            return Self::static_set();
+        }
+        let names = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Self::static_set();
+        }
+        Self::from_names(names)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+}
+
+pub(super) fn is_alias_overridable(name: &str) -> bool {
+    ALIAS_OVERRIDABLE.contains(&name)
 }
 
 /// Look up an alias case-insensitively.
@@ -189,62 +237,132 @@ pub(super) fn lookup_alias<'a>(
     })
 }
 
-/// Extract aliases defined by `git -c alias.name=value` before the subcommand.
-pub fn command_line_aliases(args: &[OsString]) -> AliasMap {
-    let mut aliases = AliasMap::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        let bytes = arg.as_encoded_bytes();
-        if bytes == b"--" {
-            break;
+/// Split an alias expansion the way Git's `split_cmdline` does.
+pub(super) fn split_alias_value(value: &OsStr) -> Result<Vec<OsString>, ()> {
+    let tokens = AliasSplitter::new(value_bytes(value)).run()?;
+    Ok(tokens
+        .into_iter()
+        .map(|bytes| os_string_from_bytes(&bytes))
+        .collect())
+}
+
+struct AliasSplitter<'a> {
+    bytes: &'a [u8],
+    tokens: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    in_token: bool,
+    quote: Quote,
+    index: usize,
+}
+
+impl<'a> AliasSplitter<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            tokens: Vec::new(),
+            current: Vec::new(),
+            in_token: false,
+            quote: Quote::None,
+            index: 0,
         }
-        if bytes == b"-c" {
-            if let Some(value) = args.get(index + 1)
-                && let Some((name, expansion)) = parse_alias_config(value)
-            {
-                aliases.insert(OsString::from(name), expansion);
+    }
+
+    fn run(mut self) -> Result<Vec<Vec<u8>>, ()> {
+        while self.index < self.bytes.len() {
+            let byte = self.bytes[self.index];
+            match self.quote {
+                Quote::Single => self.single_quoted(byte),
+                Quote::Double => self.double_quoted(byte)?,
+                Quote::None => self.unquoted(byte)?,
             }
-            index += 2;
-            continue;
+            self.index += 1;
         }
-        if let Some(text) = arg.to_str()
-            && let Some(config) = text.strip_prefix("-c")
-            && !config.is_empty()
-            && let Some((name, expansion)) = parse_alias_config_str(config)
-        {
-            aliases.insert(OsString::from(name), expansion);
-            index += 1;
-            continue;
+        if self.quote != Quote::None {
+            return Err(());
         }
-        if is_global_value_option(arg) {
-            index += 2;
-            continue;
+        if self.in_token {
+            self.tokens.push(self.current);
         }
-        if is_global_attached_option(arg) {
-            index += 1;
-            continue;
-        }
-        if bytes.starts_with(b"-") && bytes.len() > 1 {
-            index += 1;
-            continue;
-        }
-        break;
+        Ok(self.tokens)
     }
-    aliases
+
+    fn single_quoted(&mut self, byte: u8) {
+        if byte == b'\'' {
+            self.quote = Quote::None;
+        } else {
+            self.current.push(byte);
+        }
+        self.in_token = true;
+    }
+
+    fn double_quoted(&mut self, byte: u8) -> Result<(), ()> {
+        if byte == b'"' {
+            self.quote = Quote::None;
+        } else if byte == b'\\' {
+            self.index += 1;
+            let escaped = *self.bytes.get(self.index).ok_or(())?;
+            self.current.push(escaped);
+        } else {
+            self.current.push(byte);
+        }
+        self.in_token = true;
+        Ok(())
+    }
+
+    fn unquoted(&mut self, byte: u8) -> Result<(), ()> {
+        if byte.is_ascii_whitespace() {
+            if self.in_token {
+                self.tokens.push(std::mem::take(&mut self.current));
+                self.in_token = false;
+            }
+        } else if byte == b'\'' {
+            self.quote = Quote::Single;
+            self.in_token = true;
+        } else if byte == b'"' {
+            self.quote = Quote::Double;
+            self.in_token = true;
+        } else if byte == b'\\' {
+            self.index += 1;
+            let escaped = *self.bytes.get(self.index).ok_or(())?;
+            self.current.push(escaped);
+            self.in_token = true;
+        } else {
+            self.current.push(byte);
+            self.in_token = true;
+        }
+        Ok(())
+    }
 }
 
-fn parse_alias_config(value: &OsStr) -> Option<(String, Vec<OsString>)> {
-    parse_alias_config_str(value.to_str()?)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Quote {
+    None,
+    Single,
+    Double,
 }
 
-fn parse_alias_config_str(value: &str) -> Option<(String, Vec<OsString>)> {
-    let (key, value) = value.split_once('=')?;
-    let key = key.to_ascii_lowercase();
-    let name = key.strip_prefix("alias.")?;
-    if name.is_empty() {
-        return None;
-    }
-    let expansion = value.split_whitespace().map(OsString::from).collect();
-    Some((name.to_string(), expansion))
+#[cfg(unix)]
+fn value_bytes(value: &OsStr) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+
+    value.as_bytes()
+}
+
+#[cfg(not(unix))]
+fn value_bytes(value: &OsStr) -> &[u8] {
+    value.to_str().map(str::as_bytes).unwrap_or(&[])
+}
+
+/// Extract aliases defined by command-line and environment configuration.
+pub fn command_line_aliases(args: &[OsString]) -> AliasMap {
+    command_line_aliases_with_env(args, |name| std::env::var_os(name))
+}
+
+pub fn command_line_aliases_with_env<F>(args: &[OsString], env: F) -> AliasMap
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    GitConfig::from_args_and_env_with(args, env)
+        .map(|config| config.aliases())
+        .unwrap_or_default()
 }

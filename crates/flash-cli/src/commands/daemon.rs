@@ -1,19 +1,29 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use flash_engine::{Vault, WatchConfig, WatcherHandle};
 
 use crate::project;
 
 const SYNC_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_BACKOFF_SECS: u64 = 60;
+const METADATA_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+const TRACKED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const TRACKED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+type TrackedResult = std::result::Result<Vec<PathBuf>, String>;
 
 #[derive(Default)]
 struct DaemonState {
     watchers: HashMap<PathBuf, WatcherHandle>,
     failures: HashMap<PathBuf, ProjectFailure>,
+    metadata_errors: HashMap<String, Instant>,
+    tracked_refreshes: HashMap<PathBuf, mpsc::Receiver<TrackedResult>>,
+    last_tracked_refresh: HashMap<PathBuf, Instant>,
 }
 
 struct ProjectFailure {
@@ -33,13 +43,14 @@ pub fn run() -> u8 {
 
 fn run_daemon() -> Result<()> {
     let home = project::flash_home()?;
+    let _lock = project::acquire_daemon_lock(&home)?;
     let heartbeat_home = home.clone();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         loop {
             if let Err(error) = project::write_daemon_heartbeat(&heartbeat_home) {
                 eprintln!("flash: daemon: {error}");
             }
-            std::thread::sleep(SYNC_INTERVAL);
+            thread::sleep(SYNC_INTERVAL);
         }
     });
     let mut state = DaemonState::default();
@@ -47,23 +58,33 @@ fn run_daemon() -> Result<()> {
         if let Err(error) = sync_watchers(&home, &mut state, Instant::now()) {
             eprintln!("flash: daemon: {error}");
         }
-        std::thread::sleep(SYNC_INTERVAL);
+        thread::sleep(SYNC_INTERVAL);
     }
 }
 
 fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<()> {
     let report = project::enrolled_projects_report(home)?;
-    for error in report.errors {
-        eprintln!("flash: daemon: {error}");
-    }
+    report_metadata_errors(state, report.errors, now);
+    poll_tracked_refreshes(state);
+
     let mut active = HashSet::new();
     for enrolled in report.projects {
         let vault_root = enrolled.vault_root.clone();
         active.insert(vault_root.clone());
         if project::is_disabled(&vault_root) {
-            state.watchers.remove(&vault_root);
-            state.failures.remove(&vault_root);
+            remove_watcher(state, &vault_root);
             continue;
+        }
+        if state
+            .watchers
+            .get(&vault_root)
+            .is_some_and(|watcher| !watcher.is_running())
+        {
+            eprintln!(
+                "flash: daemon: watcher for {} stopped; restarting",
+                enrolled.workspace.display()
+            );
+            remove_watcher(state, &vault_root);
         }
         if !state.watchers.contains_key(&vault_root) {
             if let Some(failure) = state.failures.get(&vault_root)
@@ -100,36 +121,132 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
             }
         }
         if project::activation_requested(&vault_root) {
-            let request_failed = match state.watchers.get(&vault_root) {
+            let failed = match state.watchers.get(&vault_root) {
                 Some(watcher) => watcher.request_rescan().is_err(),
                 None => true,
             };
-            if request_failed {
-                state.watchers.remove(&vault_root);
+            if failed {
+                remove_watcher(state, &vault_root);
             } else {
                 let _ = project::clear_activation(&vault_root);
             }
         }
+        let due = state
+            .last_tracked_refresh
+            .get(&vault_root)
+            .is_none_or(|last| now.duration_since(*last) >= TRACKED_REFRESH_INTERVAL);
+        if due && !state.tracked_refreshes.contains_key(&vault_root) {
+            spawn_tracked_refresh(state, home, &vault_root, &enrolled.workspace, now);
+        }
     }
-    state.watchers.retain(|root, _| active.contains(root));
+    let inactive: Vec<PathBuf> = state
+        .watchers
+        .keys()
+        .filter(|root| !active.contains(*root))
+        .cloned()
+        .collect();
+    for root in inactive {
+        remove_watcher(state, &root);
+    }
     state.failures.retain(|root, _| active.contains(root));
     Ok(())
 }
 
+fn report_metadata_errors(state: &mut DaemonState, errors: Vec<String>, now: Instant) {
+    let mut seen = HashSet::new();
+    for error in errors {
+        seen.insert(error.clone());
+        if should_report_metadata_error(state, &error, now) {
+            eprintln!("flash: daemon: {error}");
+            state.metadata_errors.insert(error, now);
+        }
+    }
+    state
+        .metadata_errors
+        .retain(|error, _| seen.contains(error));
+}
+
+fn should_report_metadata_error(state: &DaemonState, error: &str, now: Instant) -> bool {
+    state
+        .metadata_errors
+        .get(error)
+        .is_none_or(|last| now.duration_since(*last) >= METADATA_ERROR_INTERVAL)
+}
+
+fn poll_tracked_refreshes(state: &mut DaemonState) {
+    let roots: Vec<PathBuf> = state.tracked_refreshes.keys().cloned().collect();
+    for root in roots {
+        let outcome = match state.tracked_refreshes.get(&root).map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(TryRecvError::Empty)) | None => None,
+            Some(Err(TryRecvError::Disconnected)) => {
+                Some(Err("tracked-file refresh stopped".to_string()))
+            }
+        };
+        let Some(result) = outcome else {
+            continue;
+        };
+        state.tracked_refreshes.remove(&root);
+        if let Some(watcher) = state.watchers.get(&root) {
+            let _ = watcher.update_tracked_files(result);
+        }
+    }
+}
+
+fn spawn_tracked_refresh(
+    state: &mut DaemonState,
+    home: &Path,
+    vault_root: &Path,
+    workspace: &Path,
+    now: Instant,
+) {
+    let (tx, rx) = mpsc::channel();
+    let home = home.to_path_buf();
+    let workspace = workspace.to_path_buf();
+    thread::spawn(move || {
+        let result = project::tracked_files(&home, &workspace).map_err(|error| error.to_string());
+        let _ = tx.send(result);
+    });
+    state.tracked_refreshes.insert(vault_root.to_path_buf(), rx);
+    state
+        .last_tracked_refresh
+        .insert(vault_root.to_path_buf(), now);
+}
+
+fn remove_watcher(state: &mut DaemonState, vault_root: &Path) {
+    if let Some(watcher) = state.watchers.remove(vault_root) {
+        thread::spawn(move || watcher.stop());
+    }
+    state.failures.remove(vault_root);
+    state.tracked_refreshes.remove(vault_root);
+    state.last_tracked_refresh.remove(vault_root);
+}
+
 fn start_watcher(home: &Path, enrolled: &project::EnrolledProject) -> Result<WatcherHandle> {
     let vault = Vault::open(&enrolled.vault_root)?;
-    let tracked = match project::tracked_files(home, &enrolled.workspace) {
-        Ok(files) => files,
-        Err(error) => {
-            eprintln!("flash: daemon: {}: {error}", enrolled.workspace.display());
-            Vec::new()
-        }
-    };
+    let (tracked_files, tracked_files_error) =
+        match tracked_files_with_timeout(home, &enrolled.workspace) {
+            Ok(files) => (files, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
     let config = WatchConfig {
-        tracked_files: tracked,
+        tracked_files,
+        tracked_files_error,
         ..WatchConfig::default()
     };
     WatcherHandle::start(&vault, &enrolled.workspace, config).map_err(Into::into)
+}
+
+fn tracked_files_with_timeout(home: &Path, workspace: &Path) -> Result<Vec<PathBuf>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let home = home.to_path_buf();
+    let workspace = workspace.to_path_buf();
+    let display = workspace.clone();
+    thread::spawn(move || {
+        let _ = tx.send(project::tracked_files(&home, &workspace));
+    });
+    rx.recv_timeout(TRACKED_LOOKUP_TIMEOUT)
+        .map_err(|_| anyhow!("timed out reading tracked files in {}", display.display()))?
 }
 
 fn backoff(attempts: u32) -> Duration {
@@ -147,6 +264,39 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn daemon_lock_prevents_a_second_instance() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let _first = project::acquire_daemon_lock(&home).expect("first lock");
+        let second = project::acquire_daemon_lock(&home);
+        assert!(second.is_err(), "second daemon lock should fail");
+    }
+
+    #[test]
+    fn metadata_errors_are_rate_limited() {
+        let mut state = DaemonState::default();
+        let now = Instant::now();
+        assert!(should_report_metadata_error(
+            &state,
+            "broken WORKSPACE",
+            now
+        ));
+        state
+            .metadata_errors
+            .insert("broken WORKSPACE".to_string(), now);
+        assert!(!should_report_metadata_error(
+            &state,
+            "broken WORKSPACE",
+            now + Duration::from_secs(1)
+        ));
+        assert!(should_report_metadata_error(
+            &state,
+            "broken WORKSPACE",
+            now + METADATA_ERROR_INTERVAL
+        ));
+    }
 
     #[test]
     fn broken_vault_does_not_stop_healthy_project_watcher() {

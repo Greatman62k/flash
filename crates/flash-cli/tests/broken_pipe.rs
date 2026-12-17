@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -12,19 +13,36 @@ use flash_engine::{SnapshotKind, Vault, checkpoint};
 use tempfile::tempdir;
 
 fn find_git() -> PathBuf {
+    let current = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
     let path = std::env::var_os("PATH").expect("PATH is set");
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
+        if !candidate.is_file() {
+            continue;
         }
+        if let Some(current) = &current
+            && fs::canonicalize(&candidate).ok().as_ref() == Some(current)
+        {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(&candidate)
+            && target.file_stem() == Some(OsStr::new("flash"))
+        {
+            continue;
+        }
+        return candidate;
     }
-    panic!("git not found on PATH");
+    panic!("real git not found on PATH");
 }
 
 fn init_repo(dir: &Path) {
     fs::create_dir_all(dir).expect("create repo");
+    let flash_home = dir
+        .parent()
+        .map(|parent| parent.join("flash-home"))
+        .unwrap_or_else(|| dir.join(".flash-home"));
     let status = Command::new(find_git())
+        .env("FLASH_HOME", flash_home)
         .arg("-C")
         .arg(dir)
         .args(["init", "-b", "main"])

@@ -1,17 +1,16 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
 
-use crate::project;
-
-pub fn render(exec: &Path, flash_home: &Path) -> String {
-    format!(
+pub fn render(exec: &Path, flash_home: &Path) -> Result<String> {
+    Ok(format!(
         "[Unit]\nDescription=Flash workspace watcher\nAfter=default.target\n\n[Service]\nType=simple\nExecStart={} daemon\nRestart=on-failure\nRestartSec=2\nEnvironment=FLASH_HOME={}\n\n[Install]\nWantedBy=default.target\n",
-        systemd_quote(exec),
-        systemd_quote(flash_home)
-    )
+        systemd_quote(exec)?,
+        systemd_quote(flash_home)?
+    ))
 }
 
 pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
@@ -19,35 +18,77 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    fs::write(&path, render(current_exe, flash_home))
-        .with_context(|| format!("write {}", path.display()))?;
+    let contents = render(current_exe, flash_home)?;
+    crate::project::write_private_atomic(&path, contents.as_bytes())?;
     run_systemctl(&["daemon-reload"])?;
-    run_systemctl(&["enable", "--now", "flash.service"])?;
+    run_systemctl(&["enable", "flash.service"])?;
+    run_systemctl(&["restart", "flash.service"])?;
     Ok(())
 }
 
-pub fn check() -> Result<()> {
+pub fn check(flash_home: &Path) -> Result<()> {
     let path = unit_path()?;
-    if path.is_file() {
-        Ok(())
-    } else {
+    if !path.is_file() {
         bail!(
             "systemd user service is not installed at {}; run `flash setup`",
             path.display()
-        )
+        );
+    }
+    match systemctl_output(&["is-active", "flash.service"]) {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            if crate::service::daemon_is_fresh(flash_home) {
+                return Ok(());
+            }
+            let status = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if status.is_empty() {
+                String::new()
+            } else {
+                format!(" (status: {status})")
+            };
+            bail!("systemd user service flash.service is not active{detail}; run `flash setup`")
+        }
+        Err(error) => {
+            if crate::service::daemon_is_fresh(flash_home) {
+                return Ok(());
+            }
+            bail!("cannot check systemd user service flash.service: {error}; run `flash setup`")
+        }
     }
 }
 
-fn unit_path() -> Result<PathBuf> {
-    Ok(project::home_dir()?.join(".config/systemd/user/flash.service"))
+pub fn unit_path_for(home: &Path, xdg_config_home: Option<&OsStr>) -> PathBuf {
+    let base = match xdg_config_home {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                home.join(".config")
+            }
+        }
+        _ => home.join(".config"),
+    };
+    base.join("systemd/user/flash.service")
 }
 
-fn run_systemctl(args: &[&str]) -> Result<()> {
-    let output = Command::new("systemctl")
+fn unit_path() -> Result<PathBuf> {
+    Ok(unit_path_for(
+        &crate::service::user_home()?,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+    ))
+}
+
+fn systemctl_output(args: &[&str]) -> Result<Output> {
+    Command::new("systemctl")
         .arg("--user")
         .args(args)
         .output()
-        .context("run systemctl --user")?;
+        .context("run systemctl --user")
+}
+
+fn run_systemctl(args: &[&str]) -> Result<()> {
+    let output = systemctl_output(args)?;
     if !output.status.success() {
         bail!(
             "systemctl --user {} failed: {}",
@@ -58,14 +99,23 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn systemd_quote(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if text
+fn systemd_quote(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .context("path is not valid UTF-8; systemd unit files require UTF-8")?;
+    if text.contains(['\n', '\r', '\0']) {
+        bail!("path contains a newline or NUL byte; systemd unit files cannot represent it");
+    }
+    let escaped = text.replace('%', "%%");
+    if escaped
         .chars()
         .any(|character| character.is_whitespace() || character == '"' || character == '\\')
     {
-        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+        Ok(format!(
+            "\"{}\"",
+            escaped.replace('\\', "\\\\").replace('"', "\\\"")
+        ))
     } else {
-        text.into_owned()
+        Ok(escaped)
     }
 }

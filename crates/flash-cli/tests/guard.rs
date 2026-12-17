@@ -19,13 +19,38 @@ use tempfile::{TempDir, tempdir};
 
 fn find_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
+    let wrapper_dir = std::env::var_os("FLASH_HOME").map(|home| PathBuf::from(home).join("bin"));
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok());
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
+        if !candidate.is_file() {
+            continue;
         }
+        if let Some(wrapper_dir) = &wrapper_dir
+            && candidate.starts_with(wrapper_dir)
+        {
+            continue;
+        }
+        if let Ok(resolved) = fs::canonicalize(&candidate) {
+            if resolved.file_stem().is_some_and(|name| name == "flash") {
+                continue;
+            }
+            if current_exe.as_ref() == Some(&resolved) {
+                continue;
+            }
+        }
+        if candidate
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|home| home.join("real-git").is_file())
+        {
+            continue;
+        }
+        return fs::canonicalize(&candidate).unwrap_or(candidate);
     }
-    panic!("git not found on PATH");
+    panic!("real git not found on PATH");
 }
 
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -58,6 +83,13 @@ fn setup_home(temp: &TempDir) -> (PathBuf, PathBuf) {
     let git_path = find_git();
     fs::write(home.join("real-git"), git_path.as_os_str().as_bytes()).expect("write real git");
     (home, git_path)
+}
+
+fn break_vault(vault_root: &Path) {
+    let blob = vault_root.join("objects/blob");
+    let backup = vault_root.join("objects/blob.broken");
+    fs::rename(&blob, &backup).expect("move blob dir");
+    fs::write(&blob, b"not a directory").expect("replace blob dir");
 }
 
 fn guarded_command(home: &Path, workspace: &Path) -> Command {
@@ -132,14 +164,12 @@ fn s6_vault_write_failure_blocks_guarded_command() {
     let (home, _git_path) = setup_home(&temp);
     let vault_root = vault_path(&home, &workspace).expect("vault path");
     Vault::create(&vault_root).expect("create vault");
-    let blob_dir = vault_root.join("objects/blob");
-    fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500)).expect("lock blob dir");
+    break_vault(&vault_root);
 
     let output = guarded_command(&home, &workspace)
         .args(["clean", "-fdx"])
         .output()
         .expect("run guarded git");
-    let _ = fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700));
 
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("BLOCKED"));
@@ -331,14 +361,12 @@ fn unknown_git_helper_is_checkpointed_before_it_runs() {
     );
 
     fs::write(&keep, b"unique-before-block").expect("write unique content");
-    let blob_dir = vault_root.join("objects/blob");
-    fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500)).expect("lock blob dir");
+    break_vault(&vault_root);
     let output = guarded_command(&home, &workspace)
         .env("PATH", &path_env)
         .args(["mutate"])
         .output()
         .expect("run blocked unknown helper");
-    let _ = fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700));
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -346,5 +374,189 @@ fn unknown_git_helper_is_checkpointed_before_it_runs() {
     assert_eq!(
         fs::read(&keep).expect("read unchanged file"),
         b"unique-before-block"
+    );
+}
+
+fn commit_file(workspace: &Path, contents: &[u8]) {
+    fs::write(workspace.join("file.txt"), contents).expect("write committed");
+    assert!(git(workspace, &["add", "-A"]).status.success());
+    assert!(
+        git(workspace, &["commit", "-m", "initial"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn branch_optional_value_options_are_guarded() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    assert!(git(&workspace, &["branch", "victim"]).status.success());
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["branch", "--abbrev", "--delete", "victim"])
+        .output()
+        .expect("run guarded branch");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !git(&workspace, &["branch", "--list", "victim"])
+            .stdout
+            .contains(&b'v')
+    );
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("guard snapshot")
+            .is_some()
+    );
+}
+
+#[test]
+fn fetch_config_prune_is_guarded() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    assert!(
+        git(&workspace, &["config", "fetch.prune", "true"])
+            .status
+            .success()
+    );
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let _ = guarded_command(&home, &workspace)
+        .args(["fetch", "--dry-run"])
+        .output()
+        .expect("run guarded fetch");
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("guard snapshot")
+            .is_some()
+    );
+}
+
+#[test]
+fn fetch_stdin_is_guarded() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let _ = guarded_command(&home, &workspace)
+        .args(["fetch", "--stdin"])
+        .output()
+        .expect("run guarded fetch --stdin");
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("guard snapshot")
+            .is_some()
+    );
+}
+
+#[test]
+fn remote_v_remove_is_guarded() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    assert!(
+        git(
+            &workspace,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git"
+            ]
+        )
+        .status
+        .success()
+    );
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["remote", "-v", "remove", "origin"])
+        .output()
+        .expect("run guarded remote remove");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&git(&workspace, &["remote"]).stdout).contains("origin"));
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("guard snapshot")
+            .is_some()
+    );
+}
+
+#[test]
+fn init_outside_repository_is_allowed() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("new-repo");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let (home, _git_path) = setup_home(&temp);
+    let output = guarded_command(&home, &workspace)
+        .args(["init"])
+        .output()
+        .expect("run guarded init");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(workspace.join(".git").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn real_git_path_must_be_absolute_and_not_the_wrapper() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    let (home, _git_path) = setup_home(&temp);
+
+    fs::write(home.join("real-git"), b"git\n").expect("write relative real git");
+    let output = guarded_command(&home, &workspace)
+        .args(["status"])
+        .output()
+        .expect("run guarded status");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not absolute"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("create wrapper bin");
+    let wrapper = bin.join("git");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), &wrapper).expect("symlink wrapper");
+    fs::write(home.join("real-git"), wrapper.as_os_str().as_bytes()).expect("write wrapper path");
+    let output = guarded_command(&home, &workspace)
+        .args(["status"])
+        .output()
+        .expect("run guarded status");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("wrapper"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

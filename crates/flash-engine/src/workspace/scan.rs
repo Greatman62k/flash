@@ -42,6 +42,7 @@ pub struct ScannedEntry {
     kind: EntryKind,
     mode: u32,
     fingerprint: FileFingerprint,
+    symlink_target: Option<PathBuf>,
 }
 
 impl ScannedEntry {
@@ -68,6 +69,30 @@ impl ScannedEntry {
     /// Identity used by the workspace consistency check.
     pub(crate) fn fingerprint(&self) -> FileFingerprint {
         self.fingerprint
+    }
+
+    /// Symlink target captured during the scan, if this entry is a symlink.
+    pub fn symlink_target(&self) -> Option<&Path> {
+        self.symlink_target.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        relative_path: PathBuf,
+        absolute_path: PathBuf,
+        kind: EntryKind,
+        mode: u32,
+        fingerprint: FileFingerprint,
+        symlink_target: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            relative_path,
+            absolute_path,
+            kind,
+            mode,
+            fingerprint,
+            symlink_target,
+        }
     }
 }
 
@@ -102,6 +127,23 @@ fn scan_dir(
     inside_skipped: bool,
 ) -> Result<()> {
     let dir = root.join(relative);
+    if relative.as_os_str().is_empty() {
+        let metadata =
+            fs::metadata(&dir).map_err(|error| scan_error("stat directory", &dir, error))?;
+        if !metadata.is_dir() {
+            return Err(Error::InvalidWorkspace {
+                path: dir,
+                reason: "workspace root is not a directory",
+            });
+        }
+    } else {
+        ensure_real_directory(&dir)?;
+        #[cfg(test)]
+        run_before_read_dir_hook(relative);
+        // Recheck immediately before opening the directory so a swap to a symlink
+        // between the metadata check and read_dir is rejected.
+        ensure_real_directory(&dir)?;
+    }
     let read_dir = fs::read_dir(&dir).map_err(|error| scan_error("read directory", &dir, error))?;
 
     for entry in read_dir {
@@ -126,12 +168,15 @@ fn scan_dir(
                 kind: EntryKind::Directory,
                 mode: metadata_mode(&metadata, EntryKind::Directory),
                 fingerprint,
+                symlink_target: None,
             });
             scan_dir(root, &child_relative, policy, report, dir_is_skipped)?;
-        } else if metadata.file_type().is_file() {
-            if inside_skipped && !is_tracked(&child_relative, policy) {
-                continue;
-            }
+            continue;
+        }
+        if inside_skipped && !is_tracked(&child_relative, policy) {
+            continue;
+        }
+        if metadata.file_type().is_file() {
             if policy.skip_git_locks && is_git_lock(&child_relative) {
                 continue;
             }
@@ -153,22 +198,67 @@ fn scan_dir(
                 kind,
                 mode: metadata_mode(&metadata, kind),
                 fingerprint,
+                symlink_target: None,
             });
         } else if metadata.file_type().is_symlink() {
-            if inside_skipped && !is_tracked(&child_relative, policy) {
-                continue;
-            }
+            let target = fs::read_link(&absolute)
+                .map_err(|error| scan_error("read symlink", &absolute, error))?;
             report.entries.push(ScannedEntry {
                 relative_path: child_relative,
                 absolute_path: absolute,
                 kind: EntryKind::Symlink,
                 mode: metadata_mode(&metadata, EntryKind::Symlink),
                 fingerprint,
+                symlink_target: Some(target),
+            });
+        } else {
+            return Err(Error::UnsupportedFileType {
+                path: absolute,
+                kind: file_type_name(&metadata),
             });
         }
     }
 
     Ok(())
+}
+
+fn ensure_real_directory(dir: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(dir).map_err(|error| scan_error("stat directory", dir, error))?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::WorkspaceChanged {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(Error::WorkspaceChanged {
+            path: dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_type_name(metadata: &fs::Metadata) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+
+    let kind = metadata.file_type();
+    if kind.is_fifo() {
+        "FIFO"
+    } else if kind.is_socket() {
+        "socket"
+    } else if kind.is_block_device() {
+        "block device"
+    } else if kind.is_char_device() {
+        "character device"
+    } else {
+        "special file"
+    }
+}
+
+#[cfg(not(unix))]
+fn file_type_name(_metadata: &fs::Metadata) -> &'static str {
+    "special file"
 }
 
 fn is_skip_directory(name: &OsStr, policy: &ScanPolicy) -> bool {
@@ -269,4 +359,61 @@ fn run_before_stat_hook(path: &Path) {
             hook(path);
         }
     });
+}
+
+#[cfg(test)]
+type BeforeReadDirHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_READ_DIR_HOOK: RefCell<Option<BeforeReadDirHook>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_read_dir_hook(hook: Option<BeforeReadDirHook>) {
+    BEFORE_READ_DIR_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_before_read_dir_hook(path: &Path) {
+    BEFORE_READ_DIR_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_rejects_a_directory_replaced_by_a_symlink() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("dir")).expect("create dir");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(root.join("dir/file.txt"), b"inside").expect("write inside");
+        fs::write(outside.join("secret.txt"), b"secret").expect("write outside");
+
+        let root_for_hook = root.clone();
+        let outside_for_hook = outside.clone();
+        let mut replaced = false;
+        set_before_read_dir_hook(Some(Box::new(move |relative| {
+            if !replaced && relative == Path::new("dir") {
+                let dir = root_for_hook.join("dir");
+                fs::rename(&dir, root_for_hook.join("moved-dir")).expect("move dir");
+                std::os::unix::fs::symlink(&outside_for_hook, &dir).expect("create symlink");
+                replaced = true;
+            }
+        })));
+        let result = scan_workspace(&root, &ScanPolicy::checkpoint());
+        set_before_read_dir_hook(None);
+
+        assert!(
+            matches!(result, Err(Error::WorkspaceChanged { .. })),
+            "{result:?}"
+        );
+    }
 }

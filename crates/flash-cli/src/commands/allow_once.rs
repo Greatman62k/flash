@@ -17,8 +17,8 @@ pub fn run() -> u8 {
 
 fn run_allow_once() -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
         bail!(
@@ -35,11 +35,21 @@ fn run_allow_once() -> Result<()> {
     if !io::stdin().is_terminal() {
         bail!("`flash allow-once` needs an interactive terminal");
     }
-    print!(
+    let prompt = format!(
         "Allow the next blocked Git command in {}? [y/N] ",
         workspace.display()
     );
-    io::stdout().flush().context("flush confirmation prompt")?;
+    let mut stdout = io::stdout().lock();
+    if let Err(error) = stdout
+        .write_all(prompt.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(error).context("write confirmation prompt");
+    }
+    drop(stdout);
     let mut line = String::new();
     io::stdin()
         .read_line(&mut line)

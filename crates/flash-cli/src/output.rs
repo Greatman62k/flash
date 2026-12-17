@@ -40,15 +40,15 @@ pub fn line(args: fmt::Arguments<'_>) -> io::Result<bool> {
     Printer::new().line(args)
 }
 
-/// Write one stderr line, stopping quietly if the reader closed the pipe.
-pub fn error_line(args: fmt::Arguments<'_>) -> bool {
+/// Write one stderr line. Returns `Ok(false)` after a closed pipe and `Err` for other failures.
+pub fn error_line(args: fmt::Arguments<'_>) -> io::Result<bool> {
     let mut stderr = io::stderr().lock();
     match stderr
         .write_fmt(args)
         .and_then(|()| stderr.write_all(b"\n"))
     {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => false,
-        Err(_) => false,
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(error),
     }
 }

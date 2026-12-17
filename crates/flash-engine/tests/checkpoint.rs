@@ -2,10 +2,13 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::fs::FileTimes;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 use flash_engine::checkpoint::{build_snapshot, checkpoint, commit_snapshot};
 use flash_engine::vault::{ObjectKind, Vault};
-use flash_engine::{EntryKind, ObjectId, SnapshotKind, Tree};
+use flash_engine::{EntryKind, Error, ObjectId, SnapshotKind, Tree};
 use tempfile::tempdir;
 
 fn collect_tree(
@@ -172,4 +175,58 @@ fn snapshot_objects_round_trip() {
     };
     let id = vault.put_snapshot(&snapshot).expect("store snapshot");
     assert_eq!(vault.read_snapshot(id).expect("read snapshot"), snapshot);
+}
+
+#[test]
+fn checkpoint_does_not_reuse_a_corrupted_cached_blob() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let file = workspace.join("file.txt");
+    fs::write(&file, b"content").expect("write file");
+    let old_time = UNIX_EPOCH + Duration::from_secs(10);
+    let handle = fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .expect("open file");
+    handle
+        .set_times(FileTimes::new().set_modified(old_time))
+        .expect("set old mtime");
+    drop(handle);
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first checkpoint");
+
+    let blob_id = ObjectId::from_content(b"content");
+    fs::write(vault.object_path(ObjectKind::Blob, blob_id), b"corrupt").expect("corrupt blob");
+
+    let result = checkpoint(&vault, &workspace, SnapshotKind::Guard, None);
+    assert!(
+        matches!(result, Err(Error::CorruptObject { .. })),
+        "{result:?}"
+    );
+    assert_eq!(vault.read_head().expect("read HEAD"), Some(first));
+}
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_rejects_special_files() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a").expect("write a");
+    let status = Command::new("mkfifo")
+        .arg(workspace.join("pipe"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let result = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None);
+    assert!(
+        matches!(result, Err(Error::UnsupportedFileType { .. })),
+        "{result:?}"
+    );
+    assert_eq!(vault.read_head().expect("read HEAD"), None);
 }

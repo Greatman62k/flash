@@ -65,6 +65,22 @@ impl FileFingerprint {
     fn mtime_ms(self) -> i128 {
         self.mtime_ns.div_euclid(1_000_000)
     }
+
+    /// Whether metadata timestamps are too close to `now_ms` to trust alone.
+    pub(crate) fn is_racy(self, now_ms: u64) -> bool {
+        let newest_ms = self.mtime_ns.max(self.ctime_ns).div_euclid(1_000_000);
+        newest_ms.saturating_add(RACY_WINDOW_MS) > now_ms as i128
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(len: u64, mtime_ns: i128, ctime_ns: i128, inode: u64) -> Self {
+        Self {
+            len,
+            mtime_ns,
+            ctime_ns,
+            inode,
+        }
+    }
 }
 
 impl StatCache {

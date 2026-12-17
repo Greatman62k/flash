@@ -23,6 +23,8 @@ pub struct ProjectStatus {
     pub event_error: Option<String>,
     pub save_error: Option<String>,
     pub watch_error: Option<String>,
+    pub tracked_files_error: Option<String>,
+    pub status_error: Option<String>,
     pub disk_bytes: u64,
     pub free_bytes: u64,
     pub low_disk: bool,
@@ -68,6 +70,8 @@ pub fn project_status(
         event_error: health.event_error,
         save_error: health.save_error,
         watch_error: health.watch_error,
+        tracked_files_error: health.tracked_files_error,
+        status_error: health.status_error,
         disk_bytes: directory_size(vault.root())?,
         free_bytes,
         low_disk,
@@ -102,6 +106,8 @@ struct WatcherHealth {
     event_error: Option<String>,
     save_error: Option<String>,
     watch_error: Option<String>,
+    tracked_files_error: Option<String>,
+    status_error: Option<String>,
 }
 
 fn watcher_health(
@@ -122,6 +128,8 @@ fn watcher_health(
             event_error: None,
             save_error: None,
             watch_error: None,
+            tracked_files_error: None,
+            status_error: None,
         };
     };
     let last_check_age_ms = now_ms.saturating_sub(status.last_check_ms);
@@ -144,6 +152,8 @@ fn watcher_health(
         event_error: status.event_error.clone(),
         save_error: status.error.clone(),
         watch_error: status.watch_error.clone(),
+        tracked_files_error: status.tracked_files_error.clone(),
+        status_error: status.status_error.clone(),
     };
     if !status.is_fresh(now_ms, max_watcher_age_ms) {
         return WatcherHealth {
@@ -182,6 +192,39 @@ fn watcher_health(
         return WatcherHealth {
             protected: false,
             reason: Some(format!("watch limits: {error}")),
+            ..health
+        };
+    }
+    if let Some(error) = &status.tracked_files_error {
+        return WatcherHealth {
+            protected: false,
+            reason: Some(format!("tracked files error: {error}")),
+            ..health
+        };
+    }
+    if let Some(error) = &status.status_error {
+        return WatcherHealth {
+            protected: false,
+            reason: Some(format!("watcher status error: {error}")),
+            ..health
+        };
+    }
+    if status.pending
+        || status
+            .last_event_ms
+            .zip(status.last_reconcile_ms)
+            .is_some_and(|(event_ms, reconcile_ms)| event_ms > reconcile_ms)
+    {
+        return WatcherHealth {
+            protected: false,
+            reason: Some("watcher is behind: changes are pending".to_string()),
+            ..health
+        };
+    }
+    if status.last_reconcile_ms.is_none() || status.last_capture_ms.is_none() {
+        return WatcherHealth {
+            protected: false,
+            reason: Some("watcher has not completed a reconciliation".to_string()),
             ..health
         };
     }

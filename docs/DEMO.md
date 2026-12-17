@@ -26,14 +26,16 @@ Create a disposable repository and a temporary Flash home:
 TMP=$(mktemp -d)
 REPO="$TMP/repo"
 export FLASH_HOME="$TMP/flash-home"
+# Use the real Git binary, not the Flash wrapper on PATH.
+REAL_GIT=${REAL_GIT:-/usr/bin/git}
 mkdir -p "$REPO" "$FLASH_HOME/bin"
-git -C "$REPO" init -b main
-git -C "$REPO" config user.email demo@example.com
-git -C "$REPO" config user.name FlashDemo
+"$REAL_GIT" -C "$REPO" init -b main
+"$REAL_GIT" -C "$REPO" config user.email demo@example.com
+"$REAL_GIT" -C "$REPO" config user.name FlashDemo
 printf 'committed\n' > "$REPO/tracked.txt"
-git -C "$REPO" add tracked.txt
-git -C "$REPO" commit -m initial
-printf '%s' "$(command -v git)" > "$FLASH_HOME/real-git"
+"$REAL_GIT" -C "$REPO" add tracked.txt
+"$REAL_GIT" -C "$REPO" commit -m initial
+printf '%s' "$REAL_GIT" > "$FLASH_HOME/real-git"
 ln -s "$FLASH_BIN" "$FLASH_HOME/bin/git"
 cd "$REPO"
 ```
@@ -60,4 +62,4 @@ cat "$TMP/restored/plain.txt"   # plain script work
 
 ## Measured timings
 
-See [`BENCH.md`](BENCH.md). The wrapper and idle targets were met; the 50k-file checkpoint target was missed.
+See [`BENCH.md`](BENCH.md). The tmpfs wrapper and idle targets were met; the ext4 VM wrapper target and the 50k-file checkpoint target were missed.

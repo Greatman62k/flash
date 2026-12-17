@@ -16,8 +16,8 @@ pub fn run() -> u8 {
 
 fn run_checkpoint() -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     let vault = Vault::open(&vault_root).with_context(|| {
         format!(

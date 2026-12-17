@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use flash_engine::SnapshotKind;
@@ -10,8 +10,65 @@ use flash_engine::restore::undo_in_place;
 use flash_engine::vault::Vault;
 use tempfile::tempdir;
 
+fn real_git() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("git"));
+        }
+    }
+    for fallback in [
+        "/usr/bin/git",
+        "/usr/local/bin/git",
+        "/bin/git",
+        "/opt/homebrew/bin/git",
+    ] {
+        candidates.push(PathBuf::from(fallback));
+    }
+    for candidate in candidates {
+        if is_flash_wrapper(&candidate) || !is_executable(&candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    panic!("could not find a real git executable");
+}
+
+fn is_flash_wrapper(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.ends_with("/flash/bin/git") {
+        return true;
+    }
+    match fs::canonicalize(path) {
+        Ok(canonical) => canonical
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("flash")),
+        Err(_) => false,
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let flash_home = tempfile::tempdir().expect("temp flash home");
+    let output = Command::new(real_git())
+        .env("FLASH_HOME", flash_home.path())
         .arg("-C")
         .arg(dir)
         .args(args)

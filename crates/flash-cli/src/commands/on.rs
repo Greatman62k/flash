@@ -10,6 +10,7 @@ use crate::output;
 use crate::project;
 
 const DEFAULT_READY_WAIT_MS: u64 = 10_000;
+const MAX_READY_WAIT_MS: u64 = 60_000;
 const DAEMON_FRESH_MS: u64 = 2_000;
 const WATCHER_FRESH_MS: u64 = 2_000;
 
@@ -26,12 +27,14 @@ pub fn run() -> u8 {
 
 fn run_on() -> Result<bool> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     let vault = Vault::create(&vault_root)?;
-    project::write_workspace(&vault_root, &workspace)?;
     if vault.read_head()?.is_none() {
+        // Do not let the daemon discover a half-enrolled vault before its
+        // baseline exists; remove any stale marker first.
+        project::clear_workspace(&vault_root)?;
         checkpoint(
             &vault,
             &workspace,
@@ -39,6 +42,9 @@ fn run_on() -> Result<bool> {
             Some("on".to_string()),
         )?;
     }
+    // Enroll only after the baseline exists so the daemon cannot race us with
+    // a second first snapshot.
+    project::write_workspace(&vault_root, &workspace)?;
     project::enable(&vault_root)?;
 
     let request_ms = current_ms();
@@ -72,7 +78,13 @@ fn run_on() -> Result<bool> {
         ))?;
         return Ok(false);
     }
-    if let Some(error) = status.event_error.as_deref().or(status.error.as_deref()) {
+    if let Some(error) = status
+        .event_error
+        .as_deref()
+        .or(status.error.as_deref())
+        .or(status.tracked_files_error.as_deref())
+        .or(status.status_error.as_deref())
+    {
         let _ = output::line(format_args!(
             "flash: baseline saved; watcher not ready: {error}"
         ))?;
@@ -87,10 +99,14 @@ fn run_on() -> Result<bool> {
 }
 
 fn wait_for_watcher(vault_root: &Path, request_ms: u64, timeout_ms: u64) -> Option<WatcherStatus> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))?;
     loop {
         if let Ok(Some(status)) = WatcherStatus::read(vault_root)
             && watcher_started_after(&status, request_ms)
+            && status
+                .last_reconcile_started_ms
+                .or(status.last_reconcile_ms)
+                .is_some_and(|started| started >= request_ms)
             && status
                 .last_reconcile_ms
                 .is_some_and(|completed| completed >= request_ms)
@@ -114,6 +130,7 @@ fn ready_wait_ms() -> u64 {
     std::env::var("FLASH_ON_WAIT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value <= MAX_READY_WAIT_MS)
         .unwrap_or(DEFAULT_READY_WAIT_MS)
 }
 

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use flash_engine::checkpoint::checkpoint;
+use flash_engine::checkpoint::{build_snapshot_report, checkpoint, commit_snapshot};
 use flash_engine::history::history;
 use flash_engine::restore::{
     RestoreAction, preview_restore, restore_in_place, restore_to_new_dir,
@@ -14,10 +14,69 @@ use flash_engine::restore::{
 use flash_engine::vault::{ObjectKind, Vault};
 use flash_engine::workspace::{ScanPolicy, scan_workspace};
 use flash_engine::{EntryKind, Error, ObjectId, SnapshotKind, Tree};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+fn real_git() -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("git"));
+        }
+    }
+    for fallback in [
+        "/usr/bin/git",
+        "/usr/local/bin/git",
+        "/bin/git",
+        "/opt/homebrew/bin/git",
+    ] {
+        candidates.push(PathBuf::from(fallback));
+    }
+    for candidate in candidates {
+        if is_flash_wrapper(&candidate) || !is_executable(&candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    panic!("could not find a real git executable");
+}
+
+fn is_flash_wrapper(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    if text.ends_with("/flash/bin/git") {
+        return true;
+    }
+    match fs::canonicalize(path) {
+        Ok(canonical) => canonical
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("flash")),
+        Err(_) => false,
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let flash_home = tempdir().expect("temp flash home");
+    let output = Command::new(real_git())
+        .env("FLASH_HOME", flash_home.path())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -138,7 +197,9 @@ fn s3_restored_copy_is_byte_identical_and_git_fsck_passes() {
     restore_to_new_dir(&vault, snapshot_id, &restored).expect("restore to new dir");
 
     assert_restored_matches_snapshot(&vault, snapshot_id, &restored);
-    let fsck = Command::new("git")
+    let flash_home = tempdir().expect("temp flash home");
+    let fsck = Command::new(real_git())
+        .env("FLASH_HOME", flash_home.path())
         .arg("-C")
         .arg(&restored)
         .args(["fsck", "--full"])
@@ -450,7 +511,7 @@ fn restore_to_rejects_symlinked_targets_and_parents() {
 }
 
 #[test]
-fn restore_failure_surfaces_the_pre_restore_snapshot() {
+fn restore_replaces_blocking_directory_and_pre_restore_recovers_it() {
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(&workspace).expect("create workspace");
@@ -463,10 +524,21 @@ fn restore_failure_surfaces_the_pre_restore_snapshot() {
     fs::remove_file(workspace.join("a.txt")).expect("remove a");
     fs::remove_file(workspace.join("b.txt")).expect("remove b");
     fs::create_dir_all(workspace.join("b.txt")).expect("create blocking directory");
-    let result = restore_in_place(&vault, snapshot, &workspace, false);
-    let message = result.expect_err("restore must fail").to_string();
-    assert!(message.contains("pre-restore snapshot"), "{message}");
-    assert!(message.contains("partially modified"), "{message}");
+    fs::write(workspace.join("b.txt/inside.txt"), b"inside").expect("write inside");
+
+    let report = restore_in_place(&vault, snapshot, &workspace, false)
+        .expect("restore replaces the blocking directory");
+    assert_eq!(fs::read(workspace.join("a.txt")).expect("read a"), b"a");
+    assert!(workspace.join("b.txt").is_file());
+    assert_eq!(fs::read(workspace.join("b.txt")).expect("read b"), b"b");
+
+    restore_in_place(&vault, report.pre_restore_snapshot, &workspace, false)
+        .expect("recover pre-restore state");
+    assert!(workspace.join("b.txt").is_dir());
+    assert_eq!(
+        fs::read(workspace.join("b.txt/inside.txt")).expect("read inside"),
+        b"inside"
+    );
 }
 
 #[cfg(unix)]
@@ -511,4 +583,358 @@ fn preview_does_not_report_unchanged_directories() {
 
     let preview = preview_restore(&vault, snapshot, &workspace, false).expect("preview");
     assert!(preview.changes.is_empty(), "{:?}", preview.changes);
+}
+
+#[test]
+fn in_place_restore_of_snapshot_without_git_preserves_git_metadata() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    git(&workspace, &["init"]);
+    git(&workspace, &["config", "user.email", "flash@example.com"]);
+    git(&workspace, &["config", "user.name", "Flash Test"]);
+    fs::write(workspace.join("file.txt"), b"v1").expect("write v1");
+    git(&workspace, &["add", "file.txt"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let policy = ScanPolicy {
+        skip_directories: vec![std::ffi::OsString::from(".git")],
+        ..ScanPolicy::checkpoint()
+    };
+    let report = build_snapshot_report(&vault, &workspace, SnapshotKind::Auto, None, &policy)
+        .expect("timeline snapshot");
+    commit_snapshot(&vault, report.built.snapshot_id).expect("commit timeline");
+    fs::write(workspace.join("file.txt"), b"v2").expect("write v2");
+
+    let head_before = fs::read(workspace.join(".git/HEAD")).expect("read HEAD");
+    let config_before = fs::read(workspace.join(".git/config")).expect("read config");
+
+    restore_in_place(&vault, report.built.snapshot_id, &workspace, true)
+        .expect("restore timeline snapshot");
+
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"v1"
+    );
+    assert_eq!(
+        fs::read(workspace.join(".git/HEAD")).expect("read HEAD after"),
+        head_before
+    );
+    assert_eq!(
+        fs::read(workspace.join(".git/config")).expect("read config after"),
+        config_before
+    );
+    assert!(workspace.join(".git/objects").is_dir());
+}
+
+#[test]
+fn non_exact_restore_removes_only_documented_git_metadata() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+    fs::write(workspace.join("file.txt"), b"content").expect("write file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot = checkpoint(&vault, &workspace, SnapshotKind::Guard, None).expect("checkpoint");
+
+    fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/other\n").expect("change HEAD");
+    fs::write(workspace.join(".git/config"), b"[core]\n").expect("add config");
+    fs::create_dir_all(workspace.join(".git/hooks")).expect("create hooks");
+    fs::write(workspace.join(".git/hooks/pre-commit"), b"#!/bin/sh\n").expect("add hook");
+    fs::create_dir_all(workspace.join(".git/refs/heads")).expect("create refs");
+    fs::write(
+        workspace.join(".git/refs/heads/extra"),
+        b"0123456789012345678901234567890123456789\n",
+    )
+    .expect("add extra ref");
+
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore");
+
+    assert_eq!(
+        fs::read(workspace.join(".git/HEAD")).expect("read HEAD"),
+        b"ref: refs/heads/main\n"
+    );
+    assert!(workspace.join(".git/config").is_file());
+    assert!(workspace.join(".git/hooks/pre-commit").is_file());
+    assert!(!workspace.join(".git/refs/heads/extra").exists());
+}
+
+#[test]
+fn restore_replaces_file_with_directory_and_directory_with_file() {
+    let temp = tempdir_or_temp();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("y")).expect("create y");
+    fs::write(workspace.join("x"), b"file x").expect("write x");
+    fs::write(workspace.join("y/inner.txt"), b"inner").expect("write inner");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::remove_file(workspace.join("x")).expect("remove x");
+    fs::create_dir_all(workspace.join("x")).expect("create x dir");
+    fs::write(workspace.join("x/child.txt"), b"child").expect("write child");
+    fs::remove_dir_all(workspace.join("y")).expect("remove y dir");
+    fs::write(workspace.join("y"), b"file y").expect("write y file");
+
+    let preview = preview_restore(&vault, snapshot, &workspace, false).expect("preview");
+    assert!(
+        preview
+            .changes
+            .iter()
+            .any(|change| change.path == Path::new("x") && change.action == RestoreAction::Modify),
+        "{:?}",
+        preview.changes
+    );
+    assert!(
+        preview.changes.iter().any(|change| {
+            change.path == Path::new("x/child.txt") && change.action == RestoreAction::Remove
+        }),
+        "{:?}",
+        preview.changes
+    );
+    assert!(
+        preview
+            .changes
+            .iter()
+            .any(|change| change.path == Path::new("y") && change.action == RestoreAction::Modify),
+        "{:?}",
+        preview.changes
+    );
+
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore");
+
+    assert!(workspace.join("x").is_file());
+    assert_eq!(fs::read(workspace.join("x")).expect("read x"), b"file x");
+    assert!(workspace.join("y").is_dir());
+    assert_eq!(
+        fs::read(workspace.join("y/inner.txt")).expect("read inner"),
+        b"inner"
+    );
+}
+
+#[test]
+fn exact_restore_removes_extra_directories_and_preview_lists_them() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("present/empty")).expect("create present");
+    fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::create_dir_all(workspace.join("extra/empty")).expect("create extra");
+    fs::create_dir_all(workspace.join("extra2")).expect("create extra2");
+
+    let preview = preview_restore(&vault, snapshot, &workspace, true).expect("exact preview");
+    assert!(
+        preview.changes.iter().any(|change| {
+            change.path == Path::new("extra2") && change.action == RestoreAction::Remove
+        }),
+        "{:?}",
+        preview.changes
+    );
+    assert!(
+        preview.changes.iter().any(|change| {
+            change.path == Path::new("extra") && change.action == RestoreAction::Remove
+        }),
+        "{:?}",
+        preview.changes
+    );
+
+    restore_in_place(&vault, snapshot, &workspace, true).expect("exact restore");
+
+    assert!(!workspace.join("extra").exists());
+    assert!(!workspace.join("extra2").exists());
+    assert!(workspace.join("present/empty").is_dir());
+}
+
+fn tempdir_or_temp() -> tempfile::TempDir {
+    tempdir().expect("temp dir")
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_restore_into_read_only_and_zero_mode_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat path").permissions().mode() & 0o7777
+    }
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("dir")).expect("create dir");
+    fs::write(workspace.join("dir/file.txt"), b"v1").expect("write v1");
+    fs::set_permissions(workspace.join("dir"), fs::Permissions::from_mode(0o755))
+        .expect("set dir mode");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::write(workspace.join("dir/file.txt"), b"v2").expect("write v2");
+    fs::set_permissions(workspace.join("dir"), fs::Permissions::from_mode(0o500))
+        .expect("make dir read-only");
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore read-only dir");
+    assert_eq!(
+        fs::read(workspace.join("dir/file.txt")).expect("read file"),
+        b"v1"
+    );
+    assert_eq!(mode(&workspace.join("dir")), 0o755);
+
+    fs::write(workspace.join("dir/file.txt"), b"v3").expect("write v3");
+    fs::set_permissions(workspace.join("dir"), fs::Permissions::from_mode(0o000))
+        .expect("make dir zero mode");
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore zero-mode dir");
+    assert_eq!(
+        fs::read(workspace.join("dir/file.txt")).expect("read file"),
+        b"v1"
+    );
+    assert_eq!(mode(&workspace.join("dir")), 0o755);
+}
+
+#[test]
+fn in_place_restore_waits_for_git_locks() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+    fs::write(workspace.join("file.txt"), b"v1").expect("write v1");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::write(workspace.join("file.txt"), b"v2").expect("write v2");
+    let lock = workspace.join(".git/index.lock");
+    fs::write(&lock, b"lock").expect("write lock");
+    let lock_path = lock.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = fs::remove_file(&lock_path);
+    });
+    let started = Instant::now();
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore waits for lock");
+    let elapsed = started.elapsed();
+    handle.join().expect("join lock remover");
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "restore did not wait for git lock: {elapsed:?}"
+    );
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"v1"
+    );
+    assert!(!lock.exists());
+}
+
+#[test]
+fn in_place_restore_blocks_on_persistent_git_lock() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    fs::write(workspace.join(".git/HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+    fs::write(workspace.join("file.txt"), b"v1").expect("write v1");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::write(workspace.join("file.txt"), b"v2").expect("write v2");
+    fs::write(workspace.join(".git/index.lock"), b"lock").expect("write lock");
+
+    let result = restore_in_place(&vault, snapshot, &workspace, false);
+    assert!(matches!(result, Err(Error::GitLocked { .. })), "{result:?}");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"v2"
+    );
+}
+
+#[test]
+fn restore_round_trips_a_file_larger_than_the_stream_buffer() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let data: Vec<u8> = (0..(1024 * 1024))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    fs::write(workspace.join("large.bin"), &data).expect("write large file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::remove_file(workspace.join("large.bin")).expect("remove large file");
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, snapshot, &restored).expect("restore to new dir");
+    assert_eq!(
+        fs::read(restored.join("large.bin")).expect("read restored"),
+        data
+    );
+
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore in place");
+    assert_eq!(
+        fs::read(workspace.join("large.bin")).expect("read in place"),
+        data
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_restore_into_zero_mode_workspace_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat path").permissions().mode() & 0o7777
+    }
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("file.txt"), b"v1").expect("write v1");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::write(workspace.join("file.txt"), b"v2").expect("write v2");
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o000))
+        .expect("make workspace root zero mode");
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore zero-mode root");
+    assert_eq!(mode(&workspace), 0o000);
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))
+        .expect("make workspace readable for assertion");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"v1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_dir_to_file_does_not_apply_old_directory_mode_to_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("stat path").permissions().mode() & 0o7777
+    }
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("x"), b"file").expect("write file");
+    fs::set_permissions(workspace.join("x"), fs::Permissions::from_mode(0o644))
+        .expect("set file mode");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot =
+        checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+    fs::remove_file(workspace.join("x")).expect("remove file");
+    fs::create_dir_all(workspace.join("x")).expect("create dir");
+    fs::write(workspace.join("x/child.txt"), b"child").expect("write child");
+    fs::set_permissions(workspace.join("x"), fs::Permissions::from_mode(0o500))
+        .expect("make dir read-only");
+
+    restore_in_place(&vault, snapshot, &workspace, false).expect("restore");
+
+    assert!(workspace.join("x").is_file());
+    assert_eq!(fs::read(workspace.join("x")).expect("read x"), b"file");
+    assert_eq!(mode(&workspace.join("x")), 0o644);
 }

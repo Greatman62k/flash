@@ -1,24 +1,39 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flash_cli::project::vault_path;
+use flash_cli::project::{self, vault_path};
+use flash_cli::setup::{SetupPaths, setup_machine, shell_files_for};
 use flash_engine::Vault;
 use flash_engine::watch::WatcherStatus;
 use tempfile::tempdir;
 
 fn find_git() -> PathBuf {
+    let current = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
     let path = std::env::var_os("PATH").expect("PATH is set");
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
+        if !candidate.is_file() {
+            continue;
         }
+        if let Some(current) = &current
+            && fs::canonicalize(&candidate).ok().as_ref() == Some(current)
+        {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(&candidate)
+            && target.file_stem() == Some(OsStr::new("flash"))
+        {
+            continue;
+        }
+        return candidate;
     }
-    panic!("git not found on PATH");
+    panic!("real git not found on PATH");
 }
 
 fn write_file(path: &Path, contents: &[u8]) {
@@ -28,15 +43,23 @@ fn write_file(path: &Path, contents: &[u8]) {
     fs::write(path, contents).expect("write file");
 }
 
-fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
+fn write_executable(path: &Path, contents: &[u8]) {
+    write_file(path, contents);
+    let mut permissions = fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod executable");
+}
+
+fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let home = temp.path().join("home");
     let flash_home = temp.path().join("flash-home");
     let workspace = temp.path().join("repo");
+    let service_bin = temp.path().join("service-bin");
     fs::create_dir_all(&home).expect("create home");
-    fs::create_dir_all(flash_home.join("bin")).expect("create flash bin");
     fs::create_dir_all(&workspace).expect("create repo");
     assert!(
         Command::new(find_git())
+            .env("FLASH_HOME", &flash_home)
             .arg("-C")
             .arg(&workspace)
             .args(["init", "-b", "main"])
@@ -45,19 +68,13 @@ fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
             .success()
     );
 
-    let current_exe = PathBuf::from(env!("CARGO_BIN_EXE_flash"));
-    std::os::unix::fs::symlink(&current_exe, flash_home.join("bin/git"))
-        .expect("create wrapper symlink");
-    fs::write(
-        flash_home.join("real-git"),
-        find_git().as_os_str().as_encoded_bytes(),
-    )
-    .expect("write real git");
-    write_file(&flash_home.join("env.sh"), b"export PATH\n");
-    let hook = b"# >>> flash >>>\n# <<< flash <<<\n";
-    for name in [".profile", ".bashrc", ".zshrc", ".zshenv"] {
-        write_file(&home.join(name), hook);
-    }
+    let paths = SetupPaths {
+        flash_home: flash_home.clone(),
+        real_git: find_git(),
+        current_exe: PathBuf::from(env!("CARGO_BIN_EXE_flash")),
+        shell_files: shell_files_for(&home),
+    };
+    setup_machine(&paths).expect("setup machine");
     write_file(
         &home.join(".config/systemd/user/flash.service"),
         b"[Unit]\n",
@@ -66,20 +83,30 @@ fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
         &home.join("Library/LaunchAgents/com.flash.watcher.plist"),
         b"<plist/>\n",
     );
+    write_executable(&service_bin.join("systemctl"), b"#!/bin/sh\nexit 3\n");
+    write_executable(&service_bin.join("launchctl"), b"#!/bin/sh\nexit 1\n");
     let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
     Vault::create(&vault_root).expect("create vault");
-    (home, flash_home, workspace)
+    (home, flash_home, workspace, service_bin)
 }
 
-fn run_doctor(home: &Path, flash_home: &Path, workspace: &Path) -> std::process::Output {
+fn run_doctor(
+    home: &Path,
+    flash_home: &Path,
+    workspace: &Path,
+    service_bin: &Path,
+) -> std::process::Output {
     let original_path = std::env::var_os("PATH").expect("PATH is set");
     let path_env = std::env::join_paths(
-        std::iter::once(flash_home.join("bin")).chain(std::env::split_paths(&original_path)),
+        std::iter::once(flash_home.join("bin"))
+            .chain(std::iter::once(service_bin.to_path_buf()))
+            .chain(std::env::split_paths(&original_path)),
     )
     .expect("join PATH");
     Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(workspace)
         .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("FLASH_HOME", flash_home)
         .env("PATH", path_env)
         .arg("doctor")
@@ -99,6 +126,8 @@ fn write_status(vault_root: &Path, degraded: bool) {
         pid: 1,
         updated_ms: now,
         last_check_ms: now,
+        last_reconcile_ms: Some(now),
+        last_capture_ms: Some(now),
         degraded,
         reconciling: degraded,
         event_error: degraded.then(|| "backend event queue failed".to_string()),
@@ -110,11 +139,12 @@ fn write_status(vault_root: &Path, degraded: bool) {
 #[test]
 fn doctor_passes_when_protected_and_reports_watcher_degradation() {
     let temp = tempdir().expect("temp dir");
-    let (home, flash_home, workspace) = setup_doctor_env(&temp);
+    let (home, flash_home, workspace, service_bin) = setup_doctor_env(&temp);
     let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
 
     write_status(&vault_root, false);
-    let healthy = run_doctor(&home, &flash_home, &workspace);
+    project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+    let healthy = run_doctor(&home, &flash_home, &workspace, &service_bin);
     assert!(
         healthy.status.success(),
         "stdout={} stderr={}",
@@ -123,9 +153,27 @@ fn doctor_passes_when_protected_and_reports_watcher_degradation() {
     );
 
     write_status(&vault_root, true);
-    let degraded = run_doctor(&home, &flash_home, &workspace);
+    project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+    let degraded = run_doctor(&home, &flash_home, &workspace, &service_bin);
     assert!(!degraded.status.success());
     let stderr = String::from_utf8_lossy(&degraded.stderr);
     assert!(stderr.contains("watcher degraded"), "{stderr}");
     assert!(stderr.contains("backend event queue failed"), "{stderr}");
+}
+
+#[test]
+fn doctor_fails_when_service_is_installed_but_not_active() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin) = setup_doctor_env(&temp);
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    write_status(&vault_root, false);
+    let _ = fs::remove_file(flash_home.join("DAEMON"));
+
+    let output = run_doctor(&home, &flash_home, &workspace, &service_bin);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not active") || stderr.contains("service"),
+        "{stderr}"
+    );
 }

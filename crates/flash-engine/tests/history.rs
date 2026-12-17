@@ -88,3 +88,24 @@ fn snapshot_at_or_before_picks_the_newest_snapshot_not_after_the_time() {
     );
     assert_eq!(snapshot_at_or_before(&vault, 0).expect("at zero"), None);
 }
+
+#[test]
+fn history_stops_at_a_missing_parent() {
+    use flash_engine::{ObjectId, Snapshot, SnapshotKind};
+
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot = Snapshot {
+        root: ObjectId::from_content(b"root"),
+        parent: Some(ObjectId::from_content(b"missing parent")),
+        time_ms: 1,
+        kind: SnapshotKind::Manual,
+        label: None,
+    };
+    let id = vault.put_snapshot(&snapshot).expect("put snapshot");
+    vault.write_head(id).expect("write head");
+
+    let entries = flash_engine::history(&vault).expect("history with missing parent");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, id);
+}

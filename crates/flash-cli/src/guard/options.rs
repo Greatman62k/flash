@@ -1,8 +1,8 @@
 use std::ffi::{OsStr, OsString};
 
 pub(super) struct ParsedArgs {
-    long: Vec<String>,
-    short: Vec<char>,
+    long: Vec<(String, Option<OsString>)>,
+    short: Vec<(char, Option<OsString>)>,
     positionals: Vec<OsString>,
 }
 
@@ -10,11 +10,21 @@ impl ParsedArgs {
     pub(super) fn has_long(&self, full: &str) -> bool {
         self.long
             .iter()
-            .any(|option| !option.is_empty() && full.starts_with(option))
+            .any(|(name, _)| !name.is_empty() && full.starts_with(name))
     }
 
     pub(super) fn has_short(&self, flag: char) -> bool {
-        self.short.contains(&flag)
+        self.short.iter().any(|(name, _)| *name == flag)
+    }
+
+    pub(super) fn long_values<'a>(
+        &'a self,
+        full: &'a str,
+    ) -> impl Iterator<Item = Option<&'a OsStr>> + 'a {
+        self.long
+            .iter()
+            .filter(move |(name, _)| !name.is_empty() && full.starts_with(name))
+            .map(|(_, value)| value.as_deref())
     }
 
     pub(super) fn first_positional(&self) -> Option<&OsStr> {
@@ -42,7 +52,6 @@ pub(super) fn parse_args(
     };
     let mut options_done = false;
     let mut index = 0;
-
     while index < args.len() {
         let arg = &args[index];
         if options_done {
@@ -60,48 +69,80 @@ pub(super) fn parse_args(
             index += 1;
             continue;
         }
-        index += parse_option(arg, text, &mut parsed, value_long, value_short);
+        if text.starts_with("--") {
+            index += parse_long(args, index, text, &mut parsed, value_long);
+        } else if text.starts_with('-') && text.len() > 1 {
+            index += parse_short(args, index, text, &mut parsed, value_short);
+        } else {
+            parsed.positionals.push(arg.clone());
+            index += 1;
+        }
     }
     parsed
 }
 
-fn is_value_long(name: &str, value_long: &[&str]) -> bool {
-    !name.is_empty() && value_long.iter().any(|full| full.starts_with(name))
-}
-
-fn parse_option(
-    arg: &OsString,
+fn parse_long(
+    args: &[OsString],
+    index: usize,
     text: &str,
     parsed: &mut ParsedArgs,
     value_long: &[&str],
+) -> usize {
+    let long = &text[2..];
+    let (name, attached) = match long.split_once('=') {
+        Some((name, value)) => (name, Some(OsString::from(value))),
+        None => (long, None),
+    };
+    if attached.is_some() {
+        parsed.long.push((name.to_string(), attached));
+        return 1;
+    }
+    if matches_long(name, value_long) {
+        let value = args.get(index + 1).cloned();
+        let consumed = if value.is_some() { 2 } else { 1 };
+        parsed.long.push((name.to_string(), value));
+        return consumed;
+    }
+    parsed.long.push((name.to_string(), None));
+    1
+}
+
+fn parse_short(
+    args: &[OsString],
+    index: usize,
+    text: &str,
+    parsed: &mut ParsedArgs,
     value_short: &[char],
 ) -> usize {
-    if let Some(long) = text.strip_prefix("--") {
-        let (name, has_value) = match long.split_once('=') {
-            Some((name, _)) => (name, true),
-            None => (long, false),
-        };
-        parsed.long.push(name.to_string());
-        return if !has_value && is_value_long(name, value_long) {
-            2
-        } else {
-            1
-        };
-    }
-    if text.starts_with('-') && text.len() > 1 {
-        let chars: Vec<char> = text[1..].chars().collect();
-        let mut consume_next = false;
-        for (position, flag) in chars.iter().enumerate() {
-            parsed.short.push(*flag);
-            if value_short.contains(flag) {
-                consume_next = position + 1 == chars.len();
-                break;
+    let chars: Vec<char> = text[1..].chars().collect();
+    let mut consume_next = false;
+    for (position, flag) in chars.iter().enumerate() {
+        parsed.short.push((*flag, None));
+        if value_short.contains(flag) {
+            if position + 1 < chars.len() {
+                let value: String = chars[position + 1..].iter().collect();
+                if let Some((_, slot)) = parsed.short.last_mut() {
+                    *slot = Some(OsString::from(value));
+                }
+            } else {
+                consume_next = true;
             }
+            break;
         }
-        return if consume_next { 2 } else { 1 };
     }
-    parsed.positionals.push(arg.clone());
-    1
+    if !consume_next {
+        return 1;
+    }
+    let value = args.get(index + 1).cloned();
+    let consumed = if value.is_some() { 2 } else { 1 };
+    if let Some((_, slot)) = parsed.short.last_mut() {
+        *slot = value;
+    }
+    consumed
+}
+
+fn matches_long(name: &str, options: &[&str]) -> bool {
+    !name.is_empty() && options.iter().any(|full| full.starts_with(name))
 }
 
 pub(super) fn is_global_value_option(arg: &OsStr) -> bool {

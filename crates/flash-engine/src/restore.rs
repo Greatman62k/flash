@@ -3,19 +3,31 @@
 mod fs;
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs as std_fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::checkpoint::checkpoint;
+use crate::checkpoint::checkpoint_locked_with_modes;
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::types::{ObjectId, SnapshotKind};
-use crate::vault::fs::hash_file;
 use crate::vault::{EntryKind, ObjectKind, Tree, Vault};
-use crate::workspace::{PathFilter, ScanPolicy, scan_workspace};
+use crate::workspace::capture::hash_file_nofollow;
+use crate::workspace::{PathFilter, ScanPolicy, ScannedEntry, scan_workspace};
 
 use fs::{
-    apply_directory_modes, io_error, name_to_path, path_to_bytes, prepare_new_target,
-    remove_workspace_entry, should_remove_extra, write_snapshot_file,
+    RelaxedModes, apply_directory_modes, apply_final_directory_modes, io_error, name_to_path,
+    path_to_bytes, prepare_new_target, relax_unreadable_directories, remove_workspace_entry,
+    should_remove_extra, write_snapshot_file,
 };
+
+const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
+const GIT_LOCK_POLL: Duration = Duration::from_millis(100);
+static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
 
 /// A change that a restore would make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +63,17 @@ pub(super) struct SnapshotFile {
     pub(super) kind: EntryKind,
     pub(super) id: ObjectId,
     pub(super) mode: u32,
+}
+
+struct LockedPin {
+    path: PathBuf,
+    _file: std_fs::File,
+}
+
+impl Drop for LockedPin {
+    fn drop(&mut self) {
+        let _ = std_fs::remove_file(&self.path);
+    }
 }
 
 /// Verify every object needed by a snapshot without writing anything.
@@ -89,8 +112,20 @@ pub fn preview_restore_filtered(
     let mut files = Vec::new();
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
-    let current = current_entries(workspace)?;
-    let snapshot_paths: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+    let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
+        .iter()
+        .map(|file| (file.path.clone(), file.kind))
+        .collect();
+    let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
+    let current_entries = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let current = current_entries_map(&current_entries)?;
+    let plan = removal_plan(
+        &current_entries,
+        &snapshot_kinds,
+        &filter,
+        exact,
+        snapshot_has_git,
+    );
 
     let mut changes = Vec::new();
     for file in &files {
@@ -110,18 +145,12 @@ pub fn preview_restore_filtered(
             });
         }
     }
-    if exact {
-        for (path, (kind, _, _)) in &current {
-            if *kind != EntryKind::Directory
-                && !snapshot_paths.contains(path)
-                && filter.matches(path)
-                && should_remove_extra(path, true)
-            {
-                changes.push(RestoreChange {
-                    path: path.clone(),
-                    action: RestoreAction::Remove,
-                });
-            }
+    for path in plan {
+        if !snapshot_kinds.contains_key(&path) {
+            changes.push(RestoreChange {
+                path,
+                action: RestoreAction::Remove,
+            });
         }
     }
     changes.sort_by(|left, right| left.path.cmp(&right.path));
@@ -187,24 +216,37 @@ pub fn restore_in_place_filtered(
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
 
-    let pre_restore_snapshot = checkpoint(
+    // Hold the vault lock across the pre-restore checkpoint and the entire
+    // in-place mutation so checkpoints, watcher saves and other restores
+    // cannot interleave.
+    let _lock = vault.lock()?;
+    let mut relaxed = relax_unreadable_directories(workspace)?;
+    wait_for_git_locks(workspace)?;
+    let pre_restore_snapshot = checkpoint_locked_with_modes(
         vault,
         workspace,
         SnapshotKind::PreRestore,
         Some("before restore".to_string()),
+        &relaxed.original_modes,
     )?;
+    let _pre_pin = pin_locked(vault, pre_restore_snapshot)?;
     verify_snapshot(vault, pre_restore_snapshot)?;
+    #[cfg(test)]
+    run_after_pre_restore_hook(pre_restore_snapshot);
 
-    match apply_in_place(vault, workspace, &files, exact, &filter) {
+    match apply_in_place(vault, workspace, &files, exact, &filter, &mut relaxed) {
         Ok((restored, removed)) => Ok(RestoreReport {
             pre_restore_snapshot,
             restored,
             removed,
         }),
-        Err(error) => Err(Error::RestoreFailed {
-            pre_restore_snapshot,
-            reason: error.to_string(),
-        }),
+        Err(error) => {
+            relaxed.restore_all();
+            Err(Error::RestoreFailed {
+                pre_restore_snapshot,
+                reason: error.to_string(),
+            })
+        }
     }
 }
 
@@ -214,22 +256,48 @@ fn apply_in_place(
     files: &[SnapshotFile],
     exact: bool,
     filter: &PathFilter,
+    relaxed: &mut RelaxedModes,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let snapshot_paths: HashSet<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+    #[cfg(test)]
+    if take_fail_apply() {
+        return Err(Error::InvalidWorkspace {
+            path: workspace.to_path_buf(),
+            reason: "injected test failure",
+        });
+    }
+    let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
+        .iter()
+        .map(|file| (file.path.clone(), file.kind))
+        .collect();
+    let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
     let current = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let plan = removal_plan(&current, &snapshot_kinds, filter, exact, snapshot_has_git);
+
     let mut removed = Vec::new();
-    for entry in current {
-        if entry.kind() == EntryKind::Directory {
-            continue;
+    for entry in &current {
+        let path = entry.relative_path();
+        if plan.contains(path) && entry.kind() != EntryKind::Directory {
+            remove_workspace_entry(workspace, path, false)?;
+            removed.push(path.to_path_buf());
         }
-        let path = entry.relative_path().to_path_buf();
-        if !snapshot_paths.contains(&path)
-            && filter.matches(&path)
-            && should_remove_extra(&path, exact)
-        {
-            remove_workspace_entry(workspace, &path)?;
-            removed.push(path);
-        }
+    }
+    let mut directories: Vec<&ScannedEntry> = current
+        .iter()
+        .filter(|entry| {
+            plan.contains(entry.relative_path()) && entry.kind() == EntryKind::Directory
+        })
+        .collect();
+    directories.sort_by(|left, right| {
+        right
+            .relative_path()
+            .components()
+            .count()
+            .cmp(&left.relative_path().components().count())
+    });
+    for entry in directories {
+        let path = entry.relative_path();
+        remove_workspace_entry(workspace, path, true)?;
+        removed.push(path.to_path_buf());
     }
 
     let mut restored = Vec::new();
@@ -238,8 +306,51 @@ fn apply_in_place(
         restored.push(file.path.clone());
     }
     let references: Vec<&SnapshotFile> = files.iter().collect();
-    apply_directory_modes(workspace, &references)?;
+    apply_final_directory_modes(workspace, &references, relaxed)?;
     Ok((restored, removed))
+}
+
+fn removal_plan(
+    current: &[ScannedEntry],
+    snapshot_kinds: &HashMap<PathBuf, EntryKind>,
+    filter: &PathFilter,
+    exact: bool,
+    snapshot_has_git: bool,
+) -> HashSet<PathBuf> {
+    let mut plan = HashSet::new();
+    for entry in current {
+        let path = entry.relative_path().to_path_buf();
+        match snapshot_kinds.get(&path) {
+            Some(kind) if *kind == entry.kind() => {}
+            Some(kind) if *kind == EntryKind::Directory => {
+                plan.insert(path);
+            }
+            Some(_) => {
+                plan.insert(path.clone());
+                if entry.kind() == EntryKind::Directory {
+                    for other in current {
+                        let other_path = other.relative_path();
+                        if other_path != path && other_path.starts_with(&path) {
+                            plan.insert(other_path.to_path_buf());
+                        }
+                    }
+                }
+            }
+            None => {
+                if filter.matches(&path) && should_remove_extra(&path, exact, snapshot_has_git) {
+                    plan.insert(path);
+                }
+            }
+        }
+    }
+    plan
+}
+
+fn is_git_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Normal(name)) if name == OsStr::new(".git")
+    )
 }
 
 fn ensure_matches(
@@ -294,15 +405,23 @@ fn collect_files(
     Ok(())
 }
 
-fn current_entries(workspace: &Path) -> Result<HashMap<PathBuf, (EntryKind, ObjectId, u32)>> {
+fn current_entries_map(
+    entries: &[ScannedEntry],
+) -> Result<HashMap<PathBuf, (EntryKind, ObjectId, u32)>> {
     let mut files = HashMap::new();
-    for entry in scan_workspace(workspace, &ScanPolicy::checkpoint())? {
+    for entry in entries {
         let id = match entry.kind() {
-            EntryKind::File | EntryKind::ExecutableFile => hash_file(entry.absolute_path())?,
+            EntryKind::File | EntryKind::ExecutableFile => {
+                hash_file_nofollow(entry.absolute_path())?
+            }
             EntryKind::Symlink => {
-                let target = std::fs::read_link(entry.absolute_path())
-                    .map_err(|error| io_error("read symlink", entry.absolute_path(), error))?;
-                ObjectId::from_content(&path_to_bytes(&target))
+                let target = entry
+                    .symlink_target()
+                    .ok_or_else(|| Error::InvalidWorkspace {
+                        path: entry.relative_path().to_path_buf(),
+                        reason: "symlink target missing from scan",
+                    })?;
+                ObjectId::from_content(&path_to_bytes(target))
             }
             EntryKind::Directory => ObjectId::from_bytes([0; 32]),
         };
@@ -312,4 +431,207 @@ fn current_entries(workspace: &Path) -> Result<HashMap<PathBuf, (EntryKind, Obje
         );
     }
     Ok(files)
+}
+
+fn pin_locked(vault: &Vault, id: ObjectId) -> Result<LockedPin> {
+    let pins = vault.root().join("pins");
+    platform::create_private_dir_all(&pins)
+        .map_err(|error| io_error("create pin directory", &pins, error))?;
+    let sequence = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
+    let temp_path = pins.join(format!(".tmp-pin-{}-{sequence}", std::process::id()));
+    let mut file = platform::create_temp_file(&temp_path)
+        .map_err(|error| io_error("create pin", &temp_path, error))?;
+    let result = (|| -> Result<PathBuf> {
+        file.write_all(b"pin\n")
+            .map_err(|error| io_error("write pin", &temp_path, error))?;
+        platform::sync_file(&file).map_err(|error| io_error("sync pin", &temp_path, error))?;
+        file.lock()
+            .map_err(|error| io_error("lock pin", &temp_path, error))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = pins.join(format!(
+            "{}.{}.{}.{}",
+            id.to_hex(),
+            std::process::id(),
+            nanos,
+            sequence
+        ));
+        std_fs::rename(&temp_path, &path).map_err(|error| io_error("rename pin", &path, error))?;
+        platform::sync_dir(&pins).map_err(|error| io_error("sync directory", &pins, error))?;
+        Ok(path)
+    })();
+    match result {
+        Ok(path) => Ok(LockedPin { path, _file: file }),
+        Err(error) => {
+            let _ = std_fs::remove_file(&temp_path);
+            Err(error)
+        }
+    }
+}
+
+fn wait_for_git_locks(workspace: &Path) -> Result<()> {
+    let git_dir = workspace.join(".git");
+    let metadata = match std_fs::symlink_metadata(&git_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error("stat", &git_dir, error)),
+    };
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + GIT_LOCK_WAIT;
+    loop {
+        match find_git_lock(&git_dir)? {
+            None => return Ok(()),
+            Some(lock) if Instant::now() >= deadline => {
+                return Err(Error::GitLocked { path: lock });
+            }
+            Some(_) => std::thread::sleep(GIT_LOCK_POLL),
+        }
+    }
+}
+
+fn find_git_lock(dir: &Path) -> Result<Option<PathBuf>> {
+    let entries = std_fs::read_dir(dir).map_err(|error| io_error("read directory", dir, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read directory entry", dir, error))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_error("stat", &entry.path(), error))?;
+        if file_type.is_dir() {
+            if entry.file_name() == OsStr::new("objects") {
+                continue;
+            }
+            if let Some(lock) = find_git_lock(&entry.path())? {
+                return Ok(Some(lock));
+            }
+        } else if file_type.is_file() && ends_with_lock(&entry.file_name()) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn ends_with_lock(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    name.as_bytes().ends_with(b".lock")
+}
+
+#[cfg(not(unix))]
+fn ends_with_lock(name: &OsStr) -> bool {
+    name.to_string_lossy().ends_with(".lock")
+}
+
+#[cfg(test)]
+type AfterPreRestoreHook = Box<dyn FnMut(ObjectId)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_PRE_RESTORE_HOOK: std::cell::RefCell<Option<AfterPreRestoreHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_pre_restore_hook(hook: Option<AfterPreRestoreHook>) {
+    AFTER_PRE_RESTORE_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_after_pre_restore_hook(id: ObjectId) {
+    AFTER_PRE_RESTORE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(id);
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_fail_apply(fail: bool) {
+    FAIL_APPLY.with(|slot| slot.set(fail));
+}
+
+#[cfg(test)]
+fn take_fail_apply() -> bool {
+    FAIL_APPLY.with(|slot| slot.replace(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::checkpoint::checkpoint;
+
+    #[test]
+    fn in_place_restore_holds_lock_and_pins_pre_restore_snapshot() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::write(workspace.join("a.txt"), b"a").expect("write a");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+        std::fs::write(workspace.join("a.txt"), b"b").expect("write b");
+
+        let observed = Arc::new(Mutex::new((false, false)));
+        let vault_hook = vault.clone();
+        let observed_hook = Arc::clone(&observed);
+        set_after_pre_restore_hook(Some(Box::new(move |pre_id| {
+            let lock_free = vault_hook.try_lock().expect("try lock").is_none();
+            let pinned = vault_hook
+                .pinned_snapshots()
+                .expect("pins")
+                .contains(&pre_id);
+            *observed_hook.lock().expect("lock observed") = (lock_free, pinned);
+        })));
+        let report =
+            restore_in_place(&vault, snapshot, &workspace, false).expect("restore in place");
+        set_after_pre_restore_hook(None);
+
+        let (lock_free, pinned) = *observed.lock().expect("lock observed");
+        assert!(lock_free, "vault lock was not held during restore");
+        assert!(pinned, "pre-restore snapshot was not pinned during restore");
+        assert!(
+            !vault
+                .pinned_snapshots()
+                .expect("pins after")
+                .contains(&report.pre_restore_snapshot)
+        );
+    }
+
+    #[test]
+    fn in_place_restore_wraps_apply_failure_with_pre_restore_snapshot() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::write(workspace.join("a.txt"), b"a").expect("write a");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+        std::fs::write(workspace.join("a.txt"), b"b").expect("write b");
+
+        set_fail_apply(true);
+        let result = restore_in_place(&vault, snapshot, &workspace, false);
+        set_fail_apply(false);
+
+        match result {
+            Err(Error::RestoreFailed {
+                pre_restore_snapshot,
+                reason,
+            }) => {
+                assert!(reason.contains("injected test failure"), "{reason}");
+                assert!(vault.read_snapshot(pre_restore_snapshot).is_ok());
+            }
+            other => panic!("expected RestoreFailed, got {other:?}"),
+        }
+    }
 }

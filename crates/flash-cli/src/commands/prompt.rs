@@ -24,8 +24,15 @@ pub fn confirm() -> Result<bool> {
     if !io::stdin().is_terminal() {
         bail!("restore needs an interactive terminal; pass --yes to confirm");
     }
-    print!("Restore these changes? [y/N] ");
-    io::stdout().flush().context("flush confirmation prompt")?;
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(b"Restore these changes? [y/N] ")
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(false),
+        Err(error) => return Err(error).context("write confirmation prompt"),
+    }
     let mut line = String::new();
     io::stdin()
         .read_line(&mut line)

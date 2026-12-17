@@ -2,6 +2,8 @@
 
 mod aliases;
 pub mod classify;
+mod config;
+mod locks;
 mod options;
 mod rules;
 pub mod run;

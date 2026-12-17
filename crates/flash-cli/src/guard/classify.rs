@@ -1,15 +1,22 @@
 //! Classify a Git invocation as safe or guarded.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
-use super::aliases::{is_known_builtin, is_reserved_command, lookup_alias};
+pub use super::aliases::{
+    AliasMap, CommandSet, command_line_aliases, command_line_aliases_with_env,
+};
+use super::aliases::{BAD_ALIAS_TOKEN, is_alias_overridable, lookup_alias};
+pub use super::config::GitConfig;
+use super::config::os_string_from_bytes;
 use super::options::{is_global_attached_option, is_global_value_option, parse_args};
 use super::rules::{
-    classify_fetch, classify_notes, classify_remote, classify_sparse_checkout,
-    classify_symbolic_ref,
+    SAFE_COMMANDS, classify_archive, classify_branch, classify_bundle, classify_clean,
+    classify_commit, classify_config, classify_fetch, classify_format_patch, classify_mv,
+    classify_notes, classify_output_option, classify_reflog, classify_remote,
+    classify_sparse_checkout, classify_stash, classify_submodule, classify_symbolic_ref,
+    classify_tag, classify_worktree,
 };
-
-pub use super::aliases::{AliasMap, command_line_aliases};
 
 /// Whether a Git invocation can run or must be guarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,48 +48,118 @@ impl Classification {
     }
 }
 
+/// Result of expanding Git aliases before classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    Resolved(Vec<OsString>),
+    ShellAlias,
+    AliasLimit,
+    BadAlias,
+    EmptyAlias,
+}
+
 const MAX_ALIAS_DEPTH: usize = 8;
 
 /// Classify Git arguments, resolving aliases up to a fixed depth.
 pub fn classify(args: &[OsString], aliases: &AliasMap) -> Classification {
-    classify_with_depth(args, aliases, 0)
+    let config = match GitConfig::from_args_and_env(args) {
+        Ok(config) => config,
+        Err(_) => return Classification::guard("invalid Git configuration"),
+    };
+    classify_with(args, aliases, &config, &CommandSet::static_set())
 }
 
-fn classify_with_depth(args: &[OsString], aliases: &AliasMap, depth: usize) -> Classification {
-    if depth > MAX_ALIAS_DEPTH {
-        return Classification::guard("alias resolution limit");
+/// Classify with an already-loaded effective configuration and command set.
+pub fn classify_with(
+    args: &[OsString],
+    aliases: &AliasMap,
+    config: &GitConfig,
+    commands: &CommandSet,
+) -> Classification {
+    match resolve_invocation(args, aliases, commands) {
+        Resolution::Resolved(resolved) => classify_resolved(&resolved, config, commands),
+        Resolution::ShellAlias => Classification::guard("shell alias"),
+        Resolution::AliasLimit => Classification::guard("alias resolution limit"),
+        Resolution::BadAlias => Classification::guard("unparseable alias"),
+        Resolution::EmptyAlias => Classification::allow("empty alias"),
     }
-    let Some((subcommand, rest)) = split_command(args) else {
+}
+
+/// Classify arguments that have already had aliases expanded.
+pub fn classify_resolved(
+    args: &[OsString],
+    config: &GitConfig,
+    commands: &CommandSet,
+) -> Classification {
+    let Some((_prefix, subcommand, rest)) = split_command(args) else {
         return Classification::allow("no Git subcommand");
     };
+    classify_subcommand(subcommand, rest, config, commands)
+}
 
-    if subcommand.to_str().is_some_and(is_reserved_command) {
-        return classify_subcommand(subcommand, rest);
+/// Expand aliases, returning the effective arguments and globals.
+pub fn resolve_invocation(
+    args: &[OsString],
+    aliases: &AliasMap,
+    commands: &CommandSet,
+) -> Resolution {
+    resolve_inner(args, aliases, commands, 0)
+}
+
+fn resolve_inner(
+    args: &[OsString],
+    aliases: &AliasMap,
+    commands: &CommandSet,
+    depth: usize,
+) -> Resolution {
+    if depth > MAX_ALIAS_DEPTH {
+        return Resolution::AliasLimit;
     }
-
-    if let Some(expansion) = lookup_alias(aliases, subcommand) {
+    let Some((prefix, subcommand, rest)) = split_command(args) else {
+        return Resolution::Resolved(args.to_vec());
+    };
+    let alias_allowed = match subcommand.to_str() {
+        Some(name) => is_alias_overridable(name) || !commands.contains(name),
+        None => false,
+    };
+    if alias_allowed && let Some(expansion) = lookup_alias(aliases, subcommand) {
+        if expansion
+            .first()
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == BAD_ALIAS_TOKEN)
+        {
+            return Resolution::BadAlias;
+        }
         if expansion
             .first()
             .and_then(|arg| arg.to_str())
             .is_some_and(|arg| arg.starts_with('!'))
         {
-            return Classification::guard("shell alias");
+            return Resolution::ShellAlias;
         }
         if expansion.is_empty() {
-            return Classification::allow("empty alias");
+            return Resolution::EmptyAlias;
         }
-        let mut expanded = expansion.clone();
+        let mut expanded = Vec::with_capacity(prefix.len() + expansion.len() + rest.len());
+        expanded.extend_from_slice(prefix);
+        expanded.extend_from_slice(expansion);
         expanded.extend_from_slice(rest);
-        return classify_with_depth(&expanded, aliases, depth + 1);
+        return resolve_inner(&expanded, aliases, commands, depth + 1);
     }
-
-    classify_subcommand(subcommand, rest)
+    Resolution::Resolved(args.to_vec())
 }
 
 /// Return the target path of a `worktree remove` invocation, after alias resolution.
 pub fn worktree_remove_target(args: &[OsString], aliases: &AliasMap) -> Option<OsString> {
-    let resolved = resolve_command(args, aliases, 0)?;
-    let (subcommand, rest) = split_command(&resolved)?;
+    match resolve_invocation(args, aliases, &CommandSet::static_set()) {
+        Resolution::Resolved(resolved) => worktree_remove_target_resolved(&resolved),
+        _ => None,
+    }
+}
+
+/// Return the target path of a resolved `worktree remove` invocation.
+pub fn worktree_remove_target_resolved(args: &[OsString]) -> Option<OsString> {
+    let (_prefix, subcommand, rest) = split_command(args)?;
     if subcommand.to_str() != Some("worktree") {
         return None;
     }
@@ -91,32 +168,6 @@ pub fn worktree_remove_target(args: &[OsString], aliases: &AliasMap) -> Option<O
         return None;
     }
     parsed.positional(1).map(OsStr::to_os_string)
-}
-
-fn resolve_command(args: &[OsString], aliases: &AliasMap, depth: usize) -> Option<Vec<OsString>> {
-    if depth > MAX_ALIAS_DEPTH {
-        return None;
-    }
-    let (subcommand, rest) = split_command(args)?;
-    if subcommand.to_str().is_some_and(is_reserved_command) {
-        return Some(args.to_vec());
-    }
-    if let Some(expansion) = lookup_alias(aliases, subcommand) {
-        if expansion
-            .first()
-            .and_then(|arg| arg.to_str())
-            .is_some_and(|arg| arg.starts_with('!'))
-        {
-            return None;
-        }
-        if expansion.is_empty() {
-            return None;
-        }
-        let mut expanded = expansion.clone();
-        expanded.extend_from_slice(rest);
-        return resolve_command(&expanded, aliases, depth + 1);
-    }
-    Some(args.to_vec())
 }
 
 /// Return the global Git options that precede the subcommand.
@@ -152,12 +203,55 @@ pub fn global_options(args: &[OsString]) -> Vec<OsString> {
     options
 }
 
-fn split_command(args: &[OsString]) -> Option<(&OsStr, &[OsString])> {
+/// Apply `-C` global options in order to compute Git's effective working directory.
+pub fn effective_working_dir(globals: &[OsString]) -> Result<PathBuf, String> {
+    let mut cwd =
+        std::env::current_dir().map_err(|error| format!("read current directory: {error}"))?;
+    let mut index = 0;
+    while index < globals.len() {
+        let arg = &globals[index];
+        let bytes = arg.as_encoded_bytes();
+        if bytes == b"-C" {
+            let path = globals
+                .get(index + 1)
+                .ok_or_else(|| "missing path after -C".to_string())?;
+            cwd = change_dir(&cwd, path)?;
+            index += 2;
+            continue;
+        }
+        if let Some(rest) = bytes.strip_prefix(b"-C")
+            && !rest.is_empty()
+        {
+            let path = os_string_from_bytes(rest);
+            cwd = change_dir(&cwd, &path)?;
+            index += 1;
+            continue;
+        }
+        if is_global_value_option(arg) {
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    Ok(cwd)
+}
+
+fn change_dir(cwd: &Path, path: &OsStr) -> Result<PathBuf, String> {
+    let path = Path::new(path);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("resolve -C {}: {error}", candidate.display()))
+}
+
+fn split_command(args: &[OsString]) -> Option<(&[OsString], &OsStr, &[OsString])> {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         let bytes = arg.as_encoded_bytes();
-
         if bytes == b"--" {
             index += 1;
             continue;
@@ -174,53 +268,63 @@ fn split_command(args: &[OsString]) -> Option<(&OsStr, &[OsString])> {
             index += 1;
             continue;
         }
-        return Some((arg.as_os_str(), &args[index + 1..]));
+        return Some((&args[..index], arg.as_os_str(), &args[index + 1..]));
     }
     None
 }
 
-fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification {
+const GUARDED_COMMANDS: &[&str] = &[
+    "reset",
+    "checkout",
+    "switch",
+    "restore",
+    "rm",
+    "rebase",
+    "merge",
+    "pull",
+    "cherry-pick",
+    "revert",
+    "am",
+    "apply",
+    "gc",
+    "prune",
+    "filter-branch",
+    "filter-repo",
+    "update-ref",
+    "read-tree",
+    "checkout-index",
+    "merge-file",
+    "bisect",
+    "update-index",
+    "repack",
+    "maintenance",
+    "replace",
+    "fast-import",
+    "for-each-repo",
+    "hook",
+    "merge-index",
+    "merge-recursive",
+    "merge-recursive-ours",
+    "merge-recursive-theirs",
+    "merge-ours",
+    "merge-subtree",
+    "submodule--helper",
+    "checkout--worker",
+    "difftool",
+    "refs",
+    "replay",
+];
+
+fn classify_subcommand(
+    subcommand: &OsStr,
+    args: &[OsString],
+    config: &GitConfig,
+    commands: &CommandSet,
+) -> Classification {
     let Some(name) = subcommand.to_str() else {
         return Classification::guard("unknown non-UTF-8 Git command");
     };
     match name {
-        "reset"
-        | "checkout"
-        | "switch"
-        | "restore"
-        | "rm"
-        | "rebase"
-        | "merge"
-        | "pull"
-        | "cherry-pick"
-        | "revert"
-        | "am"
-        | "apply"
-        | "gc"
-        | "prune"
-        | "filter-branch"
-        | "filter-repo"
-        | "update-ref"
-        | "read-tree"
-        | "checkout-index"
-        | "merge-file"
-        | "bisect"
-        | "update-index"
-        | "repack"
-        | "maintenance"
-        | "replace"
-        | "fast-import"
-        | "for-each-repo"
-        | "hook"
-        | "merge-index"
-        | "merge-recursive"
-        | "merge-recursive-ours"
-        | "merge-recursive-theirs"
-        | "merge-ours"
-        | "merge-subtree"
-        | "submodule--helper"
-        | "checkout--worker"
-        | "difftool" => Classification::guard("guarded Git command"),
         "clean" => classify_clean(args),
         "mv" => classify_mv(args),
         "stash" => classify_stash(args),
@@ -232,153 +336,17 @@ fn classify_subcommand(subcommand: &OsStr, args: &[OsString]) -> Classification 
         "submodule" => classify_submodule(args),
         "sparse-checkout" => classify_sparse_checkout(args),
         "symbolic-ref" => classify_symbolic_ref(args),
-        "remote" => classify_remote(args),
-        "fetch" => classify_fetch(args),
+        "remote" => classify_remote(args, config),
+        "fetch" => classify_fetch(args, config),
         "notes" => classify_notes(args),
-        _ if is_known_builtin(name) => Classification::allow("known Git built-in"),
+        "config" => classify_config(args),
+        "archive" => classify_archive(args),
+        "bundle" => classify_bundle(args),
+        "format-patch" => classify_format_patch(args),
+        "diff" | "log" | "show" => classify_output_option(args, "output file option"),
+        _ if GUARDED_COMMANDS.contains(&name) => Classification::guard("guarded Git command"),
+        _ if SAFE_COMMANDS.contains(&name) => Classification::allow("read-only Git command"),
+        _ if commands.contains(name) => Classification::guard("unclassified Git command"),
         _ => Classification::guard("unknown or external Git command"),
-    }
-}
-
-fn classify_clean(args: &[OsString]) -> Classification {
-    let parsed = parse_args(args, &["exclude", "exclude-from"], &['e']);
-    if parsed.has_long("dry-run") || parsed.has_short('n') {
-        Classification::allow("clean dry run")
-    } else {
-        Classification::guard("clean")
-    }
-}
-
-fn classify_mv(args: &[OsString]) -> Classification {
-    let parsed = parse_args(args, &[], &[]);
-    let dry_run = parsed.has_long("dry-run") || parsed.has_short('n');
-    let force = parsed.has_long("force") || parsed.has_short('f');
-    if force && !dry_run {
-        Classification::guard("mv force")
-    } else {
-        Classification::allow("mv")
-    }
-}
-
-fn classify_stash(args: &[OsString]) -> Classification {
-    let parsed = parse_args(args, &["message"], &['m']);
-    match parsed.first_positional().and_then(OsStr::to_str) {
-        Some("list" | "show") => Classification::allow("stash inspection"),
-        _ => Classification::guard("stash"),
-    }
-}
-
-fn classify_commit(args: &[OsString]) -> Classification {
-    let parsed = parse_args(
-        args,
-        &[
-            "message",
-            "file",
-            "reuse-message",
-            "reedit-message",
-            "fixup",
-            "squash",
-            "author",
-            "date",
-            "template",
-            "cleanup",
-            "trailer",
-            "pathspec-from-file",
-        ],
-        &['m', 'F', 'C', 'c', 't'],
-    );
-    if parsed.has_long("amend") {
-        Classification::guard("commit amend")
-    } else {
-        Classification::allow("commit")
-    }
-}
-
-fn classify_branch(args: &[OsString]) -> Classification {
-    let parsed = parse_args(
-        args,
-        &[
-            "set-upstream-to",
-            "contains",
-            "no-contains",
-            "merged",
-            "no-merged",
-            "points-at",
-            "format",
-            "sort",
-            "color",
-            "column",
-            "abbrev",
-        ],
-        &['u'],
-    );
-    if parsed.has_short('d')
-        || parsed.has_short('D')
-        || parsed.has_short('f')
-        || parsed.has_short('M')
-        || parsed.has_short('C')
-        || parsed.has_long("delete")
-        || parsed.has_long("force")
-    {
-        Classification::guard("branch delete or force")
-    } else {
-        Classification::allow("branch")
-    }
-}
-
-fn classify_tag(args: &[OsString]) -> Classification {
-    let parsed = parse_args(
-        args,
-        &[
-            "message",
-            "file",
-            "sort",
-            "format",
-            "points-at",
-            "contains",
-            "no-contains",
-            "merged",
-            "no-merged",
-        ],
-        &['m', 'F', 'u'],
-    );
-    if parsed.has_short('d')
-        || parsed.has_short('f')
-        || parsed.has_long("delete")
-        || parsed.has_long("force")
-    {
-        Classification::guard("tag delete or force")
-    } else {
-        Classification::allow("tag")
-    }
-}
-
-fn classify_reflog(args: &[OsString]) -> Classification {
-    let parsed = parse_args(args, &["date", "format"], &[]);
-    match parsed.first_positional().and_then(OsStr::to_str) {
-        Some("expire" | "delete") => Classification::guard("reflog rewrite"),
-        _ => Classification::allow("reflog inspection"),
-    }
-}
-
-fn classify_worktree(args: &[OsString]) -> Classification {
-    let parsed = parse_args(args, &["reason", "expire"], &['b', 'B']);
-    match parsed.first_positional().and_then(OsStr::to_str) {
-        Some("remove") => Classification::guard("worktree remove"),
-        _ => Classification::allow("worktree"),
-    }
-}
-
-fn classify_submodule(args: &[OsString]) -> Classification {
-    let parsed = parse_args(
-        args,
-        &["branch", "reference", "depth", "jobs", "filter"],
-        &['b'],
-    );
-    match parsed.first_positional().and_then(OsStr::to_str) {
-        Some("update" | "deinit" | "foreach") => {
-            Classification::guard("submodule update, deinit or foreach")
-        }
-        _ => Classification::allow("submodule"),
     }
 }

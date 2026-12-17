@@ -21,3 +21,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: make check
+
+  msrv:
+    name: rust-1.91
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          components: rustfmt, clippy
+      - run: make check

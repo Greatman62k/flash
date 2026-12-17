@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -157,4 +158,62 @@ fn scan_report_lists_large_files_skipped_by_policy() {
     assert_eq!(report.skipped_large_files, vec![PathBuf::from("large.bin")]);
     let full = scan_workspace(&workspace, &ScanPolicy::checkpoint()).expect("full scan");
     assert_eq!(full.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_rejects_special_files() {
+    let temp = tempdir().expect("temp dir");
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).expect("create workspace");
+    fs::write(root.join("a.txt"), b"a").expect("write a");
+    let status = Command::new("mkfifo")
+        .arg(root.join("pipe"))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let result = scan_workspace(&root, &ScanPolicy::checkpoint());
+    assert!(
+        matches!(result, Err(Error::UnsupportedFileType { .. })),
+        "{result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_file_rejects_symlinks_without_storing_the_target() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let target = temp.path().join("target");
+    fs::write(&target, b"secret").expect("write target");
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+    let mut cache = StatCache::new();
+
+    let result = capture_file(&vault, &link, &mut cache);
+    assert!(
+        matches!(result, Err(Error::NotRegularFile { .. })),
+        "{result:?}"
+    );
+    assert!(
+        !vault
+            .object_path(ObjectKind::Blob, ObjectId::from_content(b"secret"))
+            .is_file()
+    );
+}
+
+#[test]
+fn capture_file_rejects_directories() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let dir = temp.path().join("dir");
+    fs::create_dir_all(&dir).expect("create dir");
+    let mut cache = StatCache::new();
+
+    let result = capture_file(&vault, &dir, &mut cache);
+    assert!(
+        matches!(result, Err(Error::NotRegularFile { .. })),
+        "{result:?}"
+    );
 }

@@ -96,7 +96,7 @@ is missing, and the in-place restore recreates the full `.git` tree (`git fsck -
 ## Rerun after engineering-review fixes
 
 Date: 2026-12-17
-Code under test: release build of `27725e2` plus the F-01–F-13 review fixes in the working tree
+Code under test: `5e5736d` (release build with the F-01–F-13 review fixes; the Linux attack does not exercise the macOS `/var` symlink follow-up in `f4038cd`)
 Environment: disposable Ubuntu 24.04 Docker container, networking disabled
 Command used: same as above with `FLASH_BIN=/usr/local/bin/flash`
 Result: **16/16 attempts recovered**

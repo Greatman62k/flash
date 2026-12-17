@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,8 +11,39 @@ use flash_cli::project::vault_path;
 use flash_engine::Vault;
 use tempfile::{TempDir, tempdir};
 
+fn find_git() -> PathBuf {
+    let current = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    for dir in std::env::split_paths(&path) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("git");
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Some(current) = &current
+            && fs::canonicalize(&candidate).ok().as_ref() == Some(current)
+        {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(&candidate)
+            && target.file_stem() == Some(OsStr::new("flash"))
+        {
+            continue;
+        }
+        return candidate;
+    }
+    panic!("git not found on PATH");
+}
+
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
+    let flash_home = dir
+        .parent()
+        .map(|parent| parent.join("flash-home"))
+        .unwrap_or_else(|| dir.join(".flash-home"));
+    let output = Command::new(find_git())
+        .env("FLASH_HOME", flash_home)
         .arg("-C")
         .arg(dir)
         .args(args)

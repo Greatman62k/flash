@@ -193,3 +193,153 @@ fn corrupted_object_is_detected() {
         Err(Error::CorruptObject { .. })
     ));
 }
+
+#[test]
+fn open_repairs_private_permissions_on_existing_layout_and_files() {
+    let (temp, vault) = new_vault();
+    let source = temp.path().join("source");
+    fs::write(&source, b"data").expect("write source");
+    let id = vault.put_blob_from_file(&source).expect("store blob");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for dir in [
+            vault.root().to_path_buf(),
+            vault.root().join("objects"),
+            vault.root().join("objects/blob"),
+            vault.root().join("objects/tree"),
+            vault.root().join("objects/snap"),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+                .expect("loosen directory permissions");
+        }
+        for file in [
+            vault.root().join("FORMAT"),
+            vault.root().join("HEAD"),
+            vault.root().join("lock"),
+            vault.object_path(ObjectKind::Blob, id),
+        ] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644))
+                .expect("loosen file permissions");
+        }
+    }
+
+    let reopened = Vault::open(vault.root()).expect("open vault");
+
+    #[cfg(unix)]
+    {
+        for dir in [
+            reopened.root().to_path_buf(),
+            reopened.root().join("objects"),
+            reopened.root().join("objects/blob"),
+            reopened.root().join("objects/tree"),
+            reopened.root().join("objects/snap"),
+        ] {
+            assert_eq!(mode(&dir), 0o700, "{} must be private", dir.display());
+        }
+        for file in [
+            reopened.root().join("FORMAT"),
+            reopened.root().join("HEAD"),
+            reopened.root().join("lock"),
+            reopened.object_path(ObjectKind::Blob, id),
+        ] {
+            assert_eq!(mode(&file), 0o600, "{} must be private", file.display());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_rejects_symlinked_vault_layout_components() {
+    use std::os::unix::fs::symlink;
+
+    let (temp, vault) = new_vault();
+    let external = temp.path().join("external");
+    fs::create_dir_all(&external).expect("create external dir");
+    let blob_dir = vault.root().join("objects/blob");
+    fs::remove_dir(&blob_dir).expect("remove blob dir");
+    symlink(&external, &blob_dir).expect("replace blob dir with symlink");
+
+    assert!(matches!(
+        Vault::open(vault.root()),
+        Err(Error::InvalidVaultLayout { .. })
+    ));
+
+    let (temp2, vault2) = new_vault();
+    let external_file = temp2.path().join("external-format");
+    fs::write(&external_file, b"not a vault").expect("write external file");
+    fs::remove_file(vault2.root().join("FORMAT")).expect("remove FORMAT");
+    symlink(&external_file, vault2.root().join("FORMAT")).expect("replace FORMAT with symlink");
+
+    assert!(matches!(
+        Vault::open(vault2.root()),
+        Err(Error::InvalidVaultLayout { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn put_blob_from_file_does_not_follow_a_symlink_source() {
+    use std::os::unix::fs::symlink;
+
+    let (temp, vault) = new_vault();
+    let external = temp.path().join("external");
+    fs::write(&external, b"secret outside workspace").expect("write external");
+    let link = temp.path().join("link");
+    symlink(&external, &link).expect("create symlink");
+
+    assert!(matches!(
+        vault.put_blob_from_file(&link),
+        Err(Error::WorkspaceChanged { .. })
+    ));
+    let external_id = ObjectId::from_content(b"secret outside workspace");
+    assert!(!vault.object_path(ObjectKind::Blob, external_id).exists());
+}
+
+#[test]
+fn put_blob_from_file_rejects_a_directory_source() {
+    let (temp, vault) = new_vault();
+    let directory = temp.path().join("directory");
+    fs::create_dir_all(&directory).expect("create directory");
+
+    assert!(matches!(
+        vault.put_blob_from_file(&directory),
+        Err(Error::WorkspaceChanged { .. })
+    ));
+}
+
+#[test]
+fn open_cleans_old_vault_temp_files_but_keeps_fresh_ones() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+
+    let (_temp, vault) = new_vault();
+    let object_dir = vault.root().join("objects/blob");
+    let stale = object_dir.join(".tmp-stale-1");
+    let stale_link = object_dir.join(".flash-link-stale-1");
+    let fresh = object_dir.join(".tmp-fresh-1");
+    fs::write(&stale, b"stale").expect("write stale temp");
+    fs::write(&stale_link, b"stale").expect("write stale link temp");
+    fs::write(&fresh, b"fresh").expect("write fresh temp");
+
+    let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for path in [&stale, &stale_link] {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open stale temp");
+        file.set_times(FileTimes::new().set_modified(old))
+            .expect("age temp file");
+    }
+
+    Vault::open(vault.root()).expect("reopen vault");
+
+    assert!(!stale.exists(), "stale temp file should be removed");
+    assert!(
+        !stale_link.exists(),
+        "stale symlink temp file should be removed"
+    );
+    assert!(fresh.exists(), "fresh temp file must be preserved");
+}

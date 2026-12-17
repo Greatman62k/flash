@@ -1,7 +1,6 @@
 //! Checkpoint construction and commit.
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -10,9 +9,10 @@ use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
-use crate::workspace::{
-    ScanPolicy, ScanReport, ScannedEntry, capture_file, capture_symlink, scan_workspace_report,
+use crate::workspace::capture::{
+    capture_file_for_checkpoint, capture_symlink_for_checkpoint, hash_file_nofollow,
 };
+use crate::workspace::{ScanPolicy, ScanReport, scan_workspace_report};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 const SNAPSHOT_RETRY_BASE_MS: u64 = 200;
@@ -39,9 +39,37 @@ pub fn checkpoint(
     label: Option<String>,
 ) -> Result<ObjectId> {
     let _lock = vault.lock()?;
-    let built = build_snapshot(vault, workspace, kind, label)?;
-    commit_snapshot(vault, built.snapshot_id)?;
-    Ok(built.snapshot_id)
+    checkpoint_locked(vault, workspace, kind, label)
+}
+
+/// Build and commit a snapshot while the caller already holds the vault lock.
+pub(crate) fn checkpoint_locked(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+) -> Result<ObjectId> {
+    checkpoint_locked_with_modes(vault, workspace, kind, label, &HashMap::new())
+}
+
+/// Build and commit a snapshot with mode overrides while the caller holds the lock.
+pub(crate) fn checkpoint_locked_with_modes(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    mode_overrides: &HashMap<PathBuf, u32>,
+) -> Result<ObjectId> {
+    let report = build_snapshot_with_modes(
+        vault,
+        workspace,
+        kind,
+        label,
+        &ScanPolicy::checkpoint(),
+        mode_overrides,
+    )?;
+    commit_snapshot(vault, report.built.snapshot_id)?;
+    Ok(report.built.snapshot_id)
 }
 
 /// Build and store a snapshot without changing HEAD.
@@ -51,7 +79,26 @@ pub fn build_snapshot(
     kind: SnapshotKind,
     label: Option<String>,
 ) -> Result<BuiltSnapshot> {
-    Ok(build_snapshot_report(vault, workspace, kind, label, &ScanPolicy::checkpoint())?.built)
+    Ok(build_snapshot_with_modes(
+        vault,
+        workspace,
+        kind,
+        label,
+        &ScanPolicy::checkpoint(),
+        &HashMap::new(),
+    )?
+    .built)
+}
+
+fn build_snapshot_with_modes(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    policy: &ScanPolicy,
+    mode_overrides: &HashMap<PathBuf, u32>,
+) -> Result<SnapshotBuildReport> {
+    build_snapshot_report_with_modes(vault, workspace, kind, label, policy, mode_overrides)
 }
 
 /// Build and store a snapshot with an explicit scan policy.
@@ -62,6 +109,17 @@ pub fn build_snapshot_report(
     label: Option<String>,
     policy: &ScanPolicy,
 ) -> Result<SnapshotBuildReport> {
+    build_snapshot_report_with_modes(vault, workspace, kind, label, policy, &HashMap::new())
+}
+
+fn build_snapshot_report_with_modes(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    policy: &ScanPolicy,
+    mode_overrides: &HashMap<PathBuf, u32>,
+) -> Result<SnapshotBuildReport> {
     ensure_free_space(vault.root())?;
     let cache_path = vault.root().join("cache");
     let mut cache = match StatCache::load(&cache_path) {
@@ -71,7 +129,15 @@ pub fn build_snapshot_report(
 
     let mut last_error = None;
     for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
-        match build_snapshot_attempt(vault, workspace, kind, label.clone(), policy, &mut cache) {
+        match build_snapshot_attempt(
+            vault,
+            workspace,
+            kind,
+            label.clone(),
+            policy,
+            &mut cache,
+            mode_overrides,
+        ) {
             Ok(report) => {
                 cache.save(&cache_path)?;
                 return Ok(report);
@@ -101,36 +167,43 @@ fn build_snapshot_attempt(
     label: Option<String>,
     policy: &ScanPolicy,
     cache: &mut StatCache,
+    mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<SnapshotBuildReport> {
     let scan = scan_workspace_report(workspace, policy)?;
     let mut root = Node::Directory {
         children: BTreeMap::new(),
         mode: 0o755,
     };
+    let mut captured: HashMap<PathBuf, ObjectId> = HashMap::new();
     for entry in &scan.entries {
         let (kind, id) = match entry.kind() {
             EntryKind::Directory => (EntryKind::Directory, ObjectId::from_bytes([0; 32])),
-            EntryKind::File | EntryKind::ExecutableFile => (
-                entry.kind(),
-                capture_file(vault, entry.absolute_path(), cache)?,
-            ),
+            EntryKind::File | EntryKind::ExecutableFile => {
+                let id = capture_file_for_checkpoint(vault, entry.absolute_path(), cache)?;
+                captured.insert(entry.relative_path().to_path_buf(), id);
+                (entry.kind(), id)
+            }
             EntryKind::Symlink => (
                 EntryKind::Symlink,
-                capture_symlink(vault, entry.absolute_path())?,
+                capture_symlink_for_checkpoint(vault, entry.absolute_path())?,
             ),
         };
+        let mode = mode_overrides
+            .get(entry.relative_path())
+            .copied()
+            .unwrap_or_else(|| entry.mode());
         insert_node(
             &mut root,
             &path_components(entry.relative_path())?,
             kind,
-            entry.mode(),
+            mode,
             id,
             entry.relative_path(),
         )?;
     }
 
     let after = scan_workspace_report(workspace, policy)?;
-    ensure_unchanged(&scan, &after)?;
+    ensure_unchanged(&scan, &after, &captured)?;
 
     let root_tree = write_tree(vault, &root)?;
     let snapshot = Snapshot {
@@ -266,7 +339,11 @@ fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
     vault.put_tree(&tree)
 }
 
-fn ensure_unchanged(before: &ScanReport, after: &ScanReport) -> Result<()> {
+fn ensure_unchanged(
+    before: &ScanReport,
+    after: &ScanReport,
+    captured: &HashMap<PathBuf, ObjectId>,
+) -> Result<()> {
     if before.entries.len() != after.entries.len()
         || before.skipped_large_files != after.skipped_large_files
     {
@@ -274,16 +351,51 @@ fn ensure_unchanged(before: &ScanReport, after: &ScanReport) -> Result<()> {
             path: first_difference(before, after),
         });
     }
+    let now = now_ms();
     for (left, right) in before.entries.iter().zip(&after.entries) {
         if left.relative_path() != right.relative_path()
             || left.kind() != right.kind()
             || left.mode() != right.mode()
             || left.fingerprint() != right.fingerprint()
-            || !symlink_targets_equal(left, right)
         {
             return Err(Error::WorkspaceChanged {
                 path: left.relative_path().to_path_buf(),
             });
+        }
+        match left.kind() {
+            EntryKind::Symlink => {
+                if left.symlink_target() != right.symlink_target() {
+                    return Err(Error::WorkspaceChanged {
+                        path: left.relative_path().to_path_buf(),
+                    });
+                }
+            }
+            EntryKind::File | EntryKind::ExecutableFile => {
+                // Metadata alone is not enough when the timestamps are inside
+                // the filesystem clock tick. Verify the captured bytes match.
+                if left.fingerprint().is_racy(now) || right.fingerprint().is_racy(now) {
+                    let expected = captured.get(left.relative_path()).ok_or_else(|| {
+                        Error::WorkspaceChanged {
+                            path: left.relative_path().to_path_buf(),
+                        }
+                    })?;
+                    let actual = match hash_file_nofollow(right.absolute_path()) {
+                        Ok(actual) => actual,
+                        Err(Error::NotRegularFile { .. }) => {
+                            return Err(Error::WorkspaceChanged {
+                                path: left.relative_path().to_path_buf(),
+                            });
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if actual != *expected {
+                        return Err(Error::WorkspaceChanged {
+                            path: left.relative_path().to_path_buf(),
+                        });
+                    }
+                }
+            }
+            EntryKind::Directory => {}
         }
     }
     Ok(())
@@ -301,20 +413,6 @@ fn first_difference(before: &ScanReport, after: &ScanReport) -> PathBuf {
         .or_else(|| after.entries.get(before.entries.len()))
         .map(|entry| entry.relative_path().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn symlink_targets_equal(left: &ScannedEntry, right: &ScannedEntry) -> bool {
-    if left.kind() != EntryKind::Symlink {
-        return true;
-    }
-    match (
-        fs::read_link(left.absolute_path()),
-        fs::read_link(right.absolute_path()),
-    ) {
-        (Ok(left), Ok(right)) => left == right,
-        (Err(_), Err(_)) => true,
-        _ => false,
-    }
 }
 
 fn path_components(path: &Path) -> Result<Vec<Vec<u8>>> {
@@ -382,7 +480,77 @@ mod tests {
         fs::write(workspace.join("b.txt"), b"b changed").expect("change b");
         let after = scan_workspace_report(&workspace, &policy).expect("second scan");
         assert!(matches!(
-            ensure_unchanged(&before, &after),
+            ensure_unchanged(&before, &after, &HashMap::new()),
+            Err(Error::WorkspaceChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn ensure_unchanged_verifies_racy_metadata_against_captured_bytes() {
+        use crate::vault::EntryKind;
+        use crate::vault::cache::FileFingerprint;
+        use crate::workspace::ScannedEntry;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("file.txt");
+        std::fs::write(&path, b"new content").expect("write file");
+        let fingerprint = FileFingerprint::new_for_test(11, i128::from(now_ms()) * 1_000_000, 0, 1);
+        let entry = ScannedEntry::new_for_test(
+            PathBuf::from("file.txt"),
+            path.clone(),
+            EntryKind::File,
+            0o644,
+            fingerprint,
+            None,
+        );
+        let report = ScanReport {
+            entries: vec![entry.clone()],
+            skipped_large_files: Vec::new(),
+        };
+        let mut captured = HashMap::new();
+        captured.insert(
+            PathBuf::from("file.txt"),
+            ObjectId::from_content(b"old content"),
+        );
+        assert!(matches!(
+            ensure_unchanged(&report, &report, &captured),
+            Err(Error::WorkspaceChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn ensure_unchanged_compares_scan_time_symlink_targets() {
+        use crate::vault::EntryKind;
+        use crate::vault::cache::FileFingerprint;
+        use crate::workspace::ScannedEntry;
+
+        let fingerprint = FileFingerprint::new_for_test(0, 0, 0, 1);
+        let left = ScannedEntry::new_for_test(
+            PathBuf::from("link"),
+            PathBuf::from("link"),
+            EntryKind::Symlink,
+            0o777,
+            fingerprint,
+            Some(PathBuf::from("a")),
+        );
+        let right = ScannedEntry::new_for_test(
+            PathBuf::from("link"),
+            PathBuf::from("link"),
+            EntryKind::Symlink,
+            0o777,
+            fingerprint,
+            Some(PathBuf::from("b")),
+        );
+        let before = ScanReport {
+            entries: vec![left],
+            skipped_large_files: Vec::new(),
+        };
+        let after = ScanReport {
+            entries: vec![right],
+            skipped_large_files: Vec::new(),
+        };
+        assert!(matches!(
+            ensure_unchanged(&before, &after, &HashMap::new()),
             Err(Error::WorkspaceChanged { .. })
         ));
     }

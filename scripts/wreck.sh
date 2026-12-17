@@ -20,13 +20,58 @@ trap cleanup EXIT
 REPO="$TMP/repo"
 FLASH_HOME_DIR="$TMP/flash-home"
 mkdir -p "$REPO" "$FLASH_HOME_DIR/bin"
-GIT=$(command -v git)
-git -C "$REPO" init -q -b main
-git -C "$REPO" config user.email wreck@example.com
-git -C "$REPO" config user.name FlashWreck
+
+real_path() {
+  if command -v readlink >/dev/null 2>&1 && readlink -f "$1" >/dev/null 2>&1; then
+    readlink -f "$1"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+resolve_real_git() {
+  local flash_real candidate candidate_real target_name dir path_list
+  flash_real=$(real_path "$FLASH_BIN")
+  if [ -n "${REAL_GIT:-}" ]; then
+    candidate_real=$(real_path "$REAL_GIT")
+    if [ ! -x "$REAL_GIT" ] || [ "$candidate_real" = "$flash_real" ] || [ "$(basename "$candidate_real")" = "flash" ]; then
+      echo "REAL_GIT is not a real Git binary: $REAL_GIT" >&2
+      return 1
+    fi
+    printf '%s\n' "$REAL_GIT"
+    return 0
+  fi
+  path_list=${PATH:-}
+  while IFS= read -r -d: dir || [ -n "$dir" ]; do
+    [ -n "$dir" ] || dir=.
+    candidate="$dir/git"
+    [ -x "$candidate" ] || continue
+    if [ "$candidate" = "$FLASH_HOME_DIR/bin/git" ]; then
+      continue
+    fi
+    candidate_real=$(real_path "$candidate")
+    target_name=$(basename "$candidate_real")
+    if [ "$candidate_real" = "$flash_real" ] || [ "$target_name" = "flash" ]; then
+      continue
+    fi
+    printf '%s\n' "$candidate"
+    return 0
+  done <<< "${path_list}:"
+  return 1
+}
+
+if ! GIT=$(resolve_real_git); then
+  echo "could not find real Git on PATH (excluding the Flash wrapper); set REAL_GIT" >&2
+  exit 2
+fi
+"$GIT" -C "$REPO" init -q -b main
+"$GIT" -C "$REPO" config user.email wreck@example.com
+"$GIT" -C "$REPO" config user.name FlashWreck
 printf 'committed\n' > "$REPO/tracked.txt"
-git -C "$REPO" add tracked.txt
-git -C "$REPO" commit -q -m initial
+"$GIT" -C "$REPO" add tracked.txt
+"$GIT" -C "$REPO" commit -q -m initial
 printf '%s' "$GIT" > "$FLASH_HOME_DIR/real-git"
 ln -s "$FLASH_BIN" "$FLASH_HOME_DIR/bin/git"
 

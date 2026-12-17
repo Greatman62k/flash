@@ -4,10 +4,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::project;
-
-pub fn render(exec: &Path, flash_home: &Path) -> String {
-    format!(
+pub fn render(exec: &Path, flash_home: &Path) -> Result<String> {
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -31,9 +29,9 @@ pub fn render(exec: &Path, flash_home: &Path) -> String {
 </dict>
 </plist>
 "#,
-        xml_escape(exec),
-        xml_escape(flash_home)
-    )
+        xml_escape(exec)?,
+        xml_escape(flash_home)?
+    ))
 }
 
 pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
@@ -41,11 +39,62 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    fs::write(&path, render(current_exe, flash_home))
-        .with_context(|| format!("write {}", path.display()))?;
+    let contents = render(current_exe, flash_home)?;
+    crate::project::write_private_atomic(&path, contents.as_bytes())?;
+    let _ = Command::new("launchctl")
+        .args(["unload", "-w"])
+        .arg(&path)
+        .output();
+    run_launchctl_load(&path)?;
+    let uid = current_uid()?;
+    let target = format!("gui/{uid}/com.flash.watcher");
+    let output = Command::new("launchctl")
+        .args(["kickstart", "-k", &target])
+        .output()
+        .context("run launchctl kickstart")?;
+    if !output.status.success() {
+        bail!(
+            "launchctl kickstart failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+pub fn check(flash_home: &Path) -> Result<()> {
+    let path = plist_path()?;
+    if !path.is_file() {
+        bail!(
+            "launchd agent is not installed at {}; run `flash setup`",
+            path.display()
+        );
+    }
+    match Command::new("launchctl")
+        .args(["list", "com.flash.watcher"])
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(_) => {
+            if crate::service::daemon_is_fresh(flash_home) {
+                Ok(())
+            } else {
+                bail!("launchd agent com.flash.watcher is not loaded; run `flash setup`")
+            }
+        }
+        Err(error) => {
+            if crate::service::daemon_is_fresh(flash_home) {
+                Ok(())
+            } else {
+                bail!("cannot check launchd agent com.flash.watcher: {error}; run `flash setup`")
+            }
+        }
+    }
+}
+
+fn run_launchctl_load(path: &Path) -> Result<()> {
     let output = Command::new("launchctl")
         .args(["load", "-w"])
-        .arg(&path)
+        .arg(path)
         .output()
         .context("run launchctl load")?;
     if !output.status.success() {
@@ -57,27 +106,34 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn check() -> Result<()> {
-    let path = plist_path()?;
-    if path.is_file() {
-        Ok(())
-    } else {
-        bail!(
-            "launchd agent is not installed at {}; run `flash setup`",
-            path.display()
-        )
+fn current_uid() -> Result<String> {
+    let output = Command::new("id").arg("-u").output().context("run id -u")?;
+    if !output.status.success() {
+        bail!("id -u failed: {}", String::from_utf8_lossy(&output.stderr));
     }
+    let text = String::from_utf8(output.stdout).context("id -u output is not UTF-8")?;
+    let uid = text.trim();
+    if uid.is_empty() || !uid.chars().all(|character| character.is_ascii_digit()) {
+        bail!("id -u returned an invalid uid: {uid}");
+    }
+    Ok(uid.to_string())
 }
 
 fn plist_path() -> Result<PathBuf> {
-    Ok(project::home_dir()?.join("Library/LaunchAgents/com.flash.watcher.plist"))
+    Ok(crate::service::user_home()?.join("Library/LaunchAgents/com.flash.watcher.plist"))
 }
 
-fn xml_escape(path: &Path) -> String {
-    path.to_string_lossy()
+fn xml_escape(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .context("path is not valid UTF-8; launchd plist files require UTF-8")?;
+    if text.contains(['\n', '\r', '\0']) {
+        bail!("path contains a newline or NUL byte; launchd plist files cannot represent it");
+    }
+    Ok(text
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+        .replace('\'', "&apos;"))
 }

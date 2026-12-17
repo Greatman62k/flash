@@ -15,8 +15,8 @@ pub fn run() -> u8 {
 
 fn run_off() -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
         let _ = output::line(format_args!(

@@ -1,15 +1,20 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::platform;
+use crate::types::ObjectId;
+#[cfg(not(unix))]
 use crate::vault::fs::write_atomic_path;
 use crate::vault::{EntryKind, ObjectKind, Vault};
 
 use super::SnapshotFile;
 
-static NEXT_SYMLINK_TEMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
     if target.as_os_str().is_empty() {
@@ -54,6 +59,14 @@ pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
     }
     if missing {
         fs::create_dir_all(&absolute).map_err(|error| io_error("create", target, error))?;
+        let metadata =
+            fs::symlink_metadata(&absolute).map_err(|error| io_error("stat", target, error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Error::InvalidTarget {
+                path: target.to_path_buf(),
+                reason: "target path is not a real directory",
+            });
+        }
         return Ok(absolute);
     }
 
@@ -104,22 +117,13 @@ fn lexical_absolute(target: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
-    let target = root.join(&file.path);
-    if let Some(parent) = file.path.parent() {
-        create_parent_dirs(root, parent)?;
-    }
     match file.kind {
-        EntryKind::Directory => create_directory(&target, &file.path),
-        EntryKind::File | EntryKind::ExecutableFile => {
-            let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
-            write_atomic_path(&target, &bytes)?;
-            set_mode(&target, file.mode)?;
-            Ok(())
-        }
+        EntryKind::Directory => create_directory(root, &file.path),
+        EntryKind::File | EntryKind::ExecutableFile => write_file_streaming(vault, root, file),
         EntryKind::Symlink => {
             let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
             let link_target = path_from_bytes(&bytes)?;
-            write_symlink_atomic(&target, &link_target)
+            write_symlink_atomic(root, &file.path, &link_target)
         }
     }
 }
@@ -138,14 +142,371 @@ pub(super) fn apply_directory_modes(root: &Path, entries: &[&SnapshotFile]) -> R
             .cmp(&left.path.components().count())
     });
     for directory in directories {
-        let target = root.join(&directory.path);
-        set_mode(&target, directory.mode)?;
+        set_mode(root, &directory.path, directory.mode)?;
     }
     Ok(())
 }
 
-fn create_directory(target: &Path, relative: &Path) -> Result<()> {
-    match fs::symlink_metadata(target) {
+pub(super) fn apply_final_directory_modes(
+    root: &Path,
+    entries: &[&SnapshotFile],
+    relaxed: &mut RelaxedModes,
+) -> Result<()> {
+    let snapshot_kinds: HashMap<PathBuf, EntryKind> = entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.kind))
+        .collect();
+    let mut targets: HashMap<PathBuf, u32> = HashMap::new();
+    for (path, mode) in &relaxed.original_modes {
+        match snapshot_kinds.get(path) {
+            Some(kind) if *kind != EntryKind::Directory => continue,
+            _ => {
+                targets.insert(path.clone(), *mode);
+            }
+        }
+    }
+    for entry in entries {
+        if entry.kind == EntryKind::Directory {
+            targets.insert(entry.path.clone(), entry.mode);
+        }
+    }
+    let mut ordered: Vec<(PathBuf, u32)> = targets.into_iter().collect();
+    ordered.sort_by(|left, right| {
+        right
+            .0
+            .components()
+            .count()
+            .cmp(&left.0.components().count())
+    });
+    for (relative, mode) in ordered {
+        if !relative.as_os_str().is_empty() && !snapshot_kinds.contains_key(&relative) {
+            let path = root.join(&relative);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("stat", &path, error)),
+            }
+        }
+        match set_mode(root, &relative, mode) {
+            Ok(()) => {}
+            Err(Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && !relative.as_os_str().is_empty() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    relaxed.disarm();
+    Ok(())
+}
+
+pub(super) fn remove_workspace_entry(root: &Path, relative: &Path, is_dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+
+        let root_fd = open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| io_error("open", root, error.into()))?;
+        let (parent, name) = split_parent(relative)?;
+        let parent_fd = match open_subdir(&root_fd, &parent, false) {
+            Ok(fd) => fd,
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let flags = if is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        match unlinkat(&parent_fd, &name, flags) {
+            Ok(()) => Ok(()),
+            Err(error) if error == rustix::io::Errno::NOENT => Ok(()),
+            Err(error) => Err(io_error("remove", &root.join(relative), error.into())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let path = root.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                fs::remove_dir(&path).map_err(|error| io_error("remove", &path, error))
+            }
+            Ok(_) => fs::remove_file(&path).map_err(|error| io_error("remove", &path, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error("stat", &path, error)),
+        }
+    }
+}
+
+pub(super) fn should_remove_extra(path: &Path, exact: bool, snapshot_has_git: bool) -> bool {
+    if is_git_objects(path) {
+        return false;
+    }
+    if is_git_path(path) {
+        if !snapshot_has_git {
+            return false;
+        }
+        return exact || is_documented_git_metadata(path);
+    }
+    exact
+}
+
+fn is_git_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(name)) if name == std::ffi::OsStr::new(".git")
+    )
+}
+
+fn is_git_objects(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new(".git"))
+        && matches!(components.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new("objects"))
+}
+
+fn is_documented_git_metadata(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return false;
+    };
+    if first != std::ffi::OsStr::new(".git") {
+        return false;
+    }
+    let Some(Component::Normal(second)) = components.next() else {
+        return false;
+    };
+    matches!(
+        second.to_str(),
+        Some(
+            "HEAD"
+                | "ORIG_HEAD"
+                | "FETCH_HEAD"
+                | "MERGE_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "REVERT_HEAD"
+                | "packed-refs"
+                | "index"
+                | "refs"
+        )
+    )
+}
+
+pub(super) struct RelaxedModes {
+    root: PathBuf,
+    pub(super) original_modes: HashMap<PathBuf, u32>,
+    restored: bool,
+}
+
+impl RelaxedModes {
+    pub(super) fn restore_all(&mut self) {
+        for (relative, mode) in &self.original_modes {
+            let _ = set_mode(&self.root, relative, *mode);
+        }
+        self.restored = true;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.restored = true;
+    }
+}
+
+impl Drop for RelaxedModes {
+    fn drop(&mut self) {
+        if !self.restored {
+            self.restore_all();
+        }
+    }
+}
+
+pub(super) fn relax_unreadable_directories(root: &Path) -> Result<RelaxedModes> {
+    let mut original_modes = HashMap::new();
+    #[cfg(unix)]
+    relax_walk(root, Path::new(""), &mut original_modes)?;
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(RelaxedModes {
+        root: root.to_path_buf(),
+        original_modes,
+        restored: false,
+    })
+}
+
+#[cfg(unix)]
+fn relax_walk(root: &Path, relative: &Path, modes: &mut HashMap<PathBuf, u32>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let metadata = fs::symlink_metadata(&path).map_err(|error| io_error("stat", &path, error))?;
+    if metadata.file_type().is_symlink() {
+        if relative.as_os_str().is_empty() {
+            return Err(Error::InvalidWorkspace {
+                path,
+                reason: "workspace root is a symlink",
+            });
+        }
+        return Ok(());
+    }
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        set_mode(root, relative, mode | 0o700)?;
+        modes.insert(relative.to_path_buf(), mode);
+    }
+    let entries = fs::read_dir(&path).map_err(|error| io_error("read directory", &path, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read directory entry", &path, error))?;
+        let name = entry.file_name();
+        let child_relative = relative.join(&name);
+        let child_metadata = fs::symlink_metadata(path.join(&name))
+            .map_err(|error| io_error("stat", &path.join(&name), error))?;
+        if child_metadata.file_type().is_dir() && !child_metadata.file_type().is_symlink() {
+            relax_walk(root, &child_relative, modes)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn split_parent(relative: &Path) -> Result<(PathBuf, OsString)> {
+    let name = relative
+        .file_name()
+        .ok_or_else(|| Error::InvalidWorkspace {
+            path: relative.to_path_buf(),
+            reason: "path has no file name",
+        })?
+        .to_os_string();
+    let parent = relative.parent().unwrap_or(Path::new("")).to_path_buf();
+    Ok((parent, name))
+}
+
+#[cfg(unix)]
+fn open_root(root: &Path) -> Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| io_error("open", root, error.into()))
+}
+
+#[cfg(unix)]
+fn open_subdir(
+    root_fd: &rustix::fd::OwnedFd,
+    relative: &Path,
+    create: bool,
+) -> Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+    let mut current = root_fd
+        .try_clone()
+        .map_err(|error| io_error("clone directory handle", Path::new("."), error))?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(Error::InvalidWorkspace {
+                path: relative.to_path_buf(),
+                reason: "parent path contains a non-normal component",
+            });
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(&current, name, flags, Mode::empty()) {
+            Ok(fd) => current = fd,
+            Err(error) if error == rustix::io::Errno::NOENT && create => {
+                match mkdirat(&current, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => {}
+                    Err(error) if error == rustix::io::Errno::EXIST => {}
+                    Err(error) => {
+                        return Err(io_error("create", relative, error.into()));
+                    }
+                }
+                current = openat(&current, name, flags, Mode::empty()).map_err(|error| {
+                    if error == rustix::io::Errno::LOOP {
+                        Error::InvalidWorkspace {
+                            path: relative.to_path_buf(),
+                            reason: "refusing to follow a symlink",
+                        }
+                    } else {
+                        io_error("open", relative, error.into())
+                    }
+                })?;
+            }
+            Err(error) if error == rustix::io::Errno::LOOP => {
+                return Err(Error::InvalidWorkspace {
+                    path: relative.to_path_buf(),
+                    reason: "refusing to follow a symlink",
+                });
+            }
+            Err(error) => return Err(io_error("open", relative, error.into())),
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn next_temp_name() -> OsString {
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    OsString::from(format!(
+        ".flash-restore-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
+}
+
+#[cfg(unix)]
+fn create_directory(root: &Path, relative: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+    let root_fd = open_root(root)?;
+    let (parent, name) = split_parent(relative)?;
+    let parent_fd = open_subdir(&root_fd, &parent, true)?;
+    match mkdirat(&parent_fd, &name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => Ok(()),
+        Err(error) if error == rustix::io::Errno::EXIST => {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            match openat(&parent_fd, &name, flags, Mode::empty()) {
+                Ok(_) => Ok(()),
+                Err(error) if error == rustix::io::Errno::LOOP => Err(Error::InvalidWorkspace {
+                    path: relative.to_path_buf(),
+                    reason: "refusing to replace a symlink with a directory",
+                }),
+                Err(error) if error == rustix::io::Errno::NOTDIR => Err(Error::InvalidWorkspace {
+                    path: relative.to_path_buf(),
+                    reason: "a file is in the way of a directory",
+                }),
+                Err(error) => Err(io_error("open", relative, error.into())),
+            }
+        }
+        Err(error) if error == rustix::io::Errno::NOTDIR || error == rustix::io::Errno::LOOP => {
+            Err(Error::InvalidWorkspace {
+                path: relative.to_path_buf(),
+                reason: "a file is in the way of a directory",
+            })
+        }
+        Err(error) => Err(io_error("create", relative, error.into())),
+    }
+}
+
+#[cfg(not(unix))]
+fn create_directory(root: &Path, relative: &Path) -> Result<()> {
+    let target = root.join(relative);
+    match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidWorkspace {
             path: relative.to_path_buf(),
             reason: "refusing to replace a symlink with a directory",
@@ -156,115 +517,177 @@ fn create_directory(target: &Path, relative: &Path) -> Result<()> {
             reason: "a file is in the way of a directory",
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(target).map_err(|error| io_error("create", target, error))
+            fs::create_dir(&target).map_err(|error| io_error("create", &target, error))
         }
-        Err(error) => Err(io_error("stat", target, error)),
+        Err(error) => Err(io_error("stat", &target, error)),
     }
-}
-
-fn create_parent_dirs(root: &Path, relative: &Path) -> Result<()> {
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err(Error::InvalidWorkspace {
-                path: root.join(relative),
-                reason: "parent path contains a non-normal component",
-            });
-        };
-        current.push(name);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::InvalidWorkspace {
-                    path: current,
-                    reason: "refusing to follow a symlink",
-                });
-            }
-            Ok(_) => {
-                return Err(Error::InvalidWorkspace {
-                    path: current,
-                    reason: "parent is not a directory",
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|error| io_error("create", &current, error))?;
-            }
-            Err(error) => return Err(io_error("stat", &current, error)),
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn remove_workspace_entry(root: &Path, relative: &Path) -> Result<()> {
-    if let Some(parent) = relative.parent() {
-        create_parent_dirs(root, parent)?;
-    }
-    let path = root.join(relative);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            fs::remove_dir(&path).map_err(|error| io_error("remove", &path, error))
-        }
-        Ok(_) => fs::remove_file(&path).map_err(|error| io_error("remove", &path, error)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_error("stat", &path, error)),
-    }
-}
-
-pub(super) fn should_remove_extra(path: &Path, exact: bool) -> bool {
-    if is_git_objects(path) {
-        return false;
-    }
-    exact || is_git_metadata(path)
-}
-
-fn is_git_objects(path: &Path) -> bool {
-    let mut components = path.components();
-    matches!(components.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new(".git"))
-        && matches!(components.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new("objects"))
-}
-
-fn is_git_metadata(path: &Path) -> bool {
-    let mut components = path.components();
-    matches!(components.next(), Some(Component::Normal(name)) if name == std::ffi::OsStr::new(".git"))
-        && !is_git_objects(path)
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
 
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|error| io_error("set permissions on", path, error))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_symlink_atomic(target: &Path, link_target: &Path) -> Result<()> {
-    let parent = target.parent().ok_or(Error::InvalidTarget {
-        path: target.to_path_buf(),
-        reason: "target has no parent",
+    let root_fd = open_root(root)?;
+    let (parent, name) = split_parent(&file.path)?;
+    let parent_fd = open_subdir(&root_fd, &parent, true)?;
+    let temp_name = next_temp_name();
+    let temp_fd = openat(
+        &parent_fd,
+        &temp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|error| {
+        io_error(
+            "create temporary file",
+            &root.join(&file.path),
+            error.into(),
+        )
     })?;
-    let sequence = NEXT_SYMLINK_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".flash-link-{}-{sequence}", std::process::id()));
-    std::os::unix::fs::symlink(link_target, &temp)
-        .map_err(|error| io_error("create symlink", &temp, error))?;
-    if let Err(error) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(io_error("rename symlink", target, error));
+    let mut temp_file = fs::File::from(temp_fd);
+    let object_path = vault.object_path(ObjectKind::Blob, file.id);
+
+    let result = (|| -> Result<()> {
+        let mut source =
+            fs::File::open(&object_path).map_err(|error| io_error("open", &object_path, error))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|error| io_error("read", &object_path, error))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            temp_file
+                .write_all(&buffer[..read])
+                .map_err(|error| io_error("write", &root.join(&file.path), error))?;
+        }
+        let actual = ObjectId::from_bytes(*hasher.finalize().as_bytes());
+        if actual != file.id {
+            return Err(Error::CorruptObject {
+                path: object_path,
+                expected: file.id,
+                actual,
+            });
+        }
+        fchmod(&temp_file, Mode::from_raw_mode(file.mode)).map_err(|error| {
+            io_error("set permissions on", &root.join(&file.path), error.into())
+        })?;
+        platform::sync_file(&temp_file)
+            .map_err(|error| io_error("sync", &root.join(&file.path), error))?;
+        drop(temp_file);
+        renameat(&parent_fd, &temp_name, &parent_fd, &name)
+            .map_err(|error| io_error("rename", &root.join(&file.path), error.into()))?;
+        platform::sync_dir(&root.join(&parent))
+            .map_err(|error| io_error("sync directory", &root.join(&parent), error))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
     }
-    platform::sync_dir(parent).map_err(|error| io_error("sync directory", parent, error))
+    result
 }
 
 #[cfg(not(unix))]
-fn write_symlink_atomic(target: &Path, _link_target: &Path) -> Result<()> {
+fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
+    let target = root.join(&file.path);
+    if let Some(parent) = file.path.parent() {
+        fs::create_dir_all(root.join(parent))
+            .map_err(|error| io_error("create", &target, error))?;
+    }
+    let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
+    write_atomic_path(&target, &bytes)?;
+    set_mode(root, &file.path, file.mode)
+}
+
+#[cfg(unix)]
+fn write_symlink_atomic(root: &Path, relative: &Path, link_target: &Path) -> Result<()> {
+    use rustix::fs::{AtFlags, renameat, symlinkat, unlinkat};
+
+    let root_fd = open_root(root)?;
+    let (parent, name) = split_parent(relative)?;
+    let parent_fd = open_subdir(&root_fd, &parent, true)?;
+    let temp_name = next_temp_name();
+    let target_path = root.join(relative);
+    symlinkat(link_target, &parent_fd, &temp_name)
+        .map_err(|error| io_error("create symlink", &target_path, error.into()))?;
+    if let Err(error) = renameat(&parent_fd, &temp_name, &parent_fd, &name) {
+        let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
+        return Err(io_error("rename symlink", &target_path, error.into()));
+    }
+    platform::sync_dir(&root.join(&parent))
+        .map_err(|error| io_error("sync directory", &root.join(&parent), error))
+}
+
+#[cfg(not(unix))]
+fn write_symlink_atomic(root: &Path, relative: &Path, _link_target: &Path) -> Result<()> {
     Err(Error::InvalidTarget {
-        path: target.to_path_buf(),
+        path: root.join(relative),
         reason: "symlink restore is not supported on this platform",
     })
+}
+
+#[cfg(unix)]
+fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, chmodat, fchmod, open, openat, statat};
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if relative.as_os_str().is_empty() {
+        match open(root, flags, Mode::empty()) {
+            Ok(fd) => {
+                return fchmod(&fd, Mode::from_raw_mode(mode))
+                    .map_err(|error| io_error("set permissions on", root, error.into()));
+            }
+            Err(error) if error == rustix::io::Errno::ACCESS => {
+                let metadata =
+                    fs::symlink_metadata(root).map_err(|error| io_error("stat", root, error))?;
+                if metadata.file_type().is_symlink() {
+                    return Err(Error::InvalidWorkspace {
+                        path: root.to_path_buf(),
+                        reason: "refusing to change permissions through a symlink",
+                    });
+                }
+                return chmodat(CWD, root, Mode::from_raw_mode(mode), AtFlags::empty())
+                    .map_err(|error| io_error("set permissions on", root, error.into()));
+            }
+            Err(error) => {
+                return Err(io_error("open", root, error.into()));
+            }
+        }
+    }
+    let root_fd = open_root(root)?;
+    let (parent, name) = split_parent(relative)?;
+    let parent_fd = open_subdir(&root_fd, &parent, false)?;
+    let target = root.join(relative);
+    match openat(&parent_fd, &name, flags, Mode::empty()) {
+        Ok(fd) => fchmod(&fd, Mode::from_raw_mode(mode))
+            .map_err(|error| io_error("set permissions on", &target, error.into())),
+        Err(error) if error == rustix::io::Errno::ACCESS => {
+            let stat = statat(&parent_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| io_error("stat", &target, error.into()))?;
+            if FileType::from_raw_mode(stat.st_mode).is_symlink() {
+                return Err(Error::InvalidWorkspace {
+                    path: target,
+                    reason: "refusing to change permissions through a symlink",
+                });
+            }
+            chmodat(
+                &parent_fd,
+                &name,
+                Mode::from_raw_mode(mode),
+                AtFlags::empty(),
+            )
+            .map_err(|error| io_error("set permissions on", &target, error.into()))
+        }
+        Err(error) => Err(io_error("open", &target, error.into())),
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_root: &Path, _relative: &Path, _mode: u32) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]

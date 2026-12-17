@@ -9,12 +9,12 @@ in between, so you can get the work back.
 - **Works with any agent, editor or script.** The watcher reads the disk, not your editor.
 - **Covers what Git doesn't.** Uncommitted, untracked and ignored files, including `.env`.
 - **Fails safe.** If Flash cannot save a checkpoint, the risky command does not run.
-- **Stays out of the way.** Safe Git commands pass straight through (5.0 ms in the benchmark; 10.2 ms median in the real VM test).
+- **Stays out of the way.** Safe Git commands pass straight through (5.0 ms on tmpfs; 10.2 ms median on the ext4 VM, above the 10 ms target).
 - **Local only.** No cloud, no account, no AI in the protection path.
 
 ## Quick start
 
-You need Linux or macOS, Git, and Rust 1.85 or newer.
+You need Linux or macOS, Git, and Rust 1.91 or newer.
 
 ```sh
 cargo install --locked --git https://github.com/Greatman62k/flash.git
@@ -79,7 +79,8 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 
 | Measure | Target | Result |
 |---|---:|---:|
-| Overhead on safe commands | < 10 ms | 5.0 ms |
+| Overhead on safe commands (tmpfs benchmark) | < 10 ms | 5.0 ms |
+| Overhead on safe commands (ext4 VM) | < 10 ms | 10.2 ms, **missed** |
 | Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 935.8 ms, **missed** |
 | Change saved after last write | < 1 s | 999.3 ms |
 | Idle CPU / memory | ~0% / < 100 MB | 0.0% / 3.7 MiB |
@@ -89,7 +90,7 @@ Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md): 10,0
 ## Limits
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
-- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper. Set `BASH_ENV` to `~/.local/share/flash/env.sh` in the parent environment or use zsh.
+- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. Or use zsh.
 - `rm` and scripts are covered by the timeline only: you get the last saved version.
 - A change made and destroyed before it is saved is lost.
 - The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
@@ -100,6 +101,7 @@ Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md): 10,0
 - Unknown or external `git-*` helpers are checkpointed before running. To run one without the guard,
   call the real Git binary directly or turn protection off with `flash off`.
 - Force push is not guarded. Flash protects the local workspace, not remote history.
+- The guard is not a complete parser of every Git command or option; anything it cannot classify is checkpointed or blocked, and unguarded filesystem changes are covered by the timeline. Recognized output-writing options (`archive -o`, `diff/log/show --output`, `bundle create`, `format-patch`) are guarded, and worktree removal through a shell alias fails closed.
 - `restore --to` refuses a symlinked target or a symlinked parent component. Top-level system symlinks
   such as `/var` and `/tmp` on macOS are allowed.
 - Restore preserves Unix permission bits for files and non-root directories. Ownership, ACLs, and macOS

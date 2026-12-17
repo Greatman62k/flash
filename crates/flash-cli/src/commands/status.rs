@@ -32,7 +32,11 @@ fn run_status() -> Result<Option<bool>> {
         return Ok(if printed { Some(false) } else { None });
     }
     let vault = Vault::open(&vault_root)?;
-    let status = project_status(&vault, current_ms(), 5_000)?;
+    let mut status = project_status(&vault, current_ms(), 5_000)?;
+    if project::is_disabled(&vault_root) {
+        status.protected = false;
+        status.reason = Some("protection is off; run `flash on` to re-enable it".to_string());
+    }
     if !print_status(&status)? {
         return Ok(None);
     }
@@ -86,6 +90,21 @@ fn print_status(status: &ProjectStatus) -> Result<bool> {
     }
     if let Some(save_error) = &status.save_error
         && !printer.line(format_args!("  last save error: {save_error}"))?
+    {
+        return Ok(false);
+    }
+    if let Some(error) = &status.watch_error
+        && !printer.line(format_args!("  watch limit: {error}"))?
+    {
+        return Ok(false);
+    }
+    if let Some(error) = &status.tracked_files_error
+        && !printer.line(format_args!("  tracked files error: {error}"))?
+    {
+        return Ok(false);
+    }
+    if let Some(error) = &status.status_error
+        && !printer.line(format_args!("  watcher status error: {error}"))?
     {
         return Ok(false);
     }

@@ -26,6 +26,8 @@ fn s11_status_never_says_protected_without_a_fresh_watcher() {
         updated_ms: 10_000,
         last_check_ms: 10_000,
         last_snapshot_ms: Some(10_000),
+        last_capture_ms: Some(10_000),
+        last_reconcile_ms: Some(10_000),
         ..WatcherStatus::default()
     };
     fresh.write(vault.root()).expect("write fresh status");
@@ -125,10 +127,17 @@ fn pending_changes_expose_capture_lag_and_last_check_age() {
     };
     status.write(vault.root()).expect("write status");
     let project = project_status(&vault, 10_000, 5_000).expect("status");
-    assert!(project.protected, "{project:?}");
+    assert!(!project.protected, "{project:?}");
     assert!(project.pending);
     assert_eq!(project.last_check_age_ms, 1_000);
     assert_eq!(project.capture_lag_ms, Some(1_500));
+    assert!(
+        project
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("behind")),
+        "{project:?}"
+    );
 }
 
 #[test]
@@ -159,6 +168,89 @@ fn degraded_async_error_is_not_protected_and_exposes_the_error() {
             .is_some_and(|reason| reason.contains("degraded and reconciling")),
         "{project:?}"
     );
+}
+
+#[test]
+fn fresh_status_without_completed_reconciliation_is_not_protected() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let status = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 10_000,
+        last_snapshot_ms: Some(10_000),
+        ..WatcherStatus::default()
+    };
+    status.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert!(!project.protected, "{project:?}");
+    assert!(
+        project
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not completed a reconciliation")),
+        "{project:?}"
+    );
+}
+
+#[test]
+fn tracked_files_and_status_write_errors_are_not_protected() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let base = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 10_000,
+        last_capture_ms: Some(10_000),
+        last_reconcile_ms: Some(10_000),
+        last_reconcile_started_ms: Some(9_900),
+        ..WatcherStatus::default()
+    };
+    let tracked = WatcherStatus {
+        tracked_files_error: Some("git ls-files failed".to_string()),
+        ..base.clone()
+    };
+    tracked.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert!(!project.protected, "{project:?}");
+    assert_eq!(
+        project.tracked_files_error.as_deref(),
+        Some("git ls-files failed")
+    );
+
+    let status = WatcherStatus {
+        status_error: Some("cannot write watcher status".to_string()),
+        ..base
+    };
+    status.write(vault.root()).expect("write status");
+    let project = project_status(&vault, 10_000, 5_000).expect("status");
+    assert!(!project.protected, "{project:?}");
+    assert_eq!(
+        project.status_error.as_deref(),
+        Some("cannot write watcher status")
+    );
+}
+
+#[test]
+fn reconciliation_started_and_error_fields_roundtrip() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let status = WatcherStatus {
+        pid: 9,
+        updated_ms: 100,
+        last_check_ms: 99,
+        last_capture_ms: Some(99),
+        last_reconcile_ms: Some(99),
+        last_reconcile_started_ms: Some(90),
+        tracked_files_error: Some("tracked error".to_string()),
+        status_error: Some("status error".to_string()),
+        ..WatcherStatus::default()
+    };
+    status.write(vault.root()).expect("write status");
+    let decoded = WatcherStatus::read(vault.root())
+        .expect("read status")
+        .expect("status exists");
+    assert_eq!(decoded, status);
 }
 
 #[test]

@@ -26,6 +26,10 @@ pub struct PathHistoryEntry {
 }
 
 /// Return snapshots from HEAD back to the first snapshot.
+///
+/// A missing parent after the first snapshot ends the walk. This is the normal
+/// result of garbage collection truncating old history; it is not distinguished
+/// from an accidentally missing parent snapshot object.
 pub fn history(vault: &Vault) -> Result<Vec<HistoryEntry>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -71,18 +75,28 @@ pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
 pub fn history_for_path(vault: &Vault, path: &Path) -> Result<Vec<PathHistoryEntry>> {
     let filter = PathFilter::new(&[path.to_path_buf()])?;
     let snapshots = history(vault)?;
-    let mut maps = Vec::with_capacity(snapshots.len());
-    for entry in &snapshots {
-        maps.push(snapshot_files(vault, entry.snapshot.root, &filter)?);
-    }
-
     let mut out = Vec::new();
+    let mut current: Option<BTreeMap<PathBuf, (EntryKind, ObjectId)>> = None;
+
+    // Keep only the current and immediately older snapshot maps in memory.
     for (index, entry) in snapshots.iter().enumerate() {
-        let current = &maps[index];
-        let older = maps.get(index + 1);
+        let current_map = match current.take() {
+            Some(map) => map,
+            None => snapshot_files(vault, entry.snapshot.root, &filter)?,
+        };
+        let older = if index + 1 < snapshots.len() {
+            Some(snapshot_files(
+                vault,
+                snapshots[index + 1].snapshot.root,
+                &filter,
+            )?)
+        } else {
+            None
+        };
+
         let mut changes = Vec::new();
-        for (path, (kind, blob)) in current {
-            let older_value = older.and_then(|map| map.get(path));
+        for (path, (kind, blob)) in &current_map {
+            let older_value = older.as_ref().and_then(|map| map.get(path));
             if older_value != Some(&(*kind, *blob)) {
                 changes.push(PathHistoryEntry {
                     snapshot_id: entry.id,
@@ -93,9 +107,9 @@ pub fn history_for_path(vault: &Vault, path: &Path) -> Result<Vec<PathHistoryEnt
                 });
             }
         }
-        if let Some(older) = older {
-            for path in older.keys() {
-                if !current.contains_key(path) {
+        if let Some(older_map) = &older {
+            for path in older_map.keys() {
+                if !current_map.contains_key(path) {
                     changes.push(PathHistoryEntry {
                         snapshot_id: entry.id,
                         snapshot: entry.snapshot.clone(),
@@ -108,6 +122,7 @@ pub fn history_for_path(vault: &Vault, path: &Path) -> Result<Vec<PathHistoryEnt
         }
         changes.sort_by(|left, right| left.path.cmp(&right.path));
         out.extend(changes);
+        current = older;
     }
     Ok(out)
 }

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 
 use crate::output;
 use crate::project;
-use crate::setup::{SetupPaths, setup_machine};
+use crate::setup::{SetupPaths, home_dir, setup_machine, shell_files_for};
 
 pub fn run() -> u8 {
     match run_setup() {
@@ -18,17 +18,12 @@ fn run_setup() -> Result<()> {
     let flash_home = project::flash_home()?;
     let real_git = project::find_real_git(&flash_home)?;
     let current_exe = std::env::current_exe().context("find current executable")?;
-    let home = project::home_dir()?;
+    let home = home_dir()?;
     let paths = SetupPaths {
         flash_home,
         real_git,
         current_exe,
-        shell_files: vec![
-            home.join(".profile"),
-            home.join(".bashrc"),
-            home.join(".zshrc"),
-            home.join(".zshenv"),
-        ],
+        shell_files: shell_files_for(&home),
     };
     setup_machine(&paths)?;
     if let Err(error) = crate::service::install(&paths.flash_home, &paths.current_exe) {

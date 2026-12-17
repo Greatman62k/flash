@@ -121,6 +121,14 @@ pub enum Error {
         pre_restore_snapshot: ObjectId,
         reason: String,
     },
+
+    #[error(
+        "workspace path {path} is a {kind}, which Flash does not support; remove it or move it outside the workspace and retry"
+    )]
+    UnsupportedFileType { path: PathBuf, kind: &'static str },
+
+    #[error("Git lock file {path} did not clear; finish or remove the Git operation and retry")]
+    GitLocked { path: PathBuf },
 }
 
 /// Engine result type.

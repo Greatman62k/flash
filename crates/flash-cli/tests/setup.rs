@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -17,18 +18,35 @@ use flash_engine::watch::WatcherStatus;
 use tempfile::tempdir;
 
 fn find_git() -> PathBuf {
+    let current = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
     let path = std::env::var_os("PATH").expect("PATH is set");
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
+        if !candidate.is_file() {
+            continue;
         }
+        if let Some(current) = &current
+            && fs::canonicalize(&candidate).ok().as_ref() == Some(current)
+        {
+            continue;
+        }
+        if let Ok(target) = fs::read_link(&candidate)
+            && target.file_stem() == Some(OsStr::new("flash"))
+        {
+            continue;
+        }
+        return candidate;
     }
-    panic!("git not found on PATH");
+    panic!("real git not found on PATH");
 }
 
 fn git(dir: &Path, args: &[&str]) {
+    let flash_home = dir
+        .parent()
+        .map(|parent| parent.join("flash-home"))
+        .unwrap_or_else(|| dir.join(".flash-home"));
     let output = Command::new(find_git())
+        .env("FLASH_HOME", flash_home)
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -50,12 +68,17 @@ fn init_repo(dir: &Path) {
 }
 
 fn shell_files(home: &Path) -> Vec<PathBuf> {
-    vec![
-        home.join(".profile"),
-        home.join(".bashrc"),
-        home.join(".zshrc"),
-        home.join(".zshenv"),
-    ]
+    flash_cli::setup::shell_files_for(home)
+}
+
+fn write_executable(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, contents).expect("write executable");
+    let mut permissions = fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod executable");
 }
 
 fn setup_machine_for(temp: &tempfile::TempDir) -> (PathBuf, SetupPaths) {
@@ -217,6 +240,264 @@ fn doctor_reports_setup_problems() {
     };
     let report = doctor_machine(&paths, Some(&OsString::from("/usr/bin")));
     assert!(!report.problems.is_empty());
+}
+
+#[test]
+fn doctor_checks_effective_git_path_order() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, paths) = setup_machine_for(&temp);
+    let fake_bin = temp.path().join("fake-bin");
+    write_executable(&fake_bin.join("git"), b"#!/bin/sh\nexit 0\n");
+    let real_git_dir = paths.real_git.parent().expect("real git parent");
+    let path_env = |first: &Path| {
+        std::env::join_paths([
+            first,
+            flash_home.join("bin").as_path(),
+            fake_bin.as_path(),
+            real_git_dir,
+        ])
+        .expect("join PATH")
+    };
+
+    let wrapper_first = path_env(&flash_home.join("bin"));
+    let report = doctor_machine(&paths, Some(wrapper_first.as_os_str()));
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+
+    let fake_first = path_env(&fake_bin);
+    let report = doctor_machine(&paths, Some(fake_first.as_os_str()));
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("effective git") || problem.contains("wrapper")),
+        "{:?}",
+        report.problems
+    );
+}
+
+#[test]
+fn doctor_validates_wrapper_target_and_real_git() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, paths) = setup_machine_for(&temp);
+    let wrapper = flash_home.join("bin/git");
+    let real_git_file = flash_home.join("real-git");
+
+    fs::write(&real_git_file, b"git").expect("write relative real git");
+    let report = doctor_machine(&paths, None);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("not absolute")),
+        "{:?}",
+        report.problems
+    );
+
+    let non_executable = temp.path().join("nonexec-git");
+    fs::write(&non_executable, b"#!/bin/sh\nexit 0\n").expect("write non-executable");
+    let mut permissions = fs::metadata(&non_executable)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&non_executable, permissions).expect("chmod non-executable");
+    fs::write(&real_git_file, non_executable.as_os_str().as_bytes()).expect("write nonexec path");
+    let report = doctor_machine(&paths, None);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("not executable")),
+        "{:?}",
+        report.problems
+    );
+
+    fs::write(&real_git_file, wrapper.as_os_str().as_bytes()).expect("write wrapper path");
+    let report = doctor_machine(&paths, None);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("Flash wrapper")),
+        "{:?}",
+        report.problems
+    );
+
+    fs::remove_file(&wrapper).expect("remove wrapper");
+    std::os::unix::fs::symlink(temp.path().join("missing-flash"), &wrapper)
+        .expect("create broken wrapper");
+    let report = doctor_machine(&paths, None);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("wrapper")),
+        "{:?}",
+        report.problems
+    );
+}
+
+#[test]
+fn setup_exports_flash_home_and_updates_shell_hook() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, paths) = setup_machine_for(&temp);
+    let env_path = flash_home.join("env.sh");
+    let env_contents = fs::read(&env_path).expect("read env.sh");
+    assert!(
+        env_contents
+            .windows(b"export FLASH_HOME=".len())
+            .any(|window| window == b"export FLASH_HOME="),
+        "{}",
+        String::from_utf8_lossy(&env_contents)
+    );
+    let env_text = String::from_utf8_lossy(&env_contents);
+    assert!(
+        env_text.contains(&format!("'{}'", flash_home.display())),
+        "{env_text}"
+    );
+
+    let bashrc = paths
+        .shell_files
+        .iter()
+        .find(|path| path.ends_with(".bashrc"))
+        .expect("bashrc");
+    let content = fs::read_to_string(bashrc).expect("read bashrc");
+    assert!(
+        content.contains(&format!(". '{}'", env_path.display())),
+        "{content}"
+    );
+    assert!(
+        content.contains(&format!("export BASH_ENV='{}'", env_path.display())),
+        "{content}"
+    );
+
+    let second_home = temp.path().join("second-flash-home");
+    let second_paths = SetupPaths {
+        flash_home: second_home.clone(),
+        real_git: paths.real_git.clone(),
+        current_exe: paths.current_exe.clone(),
+        shell_files: paths.shell_files.clone(),
+    };
+    setup_machine(&second_paths).expect("setup second home");
+    let content = fs::read_to_string(bashrc).expect("read updated bashrc");
+    let second_env = second_home.join("env.sh");
+    assert_eq!(content.matches("# >>> flash >>>").count(), 1);
+    assert!(
+        content.contains(&format!(". '{}'", second_env.display())),
+        "{content}"
+    );
+    assert!(
+        !content.contains(&format!(". '{}'", env_path.display())),
+        "{content}"
+    );
+
+    let path_env = std::env::join_paths([
+        second_home.join("bin").as_path(),
+        second_paths.real_git.parent().expect("real git parent"),
+    ])
+    .expect("join PATH");
+    let report = doctor_machine(&second_paths, Some(path_env.as_os_str()));
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+#[test]
+fn setup_supports_bash_profile_and_bash_login() {
+    for login_file in [".bash_profile", ".bash_login"] {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).expect("create home");
+        fs::write(home.join(login_file), b"# user login file\n").expect("write login file");
+        let flash_home = temp.path().join("flash-home");
+        let paths = SetupPaths {
+            flash_home: flash_home.clone(),
+            real_git: find_git(),
+            current_exe: PathBuf::from(env!("CARGO_BIN_EXE_flash")),
+            shell_files: flash_cli::setup::shell_files_for(&home),
+        };
+        setup_machine(&paths).expect("setup machine");
+        let content = fs::read_to_string(home.join(login_file)).expect("read login file");
+        assert!(
+            content.contains("# >>> flash >>>"),
+            "{login_file}: {content}"
+        );
+        assert!(
+            content.contains(&format!(". '{}'", flash_home.join("env.sh").display())),
+            "{login_file}: {content}"
+        );
+        assert!(
+            !home.join(".profile").exists(),
+            "setup must not create .profile when {login_file} exists"
+        );
+    }
+}
+
+#[test]
+fn setup_preserves_non_utf8_shell_content_and_paths() {
+    let temp = tempdir().expect("temp dir");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("create home");
+    let bashrc = home.join(".bashrc");
+    fs::write(&bashrc, b"# non-utf8 \xff comment\n").expect("write non-utf8 shell file");
+    let flash_home = temp
+        .path()
+        .join(OsString::from_vec(b"flash-\xff-home".to_vec()));
+    let paths = SetupPaths {
+        flash_home: flash_home.clone(),
+        real_git: find_git(),
+        current_exe: PathBuf::from(env!("CARGO_BIN_EXE_flash")),
+        shell_files: flash_cli::setup::shell_files_for(&home),
+    };
+    setup_machine(&paths).expect("setup with non-utf8 paths");
+
+    let env_contents = fs::read(flash_home.join("env.sh")).expect("read env.sh");
+    let expected_path = flash_home.join("bin");
+    assert!(
+        env_contents
+            .windows(expected_path.as_os_str().as_bytes().len())
+            .any(|window| window == expected_path.as_os_str().as_bytes()),
+        "env.sh lost raw path bytes"
+    );
+    let shell_contents = fs::read(&bashrc).expect("read bashrc");
+    assert!(shell_contents.starts_with(b"# non-utf8 \xff comment\n"));
+    assert!(
+        shell_contents
+            .windows(b"# >>> flash >>>".len())
+            .any(|window| window == b"# >>> flash >>>")
+    );
+    assert!(
+        !shell_contents.contains(&0xef),
+        "replacement character written"
+    );
+
+    let path_env = std::env::join_paths([
+        flash_home.join("bin").as_path(),
+        paths.real_git.parent().expect("real git parent"),
+    ])
+    .expect("join PATH");
+    let report = doctor_machine(&paths, Some(path_env.as_os_str()));
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+#[test]
+fn doctor_reports_outdated_shell_hook_content() {
+    let temp = tempdir().expect("temp dir");
+    let (_flash_home, paths) = setup_machine_for(&temp);
+    let bashrc = paths
+        .shell_files
+        .iter()
+        .find(|path| path.ends_with(".bashrc"))
+        .expect("bashrc");
+    let content = fs::read_to_string(bashrc).expect("read bashrc");
+    let stale = content.replace("export BASH_ENV=", "export OLD_BASH_ENV=");
+    fs::write(bashrc, stale).expect("write stale hook");
+    let report = doctor_machine(&paths, None);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("outdated Flash hook")),
+        "{:?}",
+        report.problems
+    );
 }
 
 struct DaemonGuard(std::process::Child);

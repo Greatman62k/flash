@@ -100,19 +100,19 @@ itself, so a dead daemon cannot weaken it.
     ├── scripts/                        # wreck.sh, bench.sh, demo.sh
     └── crates/
         ├── flash-engine/src/           # no knowledge of CLI or Git wrapper
-        │   ├── lib.rs  types.rs  error.rs  policy.rs
-        │   ├── vault/     objects.rs  tree.rs  refs.rs  cache.rs  gc.rs
-        │   ├── workspace/ scan.rs  capture.rs  apply.rs
-        │   ├── watch.rs  checkpoint.rs  history.rs  restore.rs  status.rs
+        │   ├── lib.rs  types.rs  error.rs  platform.rs
+        │   ├── vault/     objects.rs  tree.rs  snapshot.rs  cache.rs  gc.rs  fs.rs  mod.rs
+        │   ├── workspace/ scan.rs  capture.rs  mod.rs
+        │   ├── watch.rs  watch/  checkpoint.rs  history.rs  restore.rs  restore/  status.rs
         │   └── ../tests/
         └── flash-cli/src/
-            ├── main.rs                 # picks the role from argv[0]
+            ├── main.rs  lib.rs  project.rs  setup.rs  output.rs  time.rs
             ├── commands/               # one file per command
-            ├── guard/     classify.rs  run.rs
-            ├── service/   systemd.rs  launchd.rs
+            ├── guard/     classify.rs  run.rs  options.rs  rules.rs  aliases.rs  config.rs  locks.rs  mod.rs
+            ├── service/   mod.rs  systemd.rs  launchd.rs
             └── ../tests/
 
-Dependencies: `clap`, `notify`, `reflink-copy`, `blake3`, `serde`, `toml`, `directories`,
+Dependencies: `clap`, `notify`, `reflink-copy`, `blake3`, `directories`, `rustix`,
 `thiserror`, `anyhow` (CLI only), `tempfile` (tests).
 
 ### Vault
@@ -169,9 +169,10 @@ or `.git` lives outside the project (linked worktrees).
 ### Self-management
 - systemd user service (Linux) or launchd agent (macOS), restarted on failure.
 - Keep 7 days of history. Garbage collection runs under the lock and never removes the latest
-  snapshot or the latest guard snapshot and what they use.
+  snapshot or the latest guard snapshot and what they use. The engine implements GC, but this
+  build does not schedule it automatically (documented in the README).
 - Free-space floor 2 GiB: stop saving, show it in `status`, block guarded commands.
-- Put the wrapper on PATH for interactive, login and non-interactive shells; `doctor` checks each.
+- Put the wrapper on PATH for interactive and login shells; non-interactive bash needs `BASH_ENV` in the parent environment (documented limit). `doctor` checks PATH order, hook content and service health.
 
 ### Honest limits (copy into the README)
 - Calling `/usr/bin/git` or a Git library skips the guard.

@@ -19,8 +19,8 @@ pub fn run(yes: bool) -> u8 {
 
 fn run_undo(yes: bool) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let workspace = project::find_workspace(&current)?;
     let home = project::flash_home()?;
+    let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?).with_context(|| {
         format!(
             "project {} is not protected; run `flash on` there",
@@ -29,7 +29,7 @@ fn run_undo(yes: bool) -> Result<()> {
     })?;
     let guard =
         latest_guard_snapshot(&vault)?.context("no guarded command is available to undo")?;
-    let preview = preview_restore(&vault, guard, &workspace, false)?;
+    let preview = preview_restore(&vault, guard, &workspace, true)?;
     if preview.changes.is_empty() {
         let _ = output::line(format_args!("flash: nothing to undo"))?;
         return Ok(());
@@ -41,7 +41,7 @@ fn run_undo(yes: bool) -> Result<()> {
         let _ = output::line(format_args!("flash: undo cancelled"))?;
         return Ok(());
     }
-    let report = restore_in_place(&vault, guard, &workspace, false)?;
+    let report = restore_in_place(&vault, guard, &workspace, true)?;
     let _ = output::line(format_args!(
         "flash: restored {} path(s); pre-restore snapshot {}",
         report.restored.len(),

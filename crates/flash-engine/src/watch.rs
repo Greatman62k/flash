@@ -1,8 +1,9 @@
 //! Filesystem watcher and automatic timeline snapshots.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,13 +23,18 @@ pub use config::WatchConfig;
 use events::should_react;
 pub use status::WatcherStatus;
 
+const EVENT_QUEUE_CAPACITY: usize = 256;
+const RETRY_BASE_MS: u64 = 200;
+const RETRY_MAX_MS: u64 = 10_000;
+
 /// Running watcher handle.
 pub struct WatcherHandle {
     stop: Arc<AtomicBool>,
-    rescan_tx: Sender<Message>,
+    rescan_tx: SyncSender<Message>,
+    overflow: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
-    watch_error: Option<String>,
+    watch_error: Arc<Mutex<Option<String>>>,
 }
 
 struct WatcherContext {
@@ -36,7 +42,10 @@ struct WatcherContext {
     workspace: PathBuf,
     config: WatchConfig,
     last_error: Arc<Mutex<Option<String>>>,
-    sender: Sender<Message>,
+    watch_error_shared: Arc<Mutex<Option<String>>>,
+    sender: SyncSender<Message>,
+    overflow: Arc<AtomicBool>,
+    event_seq: Arc<AtomicU64>,
     watcher: Option<RecommendedWatcher>,
     scan_only: bool,
     watch_error: Option<String>,
@@ -45,6 +54,7 @@ struct WatcherContext {
 enum Message {
     Event(notify::Result<Event>),
     Rescan,
+    TrackedFiles(std::result::Result<Vec<PathBuf>, String>),
 }
 
 struct SaveOutcome {
@@ -55,21 +65,32 @@ struct SaveOutcome {
 impl WatcherHandle {
     /// Start watching a workspace and saving automatic snapshots.
     pub fn start(vault: &Vault, workspace: &Path, config: WatchConfig) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let (watcher, watch_error) = create_watcher(workspace, tx.clone());
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let event_seq = Arc::new(AtomicU64::new(0));
+        let (watcher, watch_error) = create_watcher(
+            workspace,
+            tx.clone(),
+            Arc::clone(&overflow),
+            Arc::clone(&event_seq),
+        );
         let scan_only = watcher.is_none();
 
         let stop = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(Mutex::new(None));
+        let watch_error_shared = Arc::new(Mutex::new(watch_error.clone()));
         let context = WatcherContext {
             vault: vault.clone(),
             workspace: workspace.to_path_buf(),
             config,
             last_error: Arc::clone(&last_error),
+            watch_error_shared: Arc::clone(&watch_error_shared),
             sender: tx.clone(),
+            overflow: Arc::clone(&overflow),
+            event_seq,
             watcher,
             scan_only,
-            watch_error: watch_error.clone(),
+            watch_error,
         };
         let thread_stop = Arc::clone(&stop);
         let join = thread::spawn(move || {
@@ -79,17 +100,38 @@ impl WatcherHandle {
         Ok(Self {
             stop,
             rescan_tx: tx,
+            overflow,
             join: Some(join),
             last_error,
-            watch_error,
+            watch_error: watch_error_shared,
         })
     }
 
     /// Ask the watcher to perform a full rescan now.
     pub fn request_rescan(&self) -> Result<()> {
-        self.rescan_tx
-            .send(Message::Rescan)
-            .map_err(|_| Error::WatcherStopped)
+        match self.rescan_tx.try_send(Message::Rescan) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(_)) => Err(Error::WatcherStopped),
+        }
+    }
+
+    /// Replace the tracked-file list, or report why it could not be read.
+    pub fn update_tracked_files(
+        &self,
+        result: std::result::Result<Vec<PathBuf>, String>,
+    ) -> Result<()> {
+        match self.rescan_tx.try_send(Message::TrackedFiles(result)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.overflow.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(TrySendError::Disconnected(_)) => Err(Error::WatcherStopped),
+        }
     }
 
     /// Last automatic snapshot error, if any.
@@ -97,9 +139,14 @@ impl WatcherHandle {
         self.last_error.lock().ok().and_then(|slot| slot.clone())
     }
 
-    /// Watch setup error, if the watcher fell back to scanning.
-    pub fn watch_error(&self) -> Option<&str> {
-        self.watch_error.as_deref()
+    /// Live watch setup error, if the watcher fell back to scanning.
+    pub fn watch_error(&self) -> Option<String> {
+        self.watch_error.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Whether the watcher thread is still alive.
+    pub fn is_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| !join.is_finished())
     }
 
     /// Stop the watcher and wait for its thread.
@@ -123,14 +170,24 @@ impl Drop for WatcherHandle {
 
 fn create_watcher(
     workspace: &Path,
-    sender: Sender<Message>,
+    sender: SyncSender<Message>,
+    overflow: Arc<AtomicBool>,
+    event_seq: Arc<AtomicU64>,
 ) -> (Option<RecommendedWatcher>, Option<String>) {
-    let mut watcher = match recommended_watcher(move |event| {
-        let _ = sender.send(Message::Event(event));
-    }) {
-        Ok(watcher) => watcher,
-        Err(error) => return (None, Some(error.to_string())),
-    };
+    let mut watcher =
+        match recommended_watcher(move |event| match sender.try_send(Message::Event(event)) {
+            Ok(()) => {
+                event_seq.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                event_seq.fetch_add(1, Ordering::Relaxed);
+                overflow.store(true, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }) {
+            Ok(watcher) => watcher,
+            Err(error) => return (None, Some(error.to_string())),
+        };
     match watcher.watch(workspace, RecursiveMode::Recursive) {
         Ok(()) => (Some(watcher), None),
         Err(error) => (None, Some(error.to_string())),
@@ -142,20 +199,28 @@ struct LoopState {
     workspace: PathBuf,
     config: WatchConfig,
     last_error: Arc<Mutex<Option<String>>>,
-    sender: Sender<Message>,
+    watch_error_shared: Arc<Mutex<Option<String>>>,
+    sender: SyncSender<Message>,
+    overflow: Arc<AtomicBool>,
+    event_seq: Arc<AtomicU64>,
     watcher: Option<RecommendedWatcher>,
     scan_only: bool,
     watch_error: Option<String>,
+    tracked_files_error: Option<String>,
+    status_error: Option<String>,
     last_check_ms: u64,
     last_snapshot_ms: Option<u64>,
     last_capture_ms: Option<u64>,
     last_reconcile_ms: Option<u64>,
+    last_reconcile_started_ms: Option<u64>,
     last_skipped: Vec<PathBuf>,
     pending: bool,
     oldest_pending_ms: Option<u64>,
     last_event_ms: Option<u64>,
     first_event: Option<Instant>,
     last_event: Option<Instant>,
+    retry_at: Option<Instant>,
+    retry_attempts: u32,
     last_rescan: Instant,
     last_heartbeat: Instant,
     degraded: bool,
@@ -166,7 +231,6 @@ struct LoopState {
 
 impl LoopState {
     fn new(context: WatcherContext) -> Self {
-        let previous = WatcherStatus::read(context.vault.root()).ok().flatten();
         let head_snapshot_ms = match context.vault.read_head() {
             Ok(Some(id)) => context
                 .vault
@@ -175,63 +239,76 @@ impl LoopState {
                 .map(|snapshot| snapshot.time_ms),
             _ => None,
         };
+        let previous = WatcherStatus::read(context.vault.root()).ok().flatten();
         let last_snapshot_ms = previous
             .as_ref()
             .and_then(|status| status.last_snapshot_ms)
             .or(head_snapshot_ms);
-        let last_check_ms = previous
-            .as_ref()
-            .map(|status| status.last_check_ms)
-            .unwrap_or(0);
-        let last_capture_ms = previous.as_ref().and_then(|status| status.last_capture_ms);
-        let last_reconcile_ms = previous
-            .as_ref()
-            .and_then(|status| status.last_reconcile_ms);
+        let watch_error = context.watch_error;
+        let tracked_files_error = context.config.tracked_files_error.clone();
+        let coverage_ok = context.watcher.is_some() && !context.scan_only && watch_error.is_none();
+        let degraded = !coverage_ok || tracked_files_error.is_some();
         Self {
             vault: context.vault,
             workspace: context.workspace,
             config: context.config,
             last_error: context.last_error,
+            watch_error_shared: context.watch_error_shared,
             sender: context.sender,
+            overflow: context.overflow,
+            event_seq: context.event_seq,
             watcher: context.watcher,
             scan_only: context.scan_only,
-            watch_error: context.watch_error,
-            last_check_ms,
+            watch_error,
+            tracked_files_error,
+            status_error: None,
+            last_check_ms: 0,
             last_snapshot_ms,
-            last_capture_ms,
-            last_reconcile_ms,
+            last_capture_ms: None,
+            last_reconcile_ms: None,
+            last_reconcile_started_ms: None,
             last_skipped: Vec::new(),
             pending: false,
             oldest_pending_ms: None,
             last_event_ms: None,
             first_event: None,
             last_event: None,
+            retry_at: None,
+            retry_attempts: 0,
             last_rescan: Instant::now(),
             last_heartbeat: Instant::now(),
-            degraded: false,
-            reconciling: false,
+            degraded,
+            reconciling: true,
             event_error: None,
             error: None,
         }
     }
 
     fn save(&mut self) -> bool {
+        let started_ms = crate::vault::cache::now_ms();
         let result = save_if_changed(&self.vault, &self.workspace, &self.config);
         let completed_ms = crate::vault::cache::now_ms();
         self.last_check_ms = completed_ms;
         let success = match result {
             Ok(outcome) => {
                 self.last_capture_ms = Some(completed_ms);
+                self.last_reconcile_started_ms = Some(started_ms);
                 self.last_reconcile_ms = Some(completed_ms);
                 if outcome.snapshot.is_some() {
                     self.last_snapshot_ms = Some(completed_ms);
                 }
                 self.last_skipped = outcome.skipped_files;
                 self.error = None;
+                self.retry_at = None;
+                self.retry_attempts = 0;
                 true
             }
             Err(failure) => {
                 self.error = Some(failure.to_string());
+                self.pending = true;
+                self.oldest_pending_ms.get_or_insert(started_ms);
+                self.last_event_ms.get_or_insert(started_ms);
+                self.schedule_retry();
                 false
             }
         };
@@ -241,39 +318,90 @@ impl LoopState {
         success
     }
 
+    fn schedule_retry(&mut self) {
+        let exponent = self.retry_attempts.min(6);
+        let delay_ms = RETRY_BASE_MS
+            .saturating_mul(1u64 << exponent)
+            .min(RETRY_MAX_MS);
+        self.retry_attempts = self.retry_attempts.saturating_add(1);
+        self.retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
     fn coverage_ok(&self) -> bool {
         self.watcher.is_some() && !self.scan_only && self.watch_error.is_none()
     }
 
+    fn recompute_degraded(&mut self) {
+        self.degraded = !self.coverage_ok()
+            || self.error.is_some()
+            || self.event_error.is_some()
+            || self.tracked_files_error.is_some()
+            || self.status_error.is_some()
+            || self.watch_error.is_some();
+    }
+
     fn repair_watch_coverage(&mut self) {
         self.watcher = None;
-        let (watcher, watch_error) = create_watcher(&self.workspace, self.sender.clone());
+        let (watcher, watch_error) = create_watcher(
+            &self.workspace,
+            self.sender.clone(),
+            Arc::clone(&self.overflow),
+            Arc::clone(&self.event_seq),
+        );
         self.scan_only = watcher.is_none();
         self.watch_error = watch_error;
+        if let Ok(mut slot) = self.watch_error_shared.lock() {
+            *slot = self.watch_error.clone();
+        }
         self.watcher = watcher;
     }
 
     fn save_and_report(&mut self) -> bool {
         let success = self.save();
         if success && self.coverage_ok() {
-            self.degraded = false;
             self.event_error = None;
-            self.reconciling = false;
-        } else {
-            self.reconciling = false;
         }
-        self.write_status(crate::vault::cache::now_ms());
+        self.reconciling = false;
+        self.recompute_degraded();
         success
     }
 
-    fn write_status(&mut self, updated_ms: u64) {
-        let status = WatcherStatus {
+    fn write_status(&mut self, updated_ms: u64) -> bool {
+        self.recompute_degraded();
+        let status = self.build_status(updated_ms);
+        match status.write(self.vault.root()) {
+            Ok(()) => {
+                if self.status_error.is_some() {
+                    self.status_error = None;
+                    self.recompute_degraded();
+                    let status = self.build_status(updated_ms);
+                    if let Err(error) = status.write(self.vault.root()) {
+                        self.status_error = Some(format!("write watcher status: {error}"));
+                        self.recompute_degraded();
+                        let _ = fs::remove_file(self.vault.root().join("WATCHER"));
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                self.status_error = Some(format!("write watcher status: {error}"));
+                self.recompute_degraded();
+                let _ = fs::remove_file(self.vault.root().join("WATCHER"));
+                false
+            }
+        }
+    }
+
+    fn build_status(&self, updated_ms: u64) -> WatcherStatus {
+        WatcherStatus {
             pid: std::process::id(),
             updated_ms,
             last_check_ms: self.last_check_ms,
             last_snapshot_ms: self.last_snapshot_ms,
             last_capture_ms: self.last_capture_ms,
             last_reconcile_ms: self.last_reconcile_ms,
+            last_reconcile_started_ms: self.last_reconcile_started_ms,
             pending: self.pending,
             oldest_pending_ms: self.oldest_pending_ms,
             last_event_ms: self.last_event_ms,
@@ -282,9 +410,10 @@ impl LoopState {
             error: self.error.clone(),
             event_error: self.event_error.clone(),
             watch_error: self.watch_error.clone(),
+            tracked_files_error: self.tracked_files_error.clone(),
+            status_error: self.status_error.clone(),
             skipped_files: self.last_skipped.clone(),
-        };
-        let _ = status.write(self.vault.root());
+        }
     }
 
     fn handle(&mut self, message: Message) -> bool {
@@ -303,24 +432,39 @@ impl LoopState {
                 self.write_status(crate::vault::cache::now_ms());
                 self.repair_watch_coverage();
                 self.write_status(crate::vault::cache::now_ms());
-                let success = self.save_and_report();
-                if success {
-                    self.clear_pending();
-                } else {
-                    self.first_event = None;
-                    self.last_event = None;
-                }
+                self.attempt_save(Instant::now());
                 true
             }
             Message::Rescan => {
-                let success = self.save_and_report();
-                if success {
-                    self.clear_pending();
+                self.attempt_save(Instant::now());
+                true
+            }
+            Message::TrackedFiles(result) => {
+                match result {
+                    Ok(files) => {
+                        self.config.tracked_files = files;
+                        self.tracked_files_error = None;
+                    }
+                    Err(error) => {
+                        self.tracked_files_error = Some(error);
+                    }
                 }
-                self.last_rescan = Instant::now();
+                self.mark_pending();
+                self.recompute_degraded();
+                self.write_status(crate::vault::cache::now_ms());
                 true
             }
         }
+    }
+
+    fn attempt_save(&mut self, now: Instant) {
+        let sequence_before = self.event_seq.load(Ordering::Relaxed);
+        let success = self.save_and_report();
+        self.last_rescan = now;
+        if success && self.event_seq.load(Ordering::Relaxed) == sequence_before {
+            self.clear_pending();
+        }
+        self.write_status(crate::vault::cache::now_ms());
     }
 
     fn mark_pending(&mut self) {
@@ -342,43 +486,49 @@ impl LoopState {
         self.last_event_ms = None;
         self.first_event = None;
         self.last_event = None;
+        self.retry_at = None;
+        self.retry_attempts = 0;
     }
 
     fn maybe_save(&mut self, now: Instant) {
-        let quiet = self
-            .last_event
-            .is_some_and(|last| now.duration_since(last) >= self.config.debounce);
-        let continuous = self
-            .first_event
-            .is_some_and(|first| now.duration_since(first) >= self.config.max_delay);
-        if self.pending && (quiet || continuous) {
-            let success = self.save_and_report();
-            self.last_rescan = now;
-            if success {
-                self.clear_pending();
-            } else {
-                self.first_event = None;
-                self.last_event = None;
+        if self.overflow.swap(false, Ordering::Relaxed) {
+            self.mark_pending_at(crate::vault::cache::now_ms(), now);
+        }
+        if !self.pending {
+            return;
+        }
+        let due = match self.retry_at {
+            Some(retry_at) => now >= retry_at,
+            None => {
+                let quiet = self
+                    .last_event
+                    .is_some_and(|last| now.duration_since(last) >= self.config.debounce);
+                let continuous = self
+                    .first_event
+                    .is_some_and(|first| now.duration_since(first) >= self.config.max_delay);
+                quiet || continuous || (self.first_event.is_none() && self.last_event.is_none())
             }
+        };
+        if due {
+            self.attempt_save(now);
         }
     }
 
     fn maybe_rescan(&mut self, now: Instant, interval: Duration) {
         if now.duration_since(self.last_rescan) >= interval {
+            if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+                return;
+            }
             if self.scan_only && self.watch_error.is_some() {
                 self.repair_watch_coverage();
             }
-            let success = self.save_and_report();
-            self.last_rescan = now;
-            if success {
-                self.clear_pending();
-            }
+            self.attempt_save(now);
         }
     }
 
     fn maybe_heartbeat(&mut self, now: Instant) {
         if now.duration_since(self.last_heartbeat) >= self.config.heartbeat_interval {
-            self.write_status(crate::vault::cache::now_ms());
+            let _ = self.write_status(crate::vault::cache::now_ms());
             self.last_heartbeat = now;
         }
     }
@@ -394,7 +544,14 @@ impl LoopState {
 
 fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicBool>) {
     let mut state = LoopState::new(context);
-    let _ = state.save_and_report();
+    let _ = state.write_status(crate::vault::cache::now_ms());
+    let initial_sequence = state.event_seq.load(Ordering::Relaxed);
+    let initial_success = state.save_and_report();
+    state.last_rescan = Instant::now();
+    if initial_success && state.event_seq.load(Ordering::Relaxed) == initial_sequence {
+        state.clear_pending();
+    }
+    let _ = state.write_status(crate::vault::cache::now_ms());
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(message) => {
@@ -460,16 +617,28 @@ mod tests {
     }
 
     fn test_state(workspace: &Path, vault: &Vault) -> LoopState {
-        let (tx, _rx) = mpsc::channel();
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let event_seq = Arc::new(AtomicU64::new(0));
+        let (watcher, watch_error) = create_watcher(
+            workspace,
+            tx.clone(),
+            Arc::clone(&overflow),
+            Arc::clone(&event_seq),
+        );
+        let scan_only = watcher.is_none();
         LoopState::new(WatcherContext {
             vault: vault.clone(),
             workspace: workspace.to_path_buf(),
             config: fast_config(),
             last_error: Arc::new(Mutex::new(None)),
+            watch_error_shared: Arc::new(Mutex::new(watch_error.clone())),
             sender: tx,
-            watcher: None,
-            scan_only: false,
-            watch_error: None,
+            overflow,
+            event_seq,
+            watcher,
+            scan_only,
+            watch_error,
         })
     }
 
@@ -521,6 +690,7 @@ mod tests {
             fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700))
                 .expect("unlock blob dir");
         }
+        state.retry_at = None;
         assert!(state.handle(Message::Rescan));
         let recovered = WatcherStatus::read(vault.root())
             .expect("read status")
@@ -535,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_changes_report_capture_lag_and_last_check_age() {
+    fn pending_changes_are_not_reported_protected_and_expose_capture_lag() {
         let temp = tempdir().expect("temp dir");
         let workspace = temp.path().join("workspace");
         fs::create_dir_all(&workspace).expect("create workspace");
@@ -556,10 +726,17 @@ mod tests {
         assert!(status.pending);
         assert_eq_optional(status.oldest_pending_ms, Some(9_000));
         let project = project_status(&vault, 11_500, 5_000).expect("status");
-        assert!(project.protected, "{project:?}");
+        assert!(!project.protected, "{project:?}");
         assert_eq!(project.last_check_age_ms, 1_500);
         assert_eq!(project.capture_lag_ms, Some(2_500));
         assert!(project.pending);
+        assert!(
+            project
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("behind")),
+            "{project:?}"
+        );
     }
 
     #[test]
@@ -575,6 +752,7 @@ mod tests {
         let mut state = test_state(&workspace, &vault);
         let before = crate::vault::cache::now_ms();
         assert!(state.save_and_report());
+        state.write_status(crate::vault::cache::now_ms());
         let status = WatcherStatus::read(vault.root())
             .expect("read status")
             .expect("status exists");
@@ -593,6 +771,112 @@ mod tests {
                 .is_some_and(|time| time >= snapshot.time_ms),
             "status={status:?} snapshot={snapshot:?}"
         );
+        assert!(
+            status
+                .last_reconcile_started_ms
+                .is_some_and(|time| time <= snapshot.time_ms),
+            "status={status:?} snapshot={snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn failed_save_schedules_retry_without_a_new_event() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"content").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let mut state = test_state(&workspace, &vault);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let blob_dir = vault.root().join("objects/blob");
+            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500))
+                .expect("lock blob dir");
+        }
+        assert!(!state.save_and_report());
+        assert!(state.pending);
+        assert!(state.retry_at.is_some());
+        assert!(state.oldest_pending_ms.is_some());
+        assert!(state.last_error.lock().expect("lock").is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let blob_dir = vault.root().join("objects/blob");
+            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700))
+                .expect("unlock blob dir");
+        }
+        state.retry_at = Some(Instant::now() - Duration::from_secs(1));
+        state.maybe_save(Instant::now());
+        assert!(!state.pending, "retry should clear pending after success");
+        assert!(vault.read_head().expect("head").is_some());
+        assert!(state.last_error.lock().expect("lock").is_none());
+    }
+
+    #[test]
+    fn status_write_failure_degrades_the_watcher() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        fs::create_dir(vault.root().join("WATCHER")).expect("block status path with dir");
+        let mut state = test_state(&workspace, &vault);
+        assert!(!state.write_status(10_000));
+        assert!(state.degraded);
+        assert!(
+            state
+                .status_error
+                .as_deref()
+                .is_some_and(|error| error.contains("write watcher status")),
+            "{:?}",
+            state.status_error
+        );
+    }
+
+    #[test]
+    fn tracked_files_update_clears_and_sets_errors() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let mut state = test_state(&workspace, &vault);
+        state.handle(Message::TrackedFiles(
+            Err("git ls-files failed".to_string()),
+        ));
+        assert_eq!(
+            state.tracked_files_error.as_deref(),
+            Some("git ls-files failed")
+        );
+        assert!(state.degraded);
+        state.handle(Message::TrackedFiles(Ok(vec![PathBuf::from(
+            "tracked.txt",
+        )])));
+        assert_eq!(state.tracked_files_error, None);
+        assert_eq!(
+            state.config.tracked_files,
+            vec![PathBuf::from("tracked.txt")]
+        );
+    }
+
+    #[test]
+    fn watcher_handle_exposes_live_watch_error() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let shared = Arc::new(Mutex::new(Some("initial".to_string())));
+        let handle = WatcherHandle {
+            stop,
+            rescan_tx: tx,
+            overflow: Arc::new(AtomicBool::new(false)),
+            join: None,
+            last_error: Arc::new(Mutex::new(None)),
+            watch_error: Arc::clone(&shared),
+        };
+        assert_eq!(handle.watch_error().as_deref(), Some("initial"));
+        *shared.lock().expect("lock") = Some("repaired".to_string());
+        assert_eq!(handle.watch_error().as_deref(), Some("repaired"));
+        *shared.lock().expect("lock") = None;
+        assert_eq!(handle.watch_error(), None);
     }
 
     fn assert_eq_optional<T: PartialEq + std::fmt::Debug>(left: Option<T>, right: Option<T>) {

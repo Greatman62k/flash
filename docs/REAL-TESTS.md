@@ -32,7 +32,8 @@ Actual:
 - `flash on` in `~/projects/shell-test`: `flash: protecting /home/tester/projects/shell-test`
 - `flash doctor`: `flash: doctor found no problems` in every shell where `flash` was found
 - `flash status` immediately after `flash on` reported `watcher is not running`; after the daemon's
-  5-second sync loop it reported `flash: protected` with `protection lag: 0.2s`.
+  5-second sync loop it reported `flash: protected` with `protection lag: 0.2s`. Historical note: the
+  F-07 review change later renamed this output to `last check age` and `capture lag`.
 
 Shell results (`command -v git; command -v flash`):
 

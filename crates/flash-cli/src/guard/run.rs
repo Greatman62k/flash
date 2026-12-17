@@ -4,18 +4,16 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::guard::classify::{
-    AliasMap, Decision, classify, command_line_aliases, global_options, worktree_remove_target,
+    Classification, CommandSet, Decision, GitConfig, Resolution, classify_resolved,
+    effective_working_dir, global_options, resolve_invocation, worktree_remove_target_resolved,
 };
+use crate::guard::locks::wait_for_git_locks;
 use crate::project;
-
-const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
-const GIT_LOCK_POLL: Duration = Duration::from_millis(100);
 
 /// Run the Git guard role and return a process exit code.
 pub fn run(args: Vec<OsString>) -> u8 {
@@ -37,61 +35,145 @@ pub fn run(args: Vec<OsString>) -> u8 {
 fn run_guard(git_args: &[OsString]) -> Result<u8> {
     let home = project::flash_home()?;
     let real_git = read_real_git(&home)?;
-    let globals = global_options(git_args);
-    let root = find_project_root(&real_git, &globals)?;
-    let mut aliases = match &root {
-        Some(root) => load_aliases(&real_git, root)?,
-        None => AliasMap::new(),
+    let (config, resolution, commands) = resolve_with_config(&real_git, git_args)?;
+    let classification = match &resolution {
+        Resolution::Resolved(resolved) => classify_resolved(resolved, &config, &commands),
+        Resolution::ShellAlias => Classification::guard("shell alias"),
+        Resolution::AliasLimit => Classification::guard("alias resolution limit"),
+        Resolution::BadAlias => Classification::guard("unparseable alias"),
+        Resolution::EmptyAlias => Classification::allow("empty alias"),
     };
-    aliases.extend(command_line_aliases(git_args));
-    let classification = classify(git_args, &aliases);
     if classification.decision == Decision::Allow {
         return exec_real_git(&real_git, git_args);
     }
 
-    let Some(root) = root else {
+    let resolved_args = match &resolution {
+        Resolution::Resolved(resolved) => resolved.clone(),
+        _ => git_args.to_vec(),
+    };
+    let globals = global_options(&resolved_args);
+    let Some(root) = find_project_root(&real_git, &globals)? else {
         bail!("not inside a Git repository; run this command inside a repository");
     };
     let vault_path = project::vault_path(&home, &root)?;
-    if project::is_disabled(&vault_path) {
-        return exec_real_git(&real_git, git_args);
+
+    if !matches!(resolution, Resolution::Resolved(_)) {
+        let error = anyhow::anyhow!(
+            "alias cannot be resolved safely; run the real Git binary or `flash off` to run it"
+        );
+        return allow_once_or_block(&vault_path, &real_git, git_args, error);
     }
-    let git_dir = git_dir_inside_project(&real_git, &globals, &root)?;
+
+    match guarded_steps(
+        &home,
+        &real_git,
+        &globals,
+        &resolved_args,
+        &root,
+        &vault_path,
+        git_args,
+    ) {
+        Ok(()) => exec_real_git(&real_git, git_args),
+        Err(error) => allow_once_or_block(&vault_path, &real_git, git_args, error),
+    }
+}
+
+fn resolve_with_config(
+    real_git: &Path,
+    git_args: &[OsString],
+) -> Result<(GitConfig, Resolution, CommandSet)> {
+    let mut globals = global_options(git_args);
+    let mut config = GitConfig::load(real_git, &globals)?;
+    // Without aliases the command set cannot change resolution, so avoid an
+    // extra Git process for the common case.
+    let commands = if config.aliases().is_empty() {
+        CommandSet::static_set()
+    } else {
+        CommandSet::load(real_git)
+    };
+    for _ in 0..3 {
+        let aliases = config.aliases();
+        let resolution = resolve_invocation(git_args, &aliases, &commands);
+        match &resolution {
+            Resolution::Resolved(resolved) => {
+                let effective = global_options(resolved);
+                if effective == globals {
+                    return Ok((config, resolution, commands));
+                }
+                globals = effective;
+                config = GitConfig::load(real_git, &globals)?;
+            }
+            _ => return Ok((config, resolution, commands)),
+        }
+    }
+    let aliases = config.aliases();
+    let resolution = resolve_invocation(git_args, &aliases, &commands);
+    if matches!(resolution, Resolution::Resolved(_)) {
+        return Ok((config, Resolution::AliasLimit, commands));
+    }
+    Ok((config, resolution, commands))
+}
+
+fn guarded_steps(
+    home: &Path,
+    real_git: &Path,
+    globals: &[OsString],
+    resolved_args: &[OsString],
+    root: &Path,
+    vault_path: &Path,
+    git_args: &[OsString],
+) -> Result<()> {
+    let target = worktree_remove_target_resolved(resolved_args);
+    if project::is_disabled(vault_path) {
+        if let Some(target) = target {
+            checkpoint_worktree_target(home, globals, &target)?;
+        }
+        return Ok(());
+    }
+    let git_dir = git_dir_inside_project(real_git, globals, root)?;
     wait_for_git_locks(&git_dir)?;
-    if let Some(target) = worktree_remove_target(git_args, &aliases) {
-        checkpoint_worktree_target(&home, &target)?;
+    if let Some(target) = target {
+        checkpoint_worktree_target(home, globals, &target)?;
     }
     let vault = if vault_path.is_dir() {
-        Vault::open(&vault_path).with_context(|| {
+        Vault::open(vault_path).with_context(|| {
             format!(
                 "project {} is not protected; run `flash on` there",
                 root.display()
             )
         })?
     } else {
-        auto_enroll(&home, &root, &vault_path)?
+        auto_enroll(home, root, vault_path)?
     };
     let label = Some(format!("guard: {}", command_text(git_args)));
-    if let Err(error) = checkpoint(&vault, &root, SnapshotKind::Guard, label) {
-        if project::take_allow_once(&vault_path)? {
-            eprintln!(
-                "flash: allowing one guarded command without a checkpoint: {}",
-                command_text(git_args)
-            );
-            return exec_real_git(&real_git, git_args);
-        }
-        return Err(error).context("checkpoint failed; Git was not run");
-    }
-    exec_real_git(&real_git, git_args)
+    checkpoint(&vault, root, SnapshotKind::Guard, label)
+        .context("checkpoint failed; Git was not run")?;
+    Ok(())
 }
 
-fn checkpoint_worktree_target(home: &Path, target: &OsStr) -> Result<()> {
-    let current = std::env::current_dir().context("read current directory")?;
-    let target_path = Path::new(target).to_path_buf();
+fn allow_once_or_block(
+    vault_path: &Path,
+    real_git: &Path,
+    git_args: &[OsString],
+    error: anyhow::Error,
+) -> Result<u8> {
+    if vault_path.is_dir() && project::take_allow_once(vault_path)? {
+        eprintln!(
+            "flash: allowing one guarded command without a checkpoint: {}",
+            command_text(git_args)
+        );
+        return exec_real_git(real_git, git_args);
+    }
+    Err(error)
+}
+
+fn checkpoint_worktree_target(home: &Path, globals: &[OsString], target: &OsStr) -> Result<()> {
+    let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
+    let target_path = Path::new(target);
     let target_path = if target_path.is_absolute() {
-        target_path
+        target_path.to_path_buf()
     } else {
-        current.join(target_path)
+        cwd.join(target_path)
     };
     let target_root = fs::canonicalize(&target_path)
         .with_context(|| format!("resolve worktree target {}", target_path.display()))?;
@@ -151,7 +233,29 @@ fn read_real_git(home: &Path) -> Result<PathBuf> {
             path.display()
         );
     }
-    path_from_bytes(bytes).with_context(|| format!("decode real Git path {}", path.display()))
+    let real_git = path_from_bytes(bytes)
+        .with_context(|| format!("decode real Git path {}", path.display()))?;
+    if !real_git.is_absolute() {
+        bail!(
+            "saved real Git path {} is not absolute; run `flash setup`",
+            real_git.display()
+        );
+    }
+    if real_git.starts_with(home.join("bin")) {
+        bail!(
+            "saved real Git path {} is inside the Flash wrapper directory; run `flash setup`",
+            real_git.display()
+        );
+    }
+    if let Ok(canonical) = fs::canonicalize(&real_git)
+        && canonical.file_stem().is_some_and(|name| name == "flash")
+    {
+        bail!(
+            "saved real Git path {} points at the Flash wrapper; run `flash setup`",
+            real_git.display()
+        );
+    }
+    Ok(real_git)
 }
 
 fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<PathBuf>> {
@@ -172,50 +276,33 @@ fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<Pat
     ))
 }
 
-fn load_aliases(real_git: &Path, root: &Path) -> Result<AliasMap> {
-    let output = Command::new(real_git)
-        .arg("-C")
-        .arg(root)
-        .args(["config", "--get-regexp", "^alias\\."])
-        .output()
-        .with_context(|| format!("read Git aliases in {}", root.display()))?;
-    if !output.status.success() {
-        if output.status.code() == Some(1) {
-            return Ok(AliasMap::new());
-        }
-        bail!(
-            "read Git aliases in {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    let mut aliases = AliasMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(name) = key.strip_prefix("alias.") else {
-            continue;
-        };
-        let expansion = value
-            .split_whitespace()
-            .map(OsString::from)
-            .collect::<Vec<_>>();
-        aliases.insert(OsString::from(name.to_ascii_lowercase()), expansion);
-    }
-    Ok(aliases)
-}
-
 fn exec_real_git(real_git: &Path, args: &[OsString]) -> Result<u8> {
     let status = Command::new(real_git)
         .args(args)
         .status()
         .with_context(|| format!("run real Git at {}", real_git.display()))?;
-    Ok(status
+    Ok(exit_code(status))
+}
+
+#[cfg(unix)]
+fn exit_code(status: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(code) = status.code() {
+        return u8::try_from(code).unwrap_or(1);
+    }
+    status
+        .signal()
+        .and_then(|signal| u8::try_from(128 + signal).ok())
+        .unwrap_or(1)
+}
+
+#[cfg(not(unix))]
+fn exit_code(status: std::process::ExitStatus) -> u8 {
+    status
         .code()
         .and_then(|code| u8::try_from(code).ok())
-        .unwrap_or(1))
+        .unwrap_or(1)
 }
 
 fn block_hint(error: &anyhow::Error) -> &'static str {
@@ -267,57 +354,6 @@ fn git_dir_inside_project(real_git: &Path, globals: &[OsString], root: &Path) ->
         );
     }
     Ok(canonical_git)
-}
-
-fn wait_for_git_locks(git_dir: &Path) -> Result<()> {
-    let deadline = Instant::now() + GIT_LOCK_WAIT;
-    loop {
-        match find_git_lock(git_dir)? {
-            None => return Ok(()),
-            Some(lock) if Instant::now() >= deadline => {
-                bail!(
-                    "Git lock file {} did not clear within 5 seconds; finish or remove the Git operation and retry",
-                    lock.display()
-                );
-            }
-            Some(_) => std::thread::sleep(GIT_LOCK_POLL),
-        }
-    }
-}
-
-fn find_git_lock(dir: &Path) -> Result<Option<PathBuf>> {
-    let entries = fs::read_dir(dir)
-        .with_context(|| format!("read Git metadata directory {}", dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.with_context(|| format!("read Git metadata directory {}", dir.display()))?;
-        let file_type = entry
-            .file_type()
-            .with_context(|| format!("stat {}", entry.path().display()))?;
-        if file_type.is_dir() {
-            if entry.file_name() == OsStr::new("objects") {
-                continue;
-            }
-            if let Some(lock) = find_git_lock(&entry.path())? {
-                return Ok(Some(lock));
-            }
-        } else if file_type.is_file() && ends_with_lock(&entry.file_name()) {
-            return Ok(Some(entry.path()));
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(unix)]
-fn ends_with_lock(name: &OsStr) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-
-    name.as_bytes().ends_with(b".lock")
-}
-
-#[cfg(not(unix))]
-fn ends_with_lock(name: &OsStr) -> bool {
-    name.to_string_lossy().ends_with(".lock")
 }
 
 fn command_text(args: &[OsString]) -> String {

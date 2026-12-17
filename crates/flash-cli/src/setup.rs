@@ -1,8 +1,7 @@
 //! Machine setup and doctor checks.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +25,37 @@ pub struct DoctorReport {
     pub problems: Vec<String>,
 }
 
+/// Current user's home directory, preferring `HOME` so tests and custom shells work.
+pub fn home_dir() -> Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home));
+    }
+    crate::project::home_dir()
+}
+
+/// Shell startup files that should receive the Flash hook.
+pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
+    let mut files = vec![
+        home.join(".bashrc"),
+        home.join(".zshrc"),
+        home.join(".zshenv"),
+    ];
+    let mut login = Vec::new();
+    for name in [".bash_profile", ".bash_login", ".profile"] {
+        let path = home.join(name);
+        if path.exists() {
+            login.push(path);
+        }
+    }
+    if login.is_empty() {
+        login.push(home.join(".profile"));
+    }
+    files.extend(login);
+    files
+}
+
 /// Install the Git wrapper and shell hooks.
 pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
     let bin_dir = paths.flash_home.join("bin");
@@ -35,26 +65,14 @@ pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
         .with_context(|| format!("create {}", bin_dir.display()))?;
 
     let real_git_file = paths.flash_home.join("real-git");
-    fs::write(&real_git_file, path_bytes(&paths.real_git))
-        .with_context(|| format!("write {}", real_git_file.display()))?;
-    platform::set_private_file(&real_git_file)
-        .with_context(|| format!("secure {}", real_git_file.display()))?;
-
+    write_private(&real_git_file, &path_bytes(&paths.real_git)?)?;
     install_wrapper(&bin_dir.join("git"), &paths.current_exe)?;
 
     let env_path = paths.flash_home.join("env.sh");
-    let env_contents = format!("export PATH={}:\"$PATH\"\n", shell_quote(&bin_dir));
-    fs::write(&env_path, env_contents).with_context(|| format!("write {}", env_path.display()))?;
-    platform::set_private_file(&env_path)
-        .with_context(|| format!("secure {}", env_path.display()))?;
-
-    let block = format!(
-        "{MARKER_START}\n. {}\nexport BASH_ENV={}\n{MARKER_END}\n",
-        shell_quote(&env_path),
-        shell_quote(&env_path)
-    );
+    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)?;
+    let block = managed_block(&env_path)?;
     for file in &paths.shell_files {
-        append_block(file, &block)?;
+        install_managed_block(file, &block)?;
     }
     Ok(())
 }
@@ -62,45 +80,23 @@ pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
 /// Check setup health.
 pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorReport {
     let mut problems = Vec::new();
-    let real_git_file = paths.flash_home.join("real-git");
-    if !real_git_file.is_file() {
-        problems.push(format!(
-            "real Git path is missing at {}; run `flash setup`",
-            real_git_file.display()
-        ));
-    }
     let wrapper = paths.flash_home.join("bin/git");
-    if fs::read_link(&wrapper).is_err() {
-        problems.push(format!(
-            "Git wrapper is missing at {}; run `flash setup`",
-            wrapper.display()
-        ));
-    }
     let env_path = paths.flash_home.join("env.sh");
-    if !env_path.is_file() {
-        problems.push(format!(
-            "shell environment file is missing at {}; run `flash setup`",
-            env_path.display()
-        ));
-    }
-    if let Some(path_env) = path_env {
-        let bin_dir = paths.flash_home.join("bin");
-        if !std::env::split_paths(path_env).any(|entry| entry == bin_dir) {
-            problems.push(format!(
-                "wrapper directory {} is not on PATH; open a new shell or run `flash setup`",
-                bin_dir.display()
-            ));
-        }
-    }
-    for file in &paths.shell_files {
-        match fs::read_to_string(file) {
-            Ok(contents) if contents.contains(MARKER_START) => {}
-            _ => problems.push(format!(
-                "shell file {} is missing the Flash PATH hook; run `flash setup`",
-                file.display()
-            )),
-        }
-    }
+    let wrapper_target = crate::commands::doctor::check_wrapper(paths, &wrapper, &mut problems);
+    crate::commands::doctor::check_real_git(
+        paths,
+        &wrapper,
+        wrapper_target.as_deref(),
+        &mut problems,
+    );
+    crate::commands::doctor::check_env_file(paths, &env_path, &mut problems);
+    crate::commands::doctor::check_shell_hooks(&paths.shell_files, &env_path, &mut problems);
+    crate::commands::doctor::check_effective_git(
+        path_env,
+        &wrapper,
+        wrapper_target.as_deref(),
+        &mut problems,
+    );
     match crate::project::available_bytes(&paths.flash_home) {
         Ok(bytes) if bytes < crate::project::FREE_SPACE_FLOOR => problems.push(format!(
             "only {} MiB free; Flash needs at least 2 GiB",
@@ -110,6 +106,100 @@ pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorRep
         Err(error) => problems.push(format!("cannot check free space: {error}")),
     }
     DoctorReport { problems }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    crate::project::write_private_atomic(path, bytes)
+}
+
+pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"export FLASH_HOME=");
+    out.extend_from_slice(&shell_quote(flash_home)?);
+    out.push(b'\n');
+    out.extend_from_slice(b"export PATH=");
+    out.extend_from_slice(&shell_quote(bin_dir)?);
+    out.extend_from_slice(b":\"$PATH\"\n");
+    Ok(out)
+}
+
+pub(crate) fn managed_block(env_path: &Path) -> Result<Vec<u8>> {
+    let quoted = shell_quote(env_path)?;
+    let mut block = Vec::new();
+    block.extend_from_slice(MARKER_START.as_bytes());
+    block.push(b'\n');
+    block.extend_from_slice(b". ");
+    block.extend_from_slice(&quoted);
+    block.push(b'\n');
+    block.extend_from_slice(b"export BASH_ENV=");
+    block.extend_from_slice(&quoted);
+    block.push(b'\n');
+    block.extend_from_slice(MARKER_END.as_bytes());
+    Ok(block)
+}
+
+fn install_managed_block(file: &Path, block: &[u8]) -> Result<()> {
+    let existing = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
+    };
+    let updated = replace_or_append(&existing, block)
+        .with_context(|| format!("update Flash hook in {}", file.display()))?;
+    if updated != existing {
+        let symlink = fs::symlink_metadata(file)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if symlink {
+            // Preserve symlinked dotfiles by writing through the link.
+            fs::write(file, updated).with_context(|| format!("write {}", file.display()))?;
+        } else {
+            crate::project::write_private_atomic(file, &updated)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_or_append(existing: &[u8], block: &[u8]) -> Result<Vec<u8>> {
+    match find_block(existing)? {
+        Some((start, end)) => {
+            let mut out = Vec::with_capacity(existing.len() + block.len());
+            out.extend_from_slice(&existing[..start]);
+            out.extend_from_slice(block);
+            out.extend_from_slice(&existing[end..]);
+            Ok(out)
+        }
+        None => {
+            let mut out = existing.to_vec();
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(block);
+            out.push(b'\n');
+            Ok(out)
+        }
+    }
+}
+
+pub(crate) fn find_block(bytes: &[u8]) -> Result<Option<(usize, usize)>> {
+    let starts = find_all(bytes, MARKER_START.as_bytes());
+    let ends = find_all(bytes, MARKER_END.as_bytes());
+    match (starts.as_slice(), ends.as_slice()) {
+        ([], []) => Ok(None),
+        ([start], [end]) if end >= start => Ok(Some((*start, end + MARKER_END.len()))),
+        _ => bail!("managed Flash block is malformed; remove it and run `flash setup`"),
+    }
+}
+
+fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == needle).then_some(index))
+        .collect()
 }
 
 fn install_wrapper(wrapper: &Path, current_exe: &Path) -> Result<()> {
@@ -142,42 +232,81 @@ fn install_wrapper(wrapper: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
-fn append_block(file: &Path, block: &str) -> Result<()> {
-    let existing = match fs::read_to_string(file) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("read {}", file.display())),
-    };
-    if existing.contains(MARKER_START) {
-        return Ok(());
+pub(crate) fn resolve_link_target(link: &Path, target: PathBuf) -> PathBuf {
+    if target.is_absolute() {
+        target
+    } else {
+        link.parent().unwrap_or(Path::new(".")).join(target)
     }
-    let mut output = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .with_context(|| format!("open {}", file.display()))?;
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        writeln!(&mut output).with_context(|| format!("write {}", file.display()))?;
-    }
-    output
-        .write_all(block.as_bytes())
-        .with_context(|| format!("write {}", file.display()))?;
-    Ok(())
 }
 
-fn shell_quote(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\'', "'\\''");
-    format!("'{text}'")
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn shell_quote(path: &Path) -> Result<Vec<u8>> {
+    let bytes = path_bytes(path)?;
+    if bytes.contains(&0) {
+        bail!("path {} contains a NUL byte", path.display());
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    out.push(b'\'');
+    for byte in bytes {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+    Ok(out)
+}
+
+pub(crate) fn trim_newline(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &bytes[..end]
 }
 
 #[cfg(unix)]
-fn path_bytes(path: &Path) -> Vec<u8> {
+fn path_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
-
-    path.as_os_str().as_bytes().to_vec()
+    Ok(path.as_os_str().as_bytes().to_vec())
 }
 
 #[cfg(not(unix))]
-fn path_bytes(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().as_bytes().to_vec()
+fn path_bytes(path: &Path) -> Result<Vec<u8>> {
+    path.to_str()
+        .map(|text| text.as_bytes().to_vec())
+        .context("path is not valid UTF-8")
+}
+
+#[cfg(unix)]
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+    String::from_utf8(bytes.to_vec())
+        .map(PathBuf::from)
+        .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
 }

@@ -17,3 +17,5 @@ Measured on 2026-12-17 with `scripts/bench.sh`.
 | Idle memory | < 100 MB | 3.7 MiB RSS | Met |
 
 The 50k-file checkpoint missed its target in this environment. The benchmark includes the full scan, cache check, tree build, object writes, and snapshot commit.
+
+The ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median wrapper overhead, which also misses the < 10 ms target; the table above is the tmpfs benchmark.

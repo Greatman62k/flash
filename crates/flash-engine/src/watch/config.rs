@@ -12,6 +12,7 @@ pub struct WatchConfig {
     pub heartbeat_interval: Duration,
     pub skip_directories: Vec<OsString>,
     pub tracked_files: Vec<PathBuf>,
+    pub tracked_files_error: Option<String>,
     pub max_timeline_bytes: u64,
 }
 
@@ -37,6 +38,7 @@ impl Default for WatchConfig {
             .map(OsString::from)
             .collect(),
             tracked_files: Vec::new(),
+            tracked_files_error: None,
             max_timeline_bytes: 256 * 1024 * 1024,
         }
     }

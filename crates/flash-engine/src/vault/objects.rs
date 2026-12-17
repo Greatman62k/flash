@@ -1,15 +1,20 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reflink_copy::reflink_or_copy;
+use reflink_copy::reflink_file_to_path;
 
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::{ObjectId, Snapshot};
 use crate::vault::cache::FileFingerprint;
 use crate::vault::fs::{
-    TempPath, hash_file, io_error, rename_temp, unique_temp_path, write_atomic, write_atomic_path,
+    TempPath, create_unique_temp_file, hash_file, io_error, rename_temp, unique_temp_path,
+    write_atomic,
 };
 use crate::vault::snapshot::{decode_snapshot, encode_snapshot};
 use crate::vault::tree::Tree;
@@ -17,6 +22,12 @@ use crate::vault::tree::Tree;
 const FORMAT_BODY: &str = "flash-vault\nversion=1\n";
 const FORMAT_VERSION: u8 = 1;
 const MAX_CAPTURE_ATTEMPTS: usize = 4;
+const MAX_TEMP_COLLISION_ATTEMPTS: usize = 32;
+const MAX_PIN_NAME_ATTEMPTS: usize = 32;
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+static NEXT_PIN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_PINS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 /// The kind of object stored in the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,52 +68,64 @@ pub(crate) struct CapturedBlob {
 /// A temporary GC pin for one snapshot.
 pub struct SnapshotPin {
     vault: Vault,
-    id: ObjectId,
+    path: PathBuf,
+    file: Option<File>,
 }
 
 impl Drop for SnapshotPin {
     fn drop(&mut self) {
-        let _ = self.vault.unpin_snapshot(self.id);
+        unregister_pin(&self.path);
+        // Release the lock before removing the file so this also works on
+        // platforms that do not allow removing an open file.
+        let _ = self.file.take();
+        let _ = self.vault.unpin_snapshot(&self.path);
     }
 }
 
 impl Vault {
     /// Create a vault or open an existing one at `root`.
     pub fn create(root: &Path) -> Result<Self> {
-        platform::create_private_dir_all(root)
-            .map_err(|error| io_error("create vault directory", root, error))?;
+        ensure_or_create_private_dir(root, "vault root")?;
         let objects = root.join("objects");
-        platform::create_private_dir_all(&objects)
-            .map_err(|error| io_error("create objects directory", &objects, error))?;
+        ensure_or_create_private_dir(&objects, "objects directory")?;
 
         for kind in [ObjectKind::Blob, ObjectKind::Tree, ObjectKind::Snapshot] {
             let dir = objects.join(kind.directory());
-            platform::create_private_dir_all(&dir)
-                .map_err(|error| io_error("create object directory", &dir, error))?;
+            ensure_or_create_private_dir(&dir, "object directory")?;
         }
         let pins = root.join("pins");
-        platform::create_private_dir_all(&pins)
-            .map_err(|error| io_error("create pins directory", &pins, error))?;
-        platform::set_private_dir(root)
-            .map_err(|error| io_error("secure vault directory", root, error))?;
-        platform::set_private_dir(&objects)
-            .map_err(|error| io_error("secure objects directory", &objects, error))?;
+        ensure_or_create_private_dir(&pins, "pins directory")?;
 
         for name in ["HEAD", "lock"] {
-            let path = root.join(name);
-            platform::open_private_file(&path)
-                .map_err(|error| io_error("create vault file", &path, error))?;
+            ensure_or_create_private_file(&root.join(name), "vault file")?;
         }
 
         let format_path = root.join("FORMAT");
-        match fs::metadata(&format_path) {
-            Ok(_) => validate_format(&format_path)?,
+        match fs::symlink_metadata(&format_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::InvalidVaultLayout {
+                    path: format_path,
+                    reason: "FORMAT is a symlink",
+                });
+            }
+            Ok(metadata) if metadata.is_file() => {
+                validate_format(&format_path)?;
+                platform::set_private_file(&format_path)
+                    .map_err(|error| io_error("secure vault file", &format_path, error))?;
+            }
+            Ok(_) => {
+                return Err(Error::InvalidVaultLayout {
+                    path: format_path,
+                    reason: "FORMAT is not a regular file",
+                });
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 write_atomic(root, "FORMAT", format_contents().as_bytes())?;
             }
             Err(error) => return Err(io_error("stat", &format_path, error)),
         }
 
+        harden_vault_tree(root)?;
         Ok(Self {
             root: root.to_path_buf(),
             objects,
@@ -121,6 +144,20 @@ impl Vault {
         for name in ["FORMAT", "HEAD", "lock"] {
             require_file(&root.join(name), "vault file")?;
         }
+        let pins = root.join("pins");
+        match fs::symlink_metadata(&pins) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(Error::InvalidVaultLayout {
+                    path: pins,
+                    reason: "pins directory",
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error("stat", &pins, error)),
+        }
+
+        harden_vault_tree(root)?;
         validate_format(&root.join("FORMAT"))?;
 
         Ok(Self {
@@ -146,40 +183,41 @@ impl Vault {
 
     pub(crate) fn put_blob_from_file_verified(&self, source: &Path) -> Result<CapturedBlob> {
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
-            let before = fs::metadata(source)
-                .map_err(|error| capture_source_error("stat", source, error))?;
-            if !before.is_file() {
-                return Err(Error::NotRegularFile {
-                    path: source.to_path_buf(),
-                });
-            }
-            let before = FileFingerprint::from_metadata(&before);
-            let temp = TempPath::new(unique_temp_path(&self.object_dir(ObjectKind::Blob)));
-
-            if let Err(error) = reflink_or_copy(source, temp.path()) {
-                return Err(capture_source_error("copy", source, error));
-            }
+            let (mut source_file, before) = open_source_nofollow(source)?;
+            let temp =
+                copy_source_to_temp(&mut source_file, &self.object_dir(ObjectKind::Blob), source)?;
             platform::set_private_file(temp.path())
                 .map_err(|error| io_error("secure temporary file", temp.path(), error))?;
 
             let id = hash_file(temp.path())?;
 
-            // Stat after hashing so writes that happen while the copy is hashed
-            // are still treated as an unstable capture.
-            let after = match fs::metadata(source) {
-                Ok(metadata) => FileFingerprint::from_metadata(&metadata),
+            // Check both the opened descriptor and the path after hashing so
+            // writes, replacements and symlink swaps are treated as unstable.
+            let after_fd = source_file
+                .metadata()
+                .map_err(|error| capture_source_error("stat", source, error))?;
+            let after_fd = FileFingerprint::from_metadata(&after_fd);
+            let after_path = match fs::symlink_metadata(source) {
+                Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
+                    return Err(Error::WorkspaceChanged {
+                        path: source.to_path_buf(),
+                    });
+                }
+                Ok(metadata) if metadata.is_file() => FileFingerprint::from_metadata(&metadata),
+                Ok(_) => {
+                    return Err(Error::NotRegularFile {
+                        path: source.to_path_buf(),
+                    });
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if attempt + 1 == MAX_CAPTURE_ATTEMPTS {
-                        return Err(Error::UnstableFile {
-                            path: source.to_path_buf(),
-                        });
-                    }
-                    continue;
+                    return Err(Error::WorkspaceChanged {
+                        path: source.to_path_buf(),
+                    });
                 }
                 Err(error) => return Err(io_error("stat", source, error)),
             };
 
-            if before != after {
+            if before != after_fd || before != after_path {
                 if attempt + 1 == MAX_CAPTURE_ATTEMPTS {
                     return Err(Error::UnstableFile {
                         path: source.to_path_buf(),
@@ -222,9 +260,7 @@ impl Vault {
             return Ok(id);
         }
 
-        let temp = TempPath::new(unique_temp_path(&self.object_dir(kind)));
-        let mut file = platform::create_temp_file(temp.path())
-            .map_err(|error| io_error("create temporary file", temp.path(), error))?;
+        let (temp, mut file) = create_unique_temp_file(&self.object_dir(kind))?;
         file.write_all(bytes)
             .map_err(|error| io_error("write temporary file", temp.path(), error))?;
         platform::sync_file(&file)
@@ -253,6 +289,7 @@ impl Vault {
     /// Read an object and verify that its bytes match its id.
     pub fn read_object(&self, kind: ObjectKind, id: ObjectId) -> Result<Vec<u8>> {
         let path = self.object_path(kind, id);
+        require_regular_object(&path, "read")?;
         let bytes = fs::read(&path).map_err(|error| io_error("read", &path, error))?;
         let actual = ObjectId::from_content(&bytes);
         if actual != id {
@@ -268,6 +305,7 @@ impl Vault {
     /// Verify an object without loading it all into memory.
     pub fn verify_object(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
         let path = self.object_path(kind, id);
+        require_regular_object(&path, "read")?;
         let actual = hash_file(&path)?;
         if actual != id {
             return Err(Error::CorruptObject {
@@ -305,46 +343,109 @@ impl Vault {
     pub fn pin_snapshot(&self, id: ObjectId) -> Result<SnapshotPin> {
         let _lock = self.lock()?;
         let pins = self.root.join("pins");
-        platform::create_private_dir_all(&pins)
-            .map_err(|error| io_error("create pins directory", &pins, error))?;
-        write_atomic_path(&pins.join(id.to_hex()), b"pin\n")?;
+        ensure_or_create_private_dir(&pins, "pins directory")?;
+
+        let (mut temp, mut file) = create_unique_temp_file(&pins)?;
+        file.write_all(b"pin\n")
+            .map_err(|error| io_error("write pin", temp.path(), error))?;
+        platform::sync_file(&file).map_err(|error| io_error("sync pin", temp.path(), error))?;
+        file.lock()
+            .map_err(|error| io_error("lock pin", temp.path(), error))?;
+
+        let mut final_path = None;
+        for _ in 0..MAX_PIN_NAME_ATTEMPTS {
+            let candidate = unique_pin_path(&pins, id);
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    final_path = Some(candidate);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) => return Err(io_error("stat", &candidate, error)),
+            }
+        }
+        let Some(final_path) = final_path else {
+            return Err(io_error(
+                "create pin",
+                &pins,
+                io::Error::new(io::ErrorKind::AlreadyExists, "pin name collided repeatedly"),
+            ));
+        };
+
+        fs::rename(temp.path(), &final_path)
+            .map_err(|error| io_error("rename pin", &final_path, error))?;
+        temp.disarm();
+        platform::sync_dir(&pins).map_err(|error| io_error("sync directory", &pins, error))?;
+        register_pin(&final_path);
         Ok(SnapshotPin {
             vault: self.clone(),
-            id,
+            path: final_path,
+            file: Some(file),
         })
     }
 
-    fn unpin_snapshot(&self, id: ObjectId) -> Result<()> {
+    fn unpin_snapshot(&self, path: &Path) -> Result<()> {
         let _lock = self.lock()?;
-        let path = self.root.join("pins").join(id.to_hex());
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    let _ = platform::sync_dir(parent);
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_error("remove pin", &path, error)),
+            Err(error) => Err(io_error("remove pin", path, error)),
         }
     }
 
     /// Snapshot ids currently pinned against garbage collection.
-    pub fn pinned_snapshots(&self) -> Result<std::collections::HashSet<ObjectId>> {
+    pub fn pinned_snapshots(&self) -> Result<HashSet<ObjectId>> {
+        Ok(self.pin_entries()?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    pub(crate) fn pin_entries(&self) -> Result<Vec<(ObjectId, PathBuf)>> {
         let dir = self.root.join("pins");
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(std::collections::HashSet::new());
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(io_error("read", &dir, error)),
         };
-        let mut ids = std::collections::HashSet::new();
+        let mut pins = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| io_error("read directory entry", &dir, error))?;
+            let path = entry.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("stat", &path, error)),
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                continue;
+            }
             let name = entry.file_name();
-            if let Some(name) = name.to_str()
-                && let Ok(id) = ObjectId::from_hex(name)
-            {
-                ids.insert(id);
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let id_part = name.split('.').next().unwrap_or(name);
+            if let Ok(id) = ObjectId::from_hex(id_part) {
+                pins.push((id, path));
             }
         }
-        Ok(ids)
+        pins.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        Ok(pins)
+    }
+
+    pub(crate) fn remove_pin_file(&self, path: &Path) -> Result<bool> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if let Some(parent) = path.parent() {
+                    let _ = platform::sync_dir(parent);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_error("remove pin", path, error)),
+        }
     }
 
     /// Try to take the project lock without waiting.
@@ -374,12 +475,161 @@ impl Vault {
     }
 
     fn object_exists(&self, path: &Path) -> Result<bool> {
-        match fs::metadata(path) {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidVaultLayout {
+                path: path.to_path_buf(),
+                reason: "object is a symlink",
+            }),
             Ok(metadata) => Ok(metadata.is_file()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io_error("stat", path, error)),
         }
     }
+}
+
+fn active_pins() -> &'static Mutex<HashSet<PathBuf>> {
+    ACTIVE_PINS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_pin(path: &Path) {
+    if let Ok(mut pins) = active_pins().lock() {
+        pins.insert(path.to_path_buf());
+    }
+}
+
+fn unregister_pin(path: &Path) {
+    if let Ok(mut pins) = active_pins().lock() {
+        pins.remove(path);
+    }
+}
+
+pub(crate) fn pin_is_active_in_process(path: &Path) -> bool {
+    match active_pins().lock() {
+        Ok(pins) => pins.contains(path),
+        Err(_) => true,
+    }
+}
+
+fn open_source_nofollow(source: &Path) -> Result<(File, FileFingerprint)> {
+    let before = fs::symlink_metadata(source)
+        .map_err(|error| capture_source_error("stat", source, error))?;
+    if before.file_type().is_symlink() || before.is_dir() {
+        return Err(Error::WorkspaceChanged {
+            path: source.to_path_buf(),
+        });
+    }
+    if !before.is_file() {
+        return Err(Error::NotRegularFile {
+            path: source.to_path_buf(),
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            source,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        let file = match fd {
+            Ok(fd) => File::from(fd),
+            Err(errno) => {
+                let error = io::Error::from(errno);
+                if error.kind() == io::ErrorKind::NotFound {
+                    return Err(Error::WorkspaceChanged {
+                        path: source.to_path_buf(),
+                    });
+                }
+                if fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(Error::WorkspaceChanged {
+                        path: source.to_path_buf(),
+                    });
+                }
+                return Err(capture_source_error("open", source, error));
+            }
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| capture_source_error("stat", source, error))?;
+        if metadata.is_file() {
+            return Ok((file, FileFingerprint::from_metadata(&metadata)));
+        }
+        Err(non_regular_source_error(source))
+    }
+    #[cfg(not(unix))]
+    {
+        let file =
+            File::open(source).map_err(|error| capture_source_error("open", source, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| capture_source_error("stat", source, error))?;
+        if !metadata.is_file() {
+            return Err(Error::WorkspaceChanged {
+                path: source.to_path_buf(),
+            });
+        }
+        Ok((file, FileFingerprint::from_metadata(&metadata)))
+    }
+}
+
+fn non_regular_source_error(source: &Path) -> Error {
+    match fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
+            Error::WorkspaceChanged {
+                path: source.to_path_buf(),
+            }
+        }
+        _ => Error::NotRegularFile {
+            path: source.to_path_buf(),
+        },
+    }
+}
+
+fn copy_source_to_temp(source: &mut File, dir: &Path, source_path: &Path) -> Result<TempPath> {
+    for _ in 0..MAX_TEMP_COLLISION_ATTEMPTS {
+        let candidate = unique_temp_path(dir);
+        match reflink_file_to_path(&*source, &candidate) {
+            Ok(()) => return Ok(TempPath::created(candidate)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::WorkspaceChanged {
+                    path: source_path.to_path_buf(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(io_error("copy", source_path, error));
+            }
+            Err(_) => {
+                source
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|error| capture_source_error("seek", source_path, error))?;
+                match platform::create_temp_file(&candidate) {
+                    Ok(mut destination) => {
+                        let temp = TempPath::created(candidate);
+                        io::copy(source, &mut destination)
+                            .map_err(|error| capture_source_error("copy", source_path, error))?;
+                        return Ok(temp);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(io_error("create temporary file", &candidate, error));
+                    }
+                }
+            }
+        }
+    }
+    Err(io_error(
+        "create temporary file",
+        dir,
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file name collided repeatedly",
+        ),
+    ))
 }
 
 fn capture_source_error(action: &'static str, path: &Path, source: io::Error) -> Error {
@@ -390,6 +640,21 @@ fn capture_source_error(action: &'static str, path: &Path, source: io::Error) ->
     } else {
         io_error(action, path, source)
     }
+}
+
+fn unique_pin_path(pins: &Path, id: ObjectId) -> PathBuf {
+    let sequence = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    pins.join(format!(
+        "{}.{}.{}.{}",
+        id.to_hex(),
+        std::process::id(),
+        nanos,
+        sequence
+    ))
 }
 
 fn validate_format(path: &Path) -> Result<()> {
@@ -420,23 +685,159 @@ fn format_contents() -> String {
 }
 
 fn require_dir(path: &Path, what: &'static str) -> Result<()> {
-    if path.is_dir() {
-        Ok(())
-    } else {
-        Err(Error::InvalidVaultLayout {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        _ => Err(Error::InvalidVaultLayout {
             path: path.to_path_buf(),
             reason: what,
-        })
+        }),
     }
 }
 
 fn require_file(path: &Path, what: &'static str) -> Result<()> {
-    if path.is_file() {
-        Ok(())
-    } else {
-        Err(Error::InvalidVaultLayout {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(()),
+        _ => Err(Error::InvalidVaultLayout {
             path: path.to_path_buf(),
             reason: what,
-        })
+        }),
     }
+}
+
+fn require_regular_object(path: &Path, action: &'static str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: "object is a symlink",
+        }),
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: "object is not a regular file",
+        }),
+        Err(error) => Err(io_error(action, path, error)),
+    }
+}
+
+fn ensure_or_create_private_dir(path: &Path, what: &'static str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: what,
+        }),
+        Ok(metadata) if metadata.is_dir() => platform::set_private_dir(path)
+            .map_err(|error| io_error("secure vault directory", path, error)),
+        Ok(_) => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: what,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            platform::create_private_dir_all(path)
+                .map_err(|error| io_error("create vault directory", path, error))
+        }
+        Err(error) => Err(io_error("stat", path, error)),
+    }
+}
+
+fn ensure_or_create_private_file(path: &Path, what: &'static str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: what,
+        }),
+        Ok(metadata) if metadata.is_file() => platform::set_private_file(path)
+            .map_err(|error| io_error("secure vault file", path, error)),
+        Ok(_) => Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: what,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            platform::open_private_file(path)
+                .map_err(|error| io_error("create vault file", path, error))?;
+            Ok(())
+        }
+        Err(error) => Err(io_error("stat", path, error)),
+    }
+}
+
+fn harden_vault_tree(root: &Path) -> Result<()> {
+    harden_dir(root, SystemTime::now())
+}
+
+fn harden_dir(dir: &Path, now: SystemTime) -> Result<()> {
+    platform::set_private_dir(dir)
+        .map_err(|error| io_error("secure vault directory", dir, error))?;
+    let entries = fs::read_dir(dir).map_err(|error| io_error("read", dir, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read directory entry", dir, error))?;
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("stat", &path, error)),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(Error::InvalidVaultLayout {
+                path,
+                reason: "vault layout contains a symlink",
+            });
+        }
+        if metadata.is_dir() {
+            harden_dir(&path, now)?;
+        } else if metadata.is_file() {
+            if is_stale_temp_file(&path, &metadata, now) {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(io_error("remove stale temporary file", &path, error));
+                    }
+                }
+            } else {
+                match platform::set_private_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error("secure vault file", &path, error)),
+                }
+            }
+        } else {
+            return Err(Error::InvalidVaultLayout {
+                path,
+                reason: "vault layout contains an unsupported file type",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_stale_temp_file(path: &Path, metadata: &fs::Metadata, now: SystemTime) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if !is_temp_file_name(name) {
+        return false;
+    }
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= STALE_TEMP_AGE)
+}
+
+#[cfg(unix)]
+fn is_temp_file_name(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = name.as_bytes();
+    bytes.starts_with(b".tmp-")
+        || bytes.starts_with(b".flash-link-")
+        || bytes.starts_with(b".flash-restore-")
+}
+
+#[cfg(not(unix))]
+fn is_temp_file_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with(".tmp-")
+        || name.starts_with(".flash-link-")
+        || name.starts_with(".flash-restore-")
 }

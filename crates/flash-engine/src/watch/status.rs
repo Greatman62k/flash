@@ -14,6 +14,7 @@ pub struct WatcherStatus {
     pub last_snapshot_ms: Option<u64>,
     pub last_capture_ms: Option<u64>,
     pub last_reconcile_ms: Option<u64>,
+    pub last_reconcile_started_ms: Option<u64>,
     pub pending: bool,
     pub oldest_pending_ms: Option<u64>,
     pub last_event_ms: Option<u64>,
@@ -22,19 +23,26 @@ pub struct WatcherStatus {
     pub error: Option<String>,
     pub event_error: Option<String>,
     pub watch_error: Option<String>,
+    pub tracked_files_error: Option<String>,
+    pub status_error: Option<String>,
     pub skipped_files: Vec<PathBuf>,
 }
 
 impl WatcherStatus {
     /// Persist this status atomically in the vault.
     pub fn write(&self, vault_root: &Path) -> Result<()> {
-        let mut text = String::from("flash-watcher 2\n");
+        let mut text = String::from("flash-watcher 3\n");
         let _ = writeln!(&mut text, "pid={}", self.pid);
         let _ = writeln!(&mut text, "updated_ms={}", self.updated_ms);
         let _ = writeln!(&mut text, "last_check_ms={}", self.last_check_ms);
         write_optional_u64(&mut text, "last_snapshot_ms", self.last_snapshot_ms);
         write_optional_u64(&mut text, "last_capture_ms", self.last_capture_ms);
         write_optional_u64(&mut text, "last_reconcile_ms", self.last_reconcile_ms);
+        write_optional_u64(
+            &mut text,
+            "last_reconcile_started_ms",
+            self.last_reconcile_started_ms,
+        );
         let _ = writeln!(&mut text, "pending={}", u8::from(self.pending));
         write_optional_u64(&mut text, "oldest_pending_ms", self.oldest_pending_ms);
         write_optional_u64(&mut text, "last_event_ms", self.last_event_ms);
@@ -54,6 +62,16 @@ impl WatcherStatus {
             &mut text,
             "watch_error={}",
             single_line(self.watch_error.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(
+            &mut text,
+            "tracked_files_error={}",
+            single_line(self.tracked_files_error.as_deref().unwrap_or(""))
+        );
+        let _ = writeln!(
+            &mut text,
+            "status_error={}",
+            single_line(self.status_error.as_deref().unwrap_or(""))
         );
         let mut skipped = self.skipped_files.clone();
         skipped.sort();
@@ -88,9 +106,17 @@ impl WatcherStatus {
     /// Whether the watcher is fresh and has no known problem.
     pub fn is_protected(&self, now_ms: u64, max_age_ms: u64) -> bool {
         self.is_fresh(now_ms, max_age_ms)
+            && !self.pending
+            && self.last_reconcile_ms.is_some()
+            && self
+                .last_event_ms
+                .zip(self.last_reconcile_ms)
+                .is_none_or(|(event_ms, reconcile_ms)| event_ms <= reconcile_ms)
             && self.error.is_none()
             && self.event_error.is_none()
             && self.watch_error.is_none()
+            && self.tracked_files_error.is_none()
+            && self.status_error.is_none()
             && !self.degraded
             && !self.reconciling
     }
@@ -188,6 +214,7 @@ fn parse_optional_u64(status_path: &Path, key: &str, value: &str) -> Result<Opti
                 "last_snapshot_ms" => "invalid last_snapshot_ms",
                 "last_capture_ms" => "invalid last_capture_ms",
                 "last_reconcile_ms" => "invalid last_reconcile_ms",
+                "last_reconcile_started_ms" => "invalid last_reconcile_started_ms",
                 "oldest_pending_ms" => "invalid oldest_pending_ms",
                 "last_event_ms" => "invalid last_event_ms",
                 _ => "invalid numeric field",
@@ -209,7 +236,10 @@ fn parse_bool(status_path: &Path, value: &str) -> Result<bool> {
 fn parse_status(path: &Path, contents: &str) -> Result<WatcherStatus> {
     let mut lines = contents.lines();
     let header = lines.next();
-    if !matches!(header, Some("flash-watcher 1" | "flash-watcher 2")) {
+    if !matches!(
+        header,
+        Some("flash-watcher 1" | "flash-watcher 2" | "flash-watcher 3")
+    ) {
         return Err(Error::InvalidWatcherStatus {
             path: path.to_path_buf(),
             reason: "missing or unsupported header",
@@ -236,6 +266,9 @@ fn parse_status(path: &Path, contents: &str) -> Result<WatcherStatus> {
             "last_reconcile_ms" => {
                 status.last_reconcile_ms = parse_optional_u64(path, key, value)?;
             }
+            "last_reconcile_started_ms" => {
+                status.last_reconcile_started_ms = parse_optional_u64(path, key, value)?;
+            }
             "pending" => status.pending = parse_bool(path, value)?,
             "oldest_pending_ms" => {
                 status.oldest_pending_ms = parse_optional_u64(path, key, value)?;
@@ -248,6 +281,12 @@ fn parse_status(path: &Path, contents: &str) -> Result<WatcherStatus> {
             "error" if !value.is_empty() => status.error = Some(value.to_string()),
             "event_error" if !value.is_empty() => status.event_error = Some(value.to_string()),
             "watch_error" if !value.is_empty() => status.watch_error = Some(value.to_string()),
+            "tracked_files_error" if !value.is_empty() => {
+                status.tracked_files_error = Some(value.to_string());
+            }
+            "status_error" if !value.is_empty() => {
+                status.status_error = Some(value.to_string());
+            }
             "skipped" => status.skipped_files.push(decode_path(path, value)?),
             _ => {}
         }

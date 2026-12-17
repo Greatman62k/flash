@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use notify::Event;
 
@@ -19,25 +19,30 @@ fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> boo
     let Ok(relative) = path.strip_prefix(workspace) else {
         return false;
     };
-    if is_skipped(relative, config) {
+    if is_skipped(workspace, relative, config) {
         return false;
     }
     !matches!(
-        fs::metadata(path),
+        fs::symlink_metadata(path),
         Ok(metadata) if metadata.is_file() && metadata.len() > config.max_timeline_bytes
     )
 }
 
-fn is_skipped(relative: &Path, config: &WatchConfig) -> bool {
+fn is_skipped(workspace: &Path, relative: &Path, config: &WatchConfig) -> bool {
     let mut inside_skipped = false;
+    let mut prefix = PathBuf::new();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             continue;
         };
-        if config
-            .skip_directories
-            .iter()
-            .any(|skip| skip.as_os_str() == name)
+        prefix.push(name);
+        let is_directory =
+            fs::symlink_metadata(workspace.join(&prefix)).is_ok_and(|metadata| metadata.is_dir());
+        if is_directory
+            && config
+                .skip_directories
+                .iter()
+                .any(|skip| skip.as_os_str() == name)
         {
             inside_skipped = true;
         }

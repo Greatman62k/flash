@@ -1,6 +1,8 @@
 //! Small platform-specific filesystem operations.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -29,6 +31,16 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
 pub fn set_private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to change permissions through a symlink",
+        ));
+    }
+    if metadata.permissions().mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
@@ -43,7 +55,22 @@ pub fn set_private_dir(_path: &Path) -> io::Result<()> {
 pub fn set_private_file(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to change permissions through a symlink",
+        ));
+    }
+    if metadata.permissions().mode() & 0o7777 == 0o600 {
+        return Ok(());
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(unix)]
+fn set_private_file_fd(file: &File) -> io::Result<()> {
+    rustix::fs::fchmod(file, rustix::fs::Mode::from(0o600)).map_err(io::Error::from)
 }
 
 /// Enforce private file permissions.
@@ -54,30 +81,59 @@ pub fn set_private_file(_path: &Path) -> io::Result<()> {
 
 /// Open a vault file, creating it privately when missing.
 pub fn open_private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from(0o600),
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(fd);
+        set_private_file_fd(&file)?;
+        Ok(file)
     }
-    let file = options.open(path)?;
-    set_private_file(path)?;
-    Ok(file)
+    #[cfg(not(unix))]
+    {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        let file = options.open(path)?;
+        set_private_file(path)?;
+        Ok(file)
+    }
 }
 
 /// Create a new private temporary file.
 pub fn create_temp_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let fd = rustix::fs::openat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::CREATE
+                | rustix::fs::OFlags::EXCL
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::from(0o600),
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(fd);
+        set_private_file_fd(&file)?;
+        Ok(file)
     }
-    let file = options.open(path)?;
-    set_private_file(path)?;
-    Ok(file)
+    #[cfg(not(unix))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let file = options.open(path)?;
+        set_private_file(path)?;
+        Ok(file)
+    }
 }
 
 /// Flush a file to durable storage.
@@ -93,6 +149,29 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 }
 
 /// Flush a directory entry to durable storage.
+#[cfg(target_os = "macos")]
+pub fn sync_dir(path: &Path) -> io::Result<()> {
+    let file = File::open(path)?;
+    match rustix::fs::fcntl_fullfsync(&file) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let error = io::Error::from(error);
+            // Some macOS filesystems reject F_FULLFSYNC on directories.
+            // Fall back to fsync only for unsupported operations.
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) {
+                file.sync_all()
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Flush a directory entry to durable storage.
+#[cfg(not(target_os = "macos"))]
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }

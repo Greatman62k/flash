@@ -2,12 +2,14 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::ObjectId;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+const MAX_TEMP_NAME_ATTEMPTS: usize = 32;
 
 pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     write_atomic_path(&dir.join(name), bytes)
@@ -18,15 +20,35 @@ pub(crate) fn write_atomic_path(target: &Path, bytes: &[u8]) -> Result<()> {
         path: target.to_path_buf(),
         reason: "target has no parent directory",
     })?;
-    let temp = TempPath::new(unique_temp_path(parent));
-    let mut file = platform::create_temp_file(temp.path())
-        .map_err(|error| io_error("create temporary file", temp.path(), error))?;
+    let (temp, mut file) = create_unique_temp_file(parent)?;
     file.write_all(bytes)
         .map_err(|error| io_error("write temporary file", temp.path(), error))?;
     platform::sync_file(&file)
         .map_err(|error| io_error("sync temporary file", temp.path(), error))?;
     drop(file);
     rename_temp(temp, target, parent)
+}
+
+/// Create a new temp file in `dir`, retrying unique names on collision.
+pub(crate) fn create_unique_temp_file(dir: &Path) -> Result<(TempPath, File)> {
+    let mut last_path = dir.to_path_buf();
+    for _ in 0..MAX_TEMP_NAME_ATTEMPTS {
+        let path = unique_temp_path(dir);
+        last_path = path.clone();
+        match platform::create_temp_file(&path) {
+            Ok(file) => return Ok((TempPath::created(path), file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_error("create temporary file", &path, error)),
+        }
+    }
+    Err(io_error(
+        "create temporary file",
+        &last_path,
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file name collided repeatedly",
+        ),
+    ))
 }
 
 pub(crate) fn rename_temp(mut temp: TempPath, target: &Path, parent: &Path) -> Result<()> {
@@ -61,7 +83,11 @@ pub(crate) fn io_error(action: &'static str, path: &Path, source: io::Error) -> 
 
 pub(crate) fn unique_temp_path(dir: &Path) -> PathBuf {
     let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".tmp-{}-{sequence}", std::process::id()))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(".tmp-{}-{sequence}-{nanos}", std::process::id()))
 }
 
 pub(crate) struct TempPath {
@@ -70,7 +96,18 @@ pub(crate) struct TempPath {
 }
 
 impl TempPath {
+    /// A path that has not been created yet. Dropping it must never delete a
+    /// pre-existing file that happened to use the same name.
+    #[cfg(test)]
     pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: false,
+        }
+    }
+
+    /// A path this process created exclusively and owns until renamed or dropped.
+    pub(crate) fn created(path: PathBuf) -> Self {
         Self {
             path,
             remove_on_drop: true,
@@ -81,7 +118,7 @@ impl TempPath {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.remove_on_drop = false;
     }
 }
@@ -91,5 +128,26 @@ impl Drop for TempPath {
         if self.remove_on_drop {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collision_with_an_existing_temp_path_does_not_delete_it() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("collision");
+        fs::write(&path, b"keep").expect("write existing file");
+
+        let temp_path = TempPath::new(path.clone());
+        assert!(
+            platform::create_temp_file(temp_path.path()).is_err(),
+            "create_new must fail on collision"
+        );
+        drop(temp_path);
+
+        assert_eq!(fs::read(&path).expect("read existing file"), b"keep");
     }
 }

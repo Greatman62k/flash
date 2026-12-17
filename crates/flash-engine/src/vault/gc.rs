@@ -1,10 +1,11 @@
 //! Retention and garbage collection.
 
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::history::history;
+use crate::history::{HistoryEntry, history};
 use crate::types::{ObjectId, SnapshotKind};
 use crate::vault::Vault;
 use crate::vault::objects::ObjectKind;
@@ -27,11 +28,7 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
     let latest_guard = entries
         .iter()
         .position(|entry| entry.snapshot.kind == SnapshotKind::Guard);
-    let pinned = vault.pinned_snapshots()?;
     let mut kept = HashSet::new();
-    for id in &pinned {
-        kept.insert(*id);
-    }
     for (index, entry) in entries.iter().enumerate() {
         let recent = entry.snapshot.time_ms.saturating_add(retention_ms) >= now_ms;
         let latest = index == 0;
@@ -49,19 +46,93 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
         marked.insert((ObjectKind::Snapshot, entry.id));
         mark_tree(vault, entry.snapshot.root, &mut marked)?;
     }
-    for id in &pinned {
-        if entries.iter().any(|entry| entry.id == *id) {
+
+    let mut pin_paths: HashMap<ObjectId, Vec<PathBuf>> = HashMap::new();
+    for (id, path) in vault.pin_entries()? {
+        pin_paths.entry(id).or_default().push(path);
+    }
+    for (id, paths) in pin_paths {
+        let mut active = false;
+        for path in &paths {
+            if pin_is_active(path) {
+                active = true;
+            } else {
+                vault.remove_pin_file(path)?;
+            }
+        }
+        if !active || kept.contains(&id) {
             continue;
         }
-        let snapshot = vault.read_snapshot(*id)?;
-        marked.insert((ObjectKind::Snapshot, *id));
-        mark_tree(vault, snapshot.root, &mut marked)?;
+        if mark_pinned_snapshot(vault, id, &entries, &mut marked)? {
+            kept.insert(id);
+        } else {
+            // The snapshot is missing or damaged. Keeping the pin would make
+            // every later GC fail; remove it and let the objects be collected.
+            for path in &paths {
+                vault.remove_pin_file(path)?;
+            }
+        }
     }
+
     let removed_objects = remove_unmarked(vault, &marked)?;
     Ok(GcReport {
         kept_snapshots: kept.len(),
         removed_objects,
     })
+}
+
+fn pin_is_active(path: &Path) -> bool {
+    if crate::vault::objects::pin_is_active_in_process(path) {
+        return true;
+    }
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => true,
+    }
+}
+
+fn mark_pinned_snapshot(
+    vault: &Vault,
+    id: ObjectId,
+    entries: &[HistoryEntry],
+    marked: &mut HashSet<(ObjectKind, ObjectId)>,
+) -> Result<bool> {
+    let snapshot = match entries.iter().find(|entry| entry.id == id) {
+        Some(entry) => entry.snapshot.clone(),
+        None => match vault.read_snapshot(id) {
+            Ok(snapshot) => snapshot,
+            Err(error) if is_tolerated_pinned_error(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        },
+    };
+    let mut extra = HashSet::new();
+    extra.insert((ObjectKind::Snapshot, id));
+    match mark_tree(vault, snapshot.root, &mut extra) {
+        Ok(()) => {
+            marked.extend(extra);
+            Ok(true)
+        }
+        Err(error) if is_tolerated_pinned_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_tolerated_pinned_error(error: &Error) -> bool {
+    match error {
+        Error::CorruptObject { .. }
+        | Error::MalformedSnapshot { .. }
+        | Error::UnsupportedSnapshotVersion { .. }
+        | Error::MalformedTree { .. }
+        | Error::UnsupportedTreeVersion { .. } => true,
+        Error::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 fn mark_tree(
