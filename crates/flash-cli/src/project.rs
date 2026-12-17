@@ -241,6 +241,17 @@ fn validate_real_git(
     if !candidate.is_absolute() || candidate.starts_with(wrapper_dir) {
         return None;
     }
+    let parent = candidate.parent()?;
+    let filename = candidate.file_name()?;
+    let canonical_parent = fs::canonicalize(parent).ok()?;
+    let candidate_without_final_symlink = canonical_parent.join(filename);
+    let canonical_wrapper_dir = match fs::canonicalize(wrapper_dir) {
+        Ok(path) => path,
+        Err(_) => wrapper_dir.to_path_buf(),
+    };
+    if candidate_without_final_symlink.starts_with(&canonical_wrapper_dir) {
+        return None;
+    }
     let canonical = fs::canonicalize(candidate).ok()?;
     if !canonical.is_file() || !is_executable(&canonical) {
         return None;
@@ -608,6 +619,27 @@ mod tests {
         assert!(validate_real_git(Path::new("bin/git"), &wrapper_dir, None).is_none());
         assert!(validate_real_git(&wrapper, &wrapper_dir, None).is_none());
         assert_eq!(validate_real_git(&real, &wrapper_dir, None), Some(current));
+    }
+
+    #[test]
+    fn validate_real_git_rejects_wrapper_through_symlinked_parent() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("create bin");
+        let real = temp.path().join("real-git");
+        executable(&real);
+        let wrapper = bin.join("git");
+        std::os::unix::fs::symlink(&real, &wrapper).expect("symlink wrapper");
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&home, &alias).expect("symlink home");
+        let aliased_wrapper = alias.join("bin").join("git");
+        let wrapper_dir = fs::canonicalize(&bin).expect("canonical bin");
+
+        assert!(
+            validate_real_git(&aliased_wrapper, &wrapper_dir, None).is_none(),
+            "wrapper reached through a symlinked parent must be rejected"
+        );
     }
 
     #[test]
