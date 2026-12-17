@@ -572,9 +572,11 @@ fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Resu
                 actual,
             });
         }
-        fchmod(&temp_file, Mode::from_raw_mode(file.mode)).map_err(|error| {
-            io_error("set permissions on", &root.join(&file.path), error.into())
-        })?;
+        fchmod(
+            &temp_file,
+            mode_from_u32(file.mode, &root.join(&file.path))?,
+        )
+        .map_err(|error| io_error("set permissions on", &root.join(&file.path), error.into()))?;
         platform::sync_file(&temp_file)
             .map_err(|error| io_error("sync", &root.join(&file.path), error))?;
         drop(temp_file);
@@ -630,6 +632,15 @@ fn write_symlink_atomic(root: &Path, relative: &Path, _link_target: &Path) -> Re
 }
 
 #[cfg(unix)]
+fn mode_from_u32(mode: u32, path: &Path) -> Result<rustix::fs::Mode> {
+    let raw = u16::try_from(mode).map_err(|_| Error::InvalidWorkspace {
+        path: path.to_path_buf(),
+        reason: "permission mode is out of range",
+    })?;
+    Ok(rustix::fs::Mode::from_raw_mode(raw.into()))
+}
+
+#[cfg(unix)]
 fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, chmodat, fchmod, open, openat, statat};
 
@@ -637,7 +648,7 @@ fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
     if relative.as_os_str().is_empty() {
         match open(root, flags, Mode::empty()) {
             Ok(fd) => {
-                return fchmod(&fd, Mode::from_raw_mode(mode))
+                return fchmod(&fd, mode_from_u32(mode, root)?)
                     .map_err(|error| io_error("set permissions on", root, error.into()));
             }
             Err(error) if error == rustix::io::Errno::ACCESS => {
@@ -649,7 +660,7 @@ fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
                         reason: "refusing to change permissions through a symlink",
                     });
                 }
-                return chmodat(CWD, root, Mode::from_raw_mode(mode), AtFlags::empty())
+                return chmodat(CWD, root, mode_from_u32(mode, root)?, AtFlags::empty())
                     .map_err(|error| io_error("set permissions on", root, error.into()));
             }
             Err(error) => {
@@ -662,7 +673,7 @@ fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
     let parent_fd = open_subdir(&root_fd, &parent, false)?;
     let target = root.join(relative);
     match openat(&parent_fd, &name, flags, Mode::empty()) {
-        Ok(fd) => fchmod(&fd, Mode::from_raw_mode(mode))
+        Ok(fd) => fchmod(&fd, mode_from_u32(mode, &target)?)
             .map_err(|error| io_error("set permissions on", &target, error.into())),
         Err(error) if error == rustix::io::Errno::ACCESS => {
             let stat = statat(&parent_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
@@ -676,7 +687,7 @@ fn set_mode(root: &Path, relative: &Path, mode: u32) -> Result<()> {
             chmodat(
                 &parent_fd,
                 &name,
-                Mode::from_raw_mode(mode),
+                mode_from_u32(mode, &target)?,
                 AtFlags::empty(),
             )
             .map_err(|error| io_error("set permissions on", &target, error.into()))
