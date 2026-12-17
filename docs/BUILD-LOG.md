@@ -12,3 +12,8 @@
 | 2026-12-17 | T08: Command classifier | Codex |  | CI passed on Ubuntu and macOS; table tests cover guarded commands, options, and aliases. |
 | 2026-12-17 | T09: Git wrapper and blocking | Codex |  | CI passed on Ubuntu and macOS; S6 and S7 tests pass; actual disk-full condition not verified, vault write failure tested instead. |
 | 2026-12-17 | T10: Undo | Codex |  | CI passed on Ubuntu and macOS; S8 tests pass for reset, clean, checkout, restore, and branch delete. |
+| 2026-12-17 | T11: Watcher and timeline | Codex |  | CI passed on Ubuntu and macOS; S9 and S10 tests pass; notify dropped-event rescans handled via `need_rescan()`. |
+| 2026-12-17 | T12: setup, on, off, doctor, auto-enroll | Codex |  | CI passed on Ubuntu and macOS; setup/wrapper/auto-enroll tests pass; real shell login and non-interactive PATH behavior not verified. |
+| 2026-12-17 | T13: Background service | Codex |  | CI passed on Ubuntu and macOS; systemd and launchd unit generation tests pass; actual start-at-login and crash restart not verified. |
+| 2026-12-17 | T14: Status with protection lag | Codex |  | CI passed on Ubuntu and macOS; S11 tests pass; skipped-file listing not implemented or verified. |
+| 2026-12-17 | T15: Retention and free-space floor | Codex |  | CI passed on Ubuntu and macOS; S12 GC safety test passes; actual low-disk condition not verified, free-space check logic is in place. |
