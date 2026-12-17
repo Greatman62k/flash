@@ -45,12 +45,16 @@ pub(super) fn classify_fetch(args: &[OsString]) -> Classification {
         ],
         &['j', 'o'],
     );
+    let forced_refspec = (0..parsed.positional_count())
+        .filter_map(|index| parsed.positional(index))
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"+"));
     if parsed.has_short('f')
         || parsed.has_short('p')
         || parsed.has_short('P')
         || parsed.has_long("force")
         || parsed.has_long("prune")
         || parsed.has_long("prune-tags")
+        || forced_refspec
     {
         Classification::guard("fetch prune or force")
     } else {
