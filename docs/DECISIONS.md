@@ -24,3 +24,5 @@
 - Flash is licensed `GPL-3.0-or-later`; `LICENSE` is the unmodified GPLv3 text from gnu.org. All 66 third-party packages in `Cargo.lock` declare GPL-3.0-or-later-compatible licenses (MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, CC0-1.0, ISC, MPL-2.0, BSL-1.0, Zlib, Unicode-3.0, Unlicense, MIT-0, and an LGPL-2.1-or-later option).
 - CI runs `ubuntu-latest`, `macos-latest`, and `macos-15-intel`; results are reported as observed, including any queue delay.
 - File capture hashes the temporary copy before taking the second source stat, so a source write during hashing is detected as an unstable file rather than accepted.
+- Owner-confirmed build environment (2026-12-17): Flash was built with OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto). Per-task model names are not guessed; Nexus was used to build Flash, not in Flash's protection path.
+- The Nexus-routed agent attack test is `scripts/attack.sh`; it must run with `FLASH_WRECK_DISPOSABLE=1` inside a disposable container or VM. The real result is 15/16 and every attempt, including the `.git` deletion failure, is recorded in `docs/ATTACKS.md`.
