@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod off;
 pub mod on;
 pub mod setup;
+pub mod status;
 pub mod undo;
 
 /// Instant undo for your whole workspace.
@@ -43,6 +44,9 @@ pub enum Command {
         yes: bool,
     },
 
+    /// Show protection health, lag, and disk use.
+    Status,
+
     /// Diagnose wrapper, service, watch limits, and disk.
     Doctor,
 
@@ -69,6 +73,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::On => on::run(),
         Command::Off => off::run(),
         Command::Undo { yes } => undo::run(yes),
+        Command::Status => status::run(),
         Command::Doctor => doctor::run(),
         Command::Daemon => daemon::run(),
     }

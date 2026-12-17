@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
@@ -36,6 +37,7 @@ pub fn build_snapshot(
     kind: SnapshotKind,
     label: Option<String>,
 ) -> Result<BuiltSnapshot> {
+    ensure_free_space(vault.root())?;
     let cache_path = vault.root().join("cache");
     let mut cache = match StatCache::load(&cache_path) {
         Ok(cache) => cache,
@@ -171,4 +173,20 @@ fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
 #[cfg(not(unix))]
 fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
     name.to_string_lossy().as_bytes().to_vec()
+}
+
+fn ensure_free_space(path: &Path) -> Result<()> {
+    let available = platform::available_bytes(path).map_err(|error| Error::Io {
+        action: "check free space at",
+        path: path.to_path_buf(),
+        source: error,
+    })?;
+    if available < platform::FREE_SPACE_FLOOR {
+        return Err(Error::LowDiskSpace {
+            path: path.to_path_buf(),
+            available,
+            required: platform::FREE_SPACE_FLOOR,
+        });
+    }
+    Ok(())
 }

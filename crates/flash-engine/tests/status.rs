@@ -1,0 +1,89 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::thread;
+use std::time::Duration;
+
+use flash_engine::status::project_status;
+use flash_engine::vault::Vault;
+use flash_engine::watch::{WatchConfig, WatcherHandle, WatcherStatus};
+use tempfile::tempdir;
+
+#[test]
+fn s11_status_never_says_protected_without_a_fresh_watcher() {
+    let temp = tempdir().expect("temp dir");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    assert!(
+        !project_status(&vault, 10_000, 5_000)
+            .expect("status")
+            .protected
+    );
+
+    let fresh = WatcherStatus {
+        pid: 1,
+        updated_ms: 10_000,
+        last_check_ms: 10_000,
+        last_snapshot_ms: Some(10_000),
+        error: None,
+        watch_error: None,
+    };
+    fresh.write(vault.root()).expect("write fresh status");
+    assert!(
+        project_status(&vault, 10_000, 5_000)
+            .expect("status")
+            .protected
+    );
+
+    let stale = WatcherStatus {
+        updated_ms: 1_000,
+        ..fresh.clone()
+    };
+    stale.write(vault.root()).expect("write stale status");
+    assert!(
+        !project_status(&vault, 10_000, 5_000)
+            .expect("status")
+            .protected
+    );
+
+    let errored = WatcherStatus {
+        error: Some("save failed".to_string()),
+        ..fresh
+    };
+    errored.write(vault.root()).expect("write error status");
+    assert!(
+        !project_status(&vault, 10_000, 5_000)
+            .expect("status")
+            .protected
+    );
+}
+
+#[test]
+fn watcher_writes_a_fresh_status() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let config = WatchConfig {
+        debounce: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+        rescan_interval: Duration::from_millis(200),
+        fallback_scan_interval: Duration::from_millis(200),
+        heartbeat_interval: Duration::from_millis(50),
+        ..WatchConfig::default()
+    };
+    let watcher = WatcherHandle::start(&vault, &workspace, config).expect("start watcher");
+    let mut status = None;
+    for _ in 0..100 {
+        status = WatcherStatus::read(vault.root()).expect("read status");
+        if status.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    watcher.stop();
+    let status = status.expect("watcher status");
+    assert!(status.error.is_none());
+    assert!(status.watch_error.is_none());
+    assert!(status.is_fresh(status.updated_ms, 5_000));
+}

@@ -53,7 +53,7 @@ pub fn find_workspace(start: &Path) -> Result<PathBuf> {
 }
 
 /// Free-space floor used before auto-enrollment and protected writes.
-pub const FREE_SPACE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
+pub const FREE_SPACE_FLOOR: u64 = flash_engine::platform::FREE_SPACE_FLOOR;
 
 /// Current user's home directory.
 pub fn home_dir() -> Result<PathBuf> {

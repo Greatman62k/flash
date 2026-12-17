@@ -18,6 +18,7 @@ pub fn history(vault: &Vault) -> Result<Vec<HistoryEntry>> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut current = vault.read_head()?;
+    let mut first = true;
 
     while let Some(id) = current {
         if !seen.insert(id) {
@@ -25,7 +26,12 @@ pub fn history(vault: &Vault) -> Result<Vec<HistoryEntry>> {
                 reason: "snapshot chain contains a cycle",
             });
         }
-        let snapshot = vault.read_snapshot(id)?;
+        let snapshot = match vault.read_snapshot(id) {
+            Ok(snapshot) => snapshot,
+            Err(error) if !first && is_not_found(&error) => break,
+            Err(error) => return Err(error),
+        };
+        first = false;
         current = snapshot.parent;
         entries.push(HistoryEntry { id, snapshot });
     }
@@ -39,4 +45,8 @@ pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
         .into_iter()
         .find(|entry| entry.snapshot.kind == SnapshotKind::Guard)
         .map(|entry| entry.id))
+}
+
+fn is_not_found(error: &Error) -> bool {
+    matches!(error, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
 }

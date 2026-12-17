@@ -19,7 +19,7 @@ const FORMAT_VERSION: u8 = 1;
 const MAX_CAPTURE_ATTEMPTS: usize = 4;
 
 /// The kind of object stored in the vault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
     Blob,
     Tree,
@@ -27,7 +27,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    fn directory(self) -> &'static str {
+    pub(crate) fn directory(self) -> &'static str {
         match self {
             Self::Blob => "blob",
             Self::Tree => "tree",

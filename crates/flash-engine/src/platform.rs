@@ -4,6 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+/// Free-space floor for protected writes.
+pub const FREE_SPACE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Create a directory tree with private directory permissions.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -92,4 +95,10 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 /// Flush a directory entry to durable storage.
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+
+/// Available bytes on the filesystem containing `path`.
+pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    let stat = rustix::fs::statvfs(path).map_err(io::Error::from)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }

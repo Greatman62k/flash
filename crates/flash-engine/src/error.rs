@@ -87,11 +87,23 @@ pub enum Error {
     #[error("the filesystem watcher has stopped; restart the daemon or run `flash doctor`")]
     WatcherStopped,
 
+    #[error("invalid watcher status at {path}: {reason}; restart the daemon or run `flash doctor`")]
+    InvalidWatcherStatus { path: PathBuf, reason: &'static str },
+
     #[error("file {path} changed while it was being saved; retry after writes stop")]
     UnstableFile { path: PathBuf },
 
     #[error("path {path} is not a regular file; point Flash at a regular file")]
     NotRegularFile { path: PathBuf },
+
+    #[error(
+        "not enough free space at {path}: {available} bytes available, need {required}; free space and retry"
+    )]
+    LowDiskSpace {
+        path: PathBuf,
+        available: u64,
+        required: u64,
+    },
 }
 
 /// Engine result type.
