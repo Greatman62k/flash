@@ -632,12 +632,23 @@ fn write_symlink_atomic(root: &Path, relative: &Path, _link_target: &Path) -> Re
 }
 
 #[cfg(unix)]
-fn mode_from_u32(mode: u32, path: &Path) -> Result<rustix::fs::Mode> {
-    let raw = u16::try_from(mode).map_err(|_| Error::InvalidWorkspace {
+fn checked_mode(mode: u32, path: &Path) -> Result<u16> {
+    u16::try_from(mode).map_err(|_| Error::InvalidWorkspace {
         path: path.to_path_buf(),
         reason: "permission mode is out of range",
-    })?;
-    Ok(rustix::fs::Mode::from_raw_mode(raw.into()))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mode_from_u32(mode: u32, path: &Path) -> Result<rustix::fs::Mode> {
+    Ok(rustix::fs::Mode::from_raw_mode(checked_mode(mode, path)?))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn mode_from_u32(mode: u32, path: &Path) -> Result<rustix::fs::Mode> {
+    Ok(rustix::fs::Mode::from_raw_mode(u32::from(checked_mode(
+        mode, path,
+    )?)))
 }
 
 #[cfg(unix)]
