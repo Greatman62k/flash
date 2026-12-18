@@ -87,3 +87,6 @@
 
 - The daemon schedules garbage collection for every active project at startup and hourly after that. Each run opens the project vault and calls `collect_garbage` with `DEFAULT_RETENTION_MS` (7 days) in a background thread; the engine takes the vault lock, keeps the latest snapshot, the latest guard snapshot and their objects, honors active pins, and prunes the rest. GC failures are logged; successful runs stay silent.
 - `undo_in_place` now uses the same exact restore as the `flash undo` command. Exact undo removes files and `.git` state directories created after the guard snapshot, including `.git/rebase-merge` left by a conflicted rebase; the engine and CLI regression tests both run a real conflicted rebase.
+
+- CLI progress is an inline terminal UI, not a full-screen TUI. `Ui` in `flash-cli/src/output.rs` uses ANSI colours and in-place step/progress lines only when stdout is a terminal, `TERM` is not `dumb`, `CI` is unset and `FLASH_UI` is not `plain`; `NO_COLOR` disables colour. Piped/CI output stays the previous plain lines, so scripts and broken-pipe behaviour are unchanged. No raw mode, alternate screen or new dependency is used, and the Git guard never renders UI. `setup`, `on`, `doctor`, `status`, `checkpoint`, `restore`, `undo`, `off` and `allow-once` use it.
+

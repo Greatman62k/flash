@@ -21,6 +21,9 @@ cargo install --locked --git https://github.com/Greatman62k/flash.git
 flash setup          # once per machine: Git wrapper and background service
 ```
 
+On an interactive terminal, `flash setup` shows each step as it runs. When output is piped or
+`TERM=dumb`, it stays plain for scripts and CI.
+
 Open a new shell, then in your project:
 
 ```sh
