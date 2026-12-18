@@ -200,6 +200,8 @@ Implemented and tested on Linux:
   checkpoint from about 1.9 s to about 0.65 s, and the 10k ext4 10-change
   checkpoint from about 0.45 s to about 0.2 s. `scripts/bench.sh` measured
   502.5 ms for the 50k checkpoint and 637.9 ms for change-saved latency.
+- CI run 50348986445 passed `ubuntu-latest`, `rust-1.91`, `macos-15-intel`
+  and `macos-latest`.
 
 Not verified here:
 
