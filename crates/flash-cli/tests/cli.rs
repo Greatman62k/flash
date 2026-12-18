@@ -58,3 +58,14 @@ fn no_args_shows_usage_and_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Usage: flash"));
 }
+
+#[test]
+fn setup_command_exposes_system_flag() {
+    let output = flash()
+        .args(["setup", "--help"])
+        .output()
+        .expect("run flash setup --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--system"), "{stdout}");
+}

@@ -758,3 +758,41 @@ fn on_reports_scan_only_mode_instead_of_protected() {
     assert!(stdout.contains("watch limit reached"), "{stdout}");
     assert!(!stdout.contains("flash: protecting"), "{stdout}");
 }
+
+#[test]
+fn system_wrapper_installs_idempotently_and_refuses_other_targets() {
+    let temp = tempdir().expect("temp dir");
+    let system_bin = temp.path().join("system-bin");
+    fs::create_dir_all(&system_bin).expect("create system bin");
+    let flash = PathBuf::from(env!("CARGO_BIN_EXE_flash"));
+    let wrapper = flash_cli::setup::install_system_wrapper(&system_bin, &flash)
+        .expect("install system wrapper");
+    assert_eq!(wrapper, system_bin.join("git"));
+    assert!(
+        fs::symlink_metadata(&wrapper)
+            .expect("wrapper metadata")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::canonicalize(&wrapper).expect("canonical wrapper"),
+        fs::canonicalize(&flash).expect("canonical flash")
+    );
+    let again = flash_cli::setup::install_system_wrapper(&system_bin, &flash)
+        .expect("idempotent system wrapper");
+    assert_eq!(again, wrapper);
+
+    let regular_dir = temp.path().join("regular-bin");
+    fs::create_dir_all(&regular_dir).expect("create regular dir");
+    fs::write(regular_dir.join("git"), b"#!/bin/sh\n").expect("write regular git");
+    let error = flash_cli::setup::install_system_wrapper(&regular_dir, &flash)
+        .expect_err("regular git must be refused");
+    assert!(error.to_string().contains("already exists"), "{error}");
+
+    let other_dir = temp.path().join("other-bin");
+    fs::create_dir_all(&other_dir).expect("create other dir");
+    std::os::unix::fs::symlink("/bin/sh", other_dir.join("git")).expect("symlink other git");
+    let error = flash_cli::setup::install_system_wrapper(&other_dir, &flash)
+        .expect_err("other symlink must be refused");
+    assert!(error.to_string().contains("points to"), "{error}");
+}

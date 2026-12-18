@@ -36,7 +36,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Set up the Git wrapper and shell hooks.
-    Setup,
+    Setup {
+        /// Install a system-wide Git wrapper in /usr/local/bin.
+        #[arg(long)]
+        system: bool,
+    },
 
     /// Run a command with Flash's Git wrapper and shell environment active.
     Run {
@@ -117,7 +121,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
     };
 
     match cli.command {
-        Command::Setup => setup::run(),
+        Command::Setup { system } => setup::run(system),
         Command::Run { command } => run::run(&command),
         Command::On => on::run(),
         Command::Off => off::run(),

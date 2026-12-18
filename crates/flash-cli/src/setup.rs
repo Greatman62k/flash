@@ -292,6 +292,61 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
         .collect()
 }
 
+/// Install a system-wide Git wrapper symlink in `system_bin_dir`.
+pub fn install_system_wrapper(system_bin_dir: &Path, current_exe: &Path) -> Result<PathBuf> {
+    if !system_bin_dir.is_dir() {
+        bail!(
+            "system wrapper directory {} does not exist",
+            system_bin_dir.display()
+        );
+    }
+    let current_exe = fs::canonicalize(current_exe)
+        .with_context(|| format!("canonicalize Flash binary {}", current_exe.display()))?;
+    let wrapper = system_bin_dir.join("git");
+    match fs::symlink_metadata(&wrapper) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = fs::read_link(&wrapper)
+                .with_context(|| format!("read system wrapper {}", wrapper.display()))?;
+            let resolved = resolve_link_target(&wrapper, target);
+            if fs::canonicalize(&resolved).ok().as_ref() == Some(&current_exe) {
+                return Ok(wrapper);
+            }
+            bail!(
+                "system wrapper {} points to {}; move it aside before running `flash setup --system`",
+                wrapper.display(),
+                resolved.display()
+            );
+        }
+        Ok(_) => bail!(
+            "{} already exists and is not a Flash wrapper; move it aside before running `flash setup --system`",
+            wrapper.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("stat {}", wrapper.display()));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        match std::os::unix::fs::symlink(&current_exe, &wrapper) {
+            Ok(()) => Ok(wrapper),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => bail!(
+                "cannot write {}: {error}; run `sudo {} setup --system`",
+                wrapper.display(),
+                current_exe.display()
+            ),
+            Err(error) => {
+                Err(error).with_context(|| format!("create system wrapper {}", wrapper.display()))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        bail!("system Git wrapper installation is not supported on this platform");
+    }
+}
+
 fn install_wrapper(wrapper: &Path, current_exe: &Path) -> Result<()> {
     match fs::symlink_metadata(wrapper) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
