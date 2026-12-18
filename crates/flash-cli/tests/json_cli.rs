@@ -107,7 +107,13 @@ fn status_json_reports_protection_and_errors() {
     assert_eq!(value["version"], 1);
     assert_eq!(value["ok"], true);
     assert_eq!(value["protected"], true);
-    assert_eq!(value["workspace"], workspace.display().to_string());
+    assert_eq!(
+        value["workspace"],
+        fs::canonicalize(&workspace)
+            .expect("canonical workspace")
+            .display()
+            .to_string()
+    );
     assert_eq!(value["skipped_files"][0], "huge.bin");
     assert!(value["disk_bytes"].is_u64());
     assert!(value["free_bytes"].is_u64());
