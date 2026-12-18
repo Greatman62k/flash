@@ -36,30 +36,30 @@ pub struct Cli {
 /// Commands available in this build.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Set up the Git wrapper and shell hooks.
+    /// Set up the Git wrapper, shell hooks, run shims and background service.
     Setup {
-        /// Install a system-wide Git wrapper in /usr/local/bin.
+        /// Install only a system-wide /usr/local/bin/git wrapper (needs write access; run with sudo).
         #[arg(long)]
         system: bool,
     },
 
-    /// Run a command with Flash's Git wrapper and shell environment active.
+    /// Run a command with Flash's Git wrapper, BASH_ENV and run shims active.
     Run {
-        /// Command and arguments to run.
+        /// Command and arguments to run; use -- before a command that starts with '-'.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
 
-    /// Start protecting this project.
+    /// Start protecting this project and save the first snapshot.
     On,
 
-    /// Stop protecting this project.
+    /// Stop protecting this project; guarded commands pass through.
     Off,
 
-    /// Save a checkpoint now.
+    /// Save a verified checkpoint of this project now.
     Checkpoint,
 
-    /// List snapshots and file versions.
+    /// List snapshots, or versions of one path, newest first.
     Log {
         /// Optional path filter.
         path: Option<PathBuf>,
@@ -68,59 +68,59 @@ pub enum Command {
         json: bool,
     },
 
-    /// Restore a snapshot by id or time.
+    /// Restore a snapshot by id or --at time, in place or into --to DIR.
     Restore {
         /// Snapshot id, or workspace-relative paths when --at is used.
         #[arg(value_name = "ID_OR_PATH")]
         targets: Vec<OsString>,
-        /// Restore the newest snapshot at or before this time (Unix seconds/ms or UTC date).
+        /// Restore the newest snapshot at or before this time (Unix seconds/ms or UTC date/time).
         #[arg(long, value_name = "TIME")]
         at: Option<String>,
-        /// Restore into a new or empty directory.
+        /// Restore into a new or empty directory instead of in place.
         #[arg(long)]
         to: Option<PathBuf>,
-        /// Restore in place (the default when --to is omitted).
+        /// Restore into the project (the default when --to is omitted).
         #[arg(long)]
         in_place: bool,
-        /// Remove files not in the snapshot when restoring in place.
+        /// Remove files not in the snapshot (in-place restore only).
         #[arg(long)]
         exact: bool,
-        /// Confirm without an interactive terminal.
+        /// Confirm without an interactive terminal (required with --json for in-place restore).
         #[arg(long)]
         yes: bool,
-        /// Print one JSON object.
+        /// Print one JSON result object.
         #[arg(long)]
         json: bool,
     },
 
-    /// Return to the state before the last guarded command.
+    /// Return to the state before the last guarded command (exact restore).
     Undo {
-        /// Confirm without an interactive terminal.
+        /// Confirm without an interactive terminal (required with --json).
         #[arg(long)]
         yes: bool,
-        /// Print one JSON object.
+        /// Print one JSON result object.
         #[arg(long)]
         json: bool,
     },
 
-    /// Show protection health, lag, and disk use.
+    /// Show protection health, last check age, capture lag, disk use and skipped files.
     Status {
-        /// Print one JSON object.
+        /// Print one JSON status object.
         #[arg(long)]
         json: bool,
     },
 
-    /// Diagnose wrapper, service, watch limits, and disk.
+    /// Diagnose wrapper, shell probes, service, watch limits, disk and current project.
     Doctor {
-        /// Print one JSON object.
+        /// Print one JSON report object.
         #[arg(long)]
         json: bool,
     },
 
-    /// Run the background watcher daemon.
+    /// Run the background watcher daemon (normally started by the service).
     Daemon,
 
-    /// Allow the next blocked guarded Git command once.
+    /// Let the next blocked guarded Git command run once (interactive terminal only).
     AllowOnce,
 
     /// Print Markdown instructions to paste into AGENTS.md or CLAUDE.md.
