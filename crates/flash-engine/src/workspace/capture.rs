@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::types::ObjectId;
+use crate::vault::objects::BlobBatch;
 use crate::vault::{ObjectKind, StatCache, Vault};
 
 /// Capture a regular file through the stat cache and stable blob store.
@@ -17,9 +18,10 @@ pub(crate) fn capture_file_for_checkpoint(
     vault: &Vault,
     source: &Path,
     cache: &mut StatCache,
+    batch: &BlobBatch,
 ) -> Result<ObjectId> {
     capture_file_with(vault, source, cache, true, |vault, source| {
-        vault.put_blob_from_file_deferred(source)
+        vault.put_blob_from_file_deferred_batch(source, Some(batch))
     })
 }
 
@@ -36,10 +38,9 @@ fn capture_file_with(
         return Err(kind_error(source, map_kind_change));
     }
     if let Some(id) = cache.lookup(source, &metadata)
-        && vault.object_path(ObjectKind::Blob, id).is_file()
+        && vault.verify_object_cached_optional(ObjectKind::Blob, id)?
     {
         // A cache hit must not hide a damaged object: verify before reuse.
-        vault.verify_object_cached(ObjectKind::Blob, id)?;
         return Ok(id);
     }
 
@@ -220,7 +221,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("create dir");
         let mut cache = StatCache::new();
         assert!(matches!(
-            capture_file_for_checkpoint(&vault, &dir, &mut cache),
+            capture_file_for_checkpoint(&vault, &dir, &mut cache, &BlobBatch::new()),
             Err(Error::WorkspaceChanged { .. })
         ));
         #[cfg(unix)]
@@ -230,7 +231,7 @@ mod tests {
             let link = temp.path().join("link");
             std::os::unix::fs::symlink(&target, &link).expect("create symlink");
             assert!(matches!(
-                capture_file_for_checkpoint(&vault, &link, &mut cache),
+                capture_file_for_checkpoint(&vault, &link, &mut cache, &BlobBatch::new()),
                 Err(Error::WorkspaceChanged { .. })
             ));
             assert!(matches!(

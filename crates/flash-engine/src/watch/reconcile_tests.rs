@@ -211,9 +211,12 @@ fn an_incremental_save_leaves_the_verified_file_to_the_next_tick() {
     let after = fs::metadata(&record).expect("record exists").ino();
     assert_eq!(before, after, "VERIFIED was rewritten by the save");
     state.maybe_flush_cache(Instant::now() + crate::vault::shared_cache::FLUSH_INTERVAL);
-    let text = fs::read_to_string(&record).expect("verified record");
+    let bytes = fs::read(&record).expect("verified record");
     let edited = crate::types::ObjectId::from_content(b"a changed");
-    assert!(text.contains(&edited.to_hex()), "new object never written");
+    assert!(
+        bytes.windows(32).any(|window| window == edited.as_bytes()),
+        "new object never written"
+    );
 }
 
 fn wait_for_snapshots(vault: &Vault, minimum: usize) {
@@ -255,7 +258,10 @@ fn stopping_the_loop_writes_the_verified_record_it_was_holding() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     worker.join().expect("watcher thread");
 
-    let text = fs::read_to_string(fx.vault.root().join("VERIFIED")).expect("verified record");
+    let bytes = fs::read(fx.vault.root().join("VERIFIED")).expect("verified record");
     let edited = crate::types::ObjectId::from_content(b"a edited");
-    assert!(text.contains(&edited.to_hex()), "new object never written");
+    assert!(
+        bytes.windows(32).any(|window| window == edited.as_bytes()),
+        "new object never written"
+    );
 }

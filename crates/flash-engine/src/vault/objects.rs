@@ -68,6 +68,154 @@ pub(crate) struct CapturedBlob {
     pub(crate) fingerprint: FileFingerprint,
 }
 
+/// Blobs captured during one checkpoint, synced and renamed together.
+pub(crate) struct BlobBatch {
+    state: Mutex<BatchState>,
+}
+
+#[derive(Default)]
+struct BatchState {
+    pending: Vec<PendingBlob>,
+    ids: HashSet<ObjectId>,
+}
+
+struct PendingBlob {
+    temp: TempPath,
+    target: PathBuf,
+    id: ObjectId,
+}
+
+type BlobCheck = Result<(bool, Option<(ObjectId, FileFingerprint)>)>;
+
+impl BlobBatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(BatchState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BatchState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Return false when this batch already holds the same object id.
+    fn insert_id(&self, id: ObjectId) -> bool {
+        self.lock().ids.insert(id)
+    }
+
+    fn push(&self, pending: PendingBlob) {
+        self.lock().pending.push(pending);
+    }
+
+    /// Sync the batch, rename every temp into place, and make the directory
+    /// entries durable. The caller must not write a snapshot before this returns.
+    pub(crate) fn finish(&self, vault: &Vault) -> Result<()> {
+        let pending = {
+            let mut state = self.lock();
+            if state.pending.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut state.pending)
+        };
+        sync_pending(vault, &pending)?;
+        let threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(pending.len());
+        let results = rename_pending(pending, threads);
+        let mut records = Vec::new();
+        for result in results {
+            records.push(result?);
+        }
+        {
+            let mut cache = verified::lock(&vault.root)?;
+            for (id, fingerprint) in records {
+                cache.record(&vault.root, ObjectKind::Blob, id, fingerprint);
+            }
+        }
+        self.lock().ids.clear();
+        vault.sync_blob_dir()?;
+        Ok(())
+    }
+}
+
+const SYNC_BATCH_MIN: usize = 64;
+
+fn sync_pending(vault: &Vault, pending: &[PendingBlob]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if pending.len() >= SYNC_BATCH_MIN {
+        let dir = vault.object_dir(ObjectKind::Blob);
+        let file = File::open(&dir).map_err(|error| io_error("open", &dir, error))?;
+        rustix::fs::syncfs(&file)
+            .map_err(|error| io_error("sync", &dir, io::Error::from(error)))?;
+        return Ok(());
+    }
+    let _ = vault;
+    for pending in pending {
+        let file = File::open(pending.temp.path())
+            .map_err(|error| io_error("open", pending.temp.path(), error))?;
+        platform::sync_file(&file).map_err(|error| io_error("sync", pending.temp.path(), error))?;
+    }
+    Ok(())
+}
+
+fn rename_pending(
+    pending: Vec<PendingBlob>,
+    threads: usize,
+) -> Vec<Result<(ObjectId, FileFingerprint)>> {
+    if threads <= 1 || pending.len() < 256 {
+        return pending.into_iter().map(rename_one_pending).collect();
+    }
+    let mut results = Vec::with_capacity(pending.len());
+    let mut panicked = false;
+    let mut chunks: Vec<Vec<PendingBlob>> = (0..threads).map(|_| Vec::new()).collect();
+    for (index, item) in pending.into_iter().enumerate() {
+        chunks[index % threads].push(item);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .map(rename_one_pending)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => results.extend(local),
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if panicked {
+        results.push(Err(Error::InvalidVaultLayout {
+            path: PathBuf::from("objects/blob"),
+            reason: "blob rename thread failed",
+        }));
+    }
+    results
+}
+
+fn rename_one_pending(pending: PendingBlob) -> Result<(ObjectId, FileFingerprint)> {
+    rename_temp_unsynced_dir(pending.temp, &pending.target)?;
+    let metadata = fs::symlink_metadata(&pending.target)
+        .map_err(|error| io_error("stat", &pending.target, error))?;
+    if !metadata.is_file() {
+        return Err(Error::InvalidVaultLayout {
+            path: pending.target,
+            reason: "object is not a regular file",
+        });
+    }
+    Ok((pending.id, FileFingerprint::from_metadata(&metadata)))
+}
+
 /// A temporary GC pin for one snapshot.
 pub struct SnapshotPin {
     vault: Vault,
@@ -200,6 +348,16 @@ impl Vault {
     /// Like `put_blob_from_file_verified`, but the caller must `sync_blob_dir`.
     /// File contents are still synced before the rename.
     pub(crate) fn put_blob_from_file_deferred(&self, source: &Path) -> Result<CapturedBlob> {
+        self.put_blob_from_file_deferred_batch(source, None)
+    }
+
+    /// Capture a blob into a checkpoint batch. On Linux the batch flushes the
+    /// vault filesystem once and renames all temps together in `finish`.
+    pub(crate) fn put_blob_from_file_deferred_batch(
+        &self,
+        source: &Path,
+        batch: Option<&BlobBatch>,
+    ) -> Result<CapturedBlob> {
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
             let (mut source_file, before) = open_source_nofollow(source)?;
             let temp =
@@ -264,6 +422,15 @@ impl Vault {
                 });
             }
 
+            if let Some(batch) = batch {
+                if batch.insert_id(id) {
+                    batch.push(PendingBlob { temp, target, id });
+                }
+                return Ok(CapturedBlob {
+                    id,
+                    fingerprint: before,
+                });
+            }
             let file = File::open(temp.path())
                 .map_err(|error| io_error("open temporary file", temp.path(), error))?;
             platform::sync_file(&file)
@@ -356,16 +523,138 @@ impl Vault {
     /// every byte it hands back to a workspace. Entries are persisted in the
     /// vault keyed by object metadata and invalidated when that metadata changes.
     pub(crate) fn verify_object_cached(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
+        if self.verify_object_cached_optional(kind, id)? {
+            Ok(())
+        } else {
+            Err(Error::CorruptObject {
+                path: self.object_path(kind, id),
+                expected: id,
+                actual: ObjectId::from_bytes([0; 32]),
+            })
+        }
+    }
+
+    /// Verify a batch of blobs with one verified-cache lock. Returns whether
+    /// each object exists; a damaged object is still an error.
+    pub(crate) fn verify_blobs_cached_optional(&self, ids: &[ObjectId]) -> Result<Vec<bool>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected = verified::lock(&self.root)?.fingerprints(&self.root, ObjectKind::Blob, ids);
+        let dir = self.object_dir(ObjectKind::Blob);
+        let checked = if ids.len() < 256 {
+            let mut path = PathBuf::new();
+            ids.iter()
+                .zip(expected.iter())
+                .map(|(id, slot)| self.check_blob(*id, *slot, &dir, &mut path))
+                .collect()
+        } else {
+            let threads = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(ids.len());
+            self.check_blobs_parallel(ids, &expected, &dir, threads)?
+        };
+        let mut results = Vec::with_capacity(ids.len());
+        let mut record = Vec::new();
+        for item in checked {
+            let (exists, verified) = item?;
+            if let Some(pair) = verified {
+                record.push(pair);
+            }
+            results.push(exists);
+        }
+        if !record.is_empty() {
+            let mut cache = verified::lock(&self.root)?;
+            for (id, fingerprint) in record {
+                cache.record(&self.root, ObjectKind::Blob, id, fingerprint);
+            }
+        }
+        Ok(results)
+    }
+
+    fn check_blobs_parallel(
+        &self,
+        ids: &[ObjectId],
+        expected: &[Option<FileFingerprint>],
+        dir: &Path,
+        threads: usize,
+    ) -> Result<Vec<BlobCheck>> {
+        let per_thread = ids.len().div_ceil(threads);
+        let mut checked = Vec::with_capacity(ids.len());
+        let mut panicked = false;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|thread| {
+                    let start = thread * per_thread;
+                    let end = (start + per_thread).min(ids.len());
+                    let ids = &ids[start..end];
+                    let expected = &expected[start..end];
+                    scope.spawn(move || {
+                        let mut path = PathBuf::new();
+                        let mut local = Vec::with_capacity(ids.len());
+                        for (id, slot) in ids.iter().zip(expected.iter()) {
+                            local.push(self.check_blob(*id, *slot, dir, &mut path));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => checked.extend(local),
+                    Err(_) => panicked = true,
+                }
+            }
+        });
+        if panicked {
+            return Err(Error::InvalidVaultLayout {
+                path: self.root.clone(),
+                reason: "blob verification thread failed",
+            });
+        }
+        Ok(checked)
+    }
+
+    fn check_blob(
+        &self,
+        id: ObjectId,
+        expected: Option<FileFingerprint>,
+        dir: &Path,
+        path: &mut PathBuf,
+    ) -> BlobCheck {
+        push_object_path(path, dir, id);
+        let metadata = match fs::symlink_metadata(&*path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((false, None)),
+            Err(error) => return Err(io_error("read", path, error)),
+        };
+        if !metadata.is_file() {
+            return Err(Error::InvalidVaultLayout {
+                path: path.clone(),
+                reason: "object is not a regular file",
+            });
+        }
+        let fingerprint = FileFingerprint::from_metadata(&metadata);
+        if expected == Some(fingerprint) {
+            return Ok((true, None));
+        }
+        self.verify_object(ObjectKind::Blob, id)?;
+        Ok((true, Some((id, fingerprint))))
+    }
+
+    /// Like `verify_object_cached`, but returns `Ok(false)` when the object file
+    /// is missing so callers can recapture it. A damaged file is still an error.
+    pub(crate) fn verify_object_cached_optional(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+    ) -> Result<bool> {
         let path = self.object_path(kind, id);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::CorruptObject {
-                    path,
-                    expected: id,
-                    actual: ObjectId::from_bytes([0; 32]),
-                });
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(io_error("read", &path, error)),
         };
         if !metadata.is_file() {
@@ -376,11 +665,11 @@ impl Vault {
         }
         let fingerprint = FileFingerprint::from_metadata(&metadata);
         if verified::lock(&self.root)?.is_verified(&self.root, kind, id, fingerprint) {
-            return Ok(());
+            return Ok(true);
         }
         self.verify_object(kind, id)?;
         verified::lock(&self.root)?.record(&self.root, kind, id, fingerprint);
-        Ok(())
+        Ok(true)
     }
 
     fn remember_verified_object(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
@@ -423,7 +712,7 @@ impl Vault {
         else {
             return Ok(());
         };
-        write_atomic_path_unsynced(&self.root.join("VERIFIED"), text.as_bytes()).inspect_err(|_| {
+        write_atomic_path_unsynced(&self.root.join("VERIFIED"), &text).inspect_err(|_| {
             if let Ok(mut cache) = verified::lock(&self.root) {
                 cache.mark_unsaved(&self.root);
             }
@@ -881,46 +1170,104 @@ fn harden_dir(dir: &Path, now: SystemTime) -> Result<()> {
     platform::set_private_dir(dir)
         .map_err(|error| io_error("secure vault directory", dir, error))?;
     let entries = fs::read_dir(dir).map_err(|error| io_error("read", dir, error))?;
+    let mut paths = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| io_error("read directory entry", dir, error))?;
-        let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io_error("stat", &path, error)),
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(Error::InvalidVaultLayout {
-                path,
-                reason: "vault layout contains a symlink",
-            });
-        }
-        if metadata.is_dir() {
-            harden_dir(&path, now)?;
-        } else if metadata.is_file() {
-            if is_stale_temp_file(&path, &metadata, now) {
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(io_error("remove stale temporary file", &path, error));
-                    }
-                }
-            } else {
-                match platform::set_private_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(io_error("secure vault file", &path, error)),
-                }
-            }
-        } else {
-            return Err(Error::InvalidVaultLayout {
-                path,
-                reason: "vault layout contains an unsupported file type",
-            });
+        paths.push(entry.path());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(paths.len());
+    let outcomes = if threads > 1 && paths.len() >= 256 {
+        harden_paths_parallel(&paths, now, threads)
+    } else {
+        paths.iter().map(|path| harden_path(path, now)).collect()
+    };
+    let mut directories = Vec::new();
+    for outcome in outcomes {
+        if let Some(directory) = outcome? {
+            directories.push(directory);
         }
     }
+    for directory in directories {
+        harden_dir(&directory, now)?;
+    }
     Ok(())
+}
+
+/// Returns the path when the entry is a directory that must be walked.
+fn harden_path(path: &Path, now: SystemTime) -> Result<Option<PathBuf>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("stat", path, error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(Error::InvalidVaultLayout {
+            path: path.to_path_buf(),
+            reason: "vault layout contains a symlink",
+        });
+    }
+    if metadata.is_dir() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    if metadata.is_file() {
+        if is_stale_temp_file(path, &metadata, now) {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error("remove stale temporary file", path, error)),
+            }
+        } else {
+            match platform::set_private_file_from_metadata(path, &metadata) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error("secure vault file", path, error)),
+            }
+        }
+        return Ok(None);
+    }
+    Err(Error::InvalidVaultLayout {
+        path: path.to_path_buf(),
+        reason: "vault layout contains an unsupported file type",
+    })
+}
+
+fn harden_paths_parallel(
+    paths: &[PathBuf],
+    now: SystemTime,
+    threads: usize,
+) -> Vec<Result<Option<PathBuf>>> {
+    let per_thread = paths.len().div_ceil(threads);
+    let mut results = Vec::with_capacity(paths.len());
+    let mut panicked = false;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let start = thread * per_thread;
+                let end = (start + per_thread).min(paths.len());
+                let slice = &paths[start..end];
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|path| harden_path(path, now))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => results.extend(local),
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if panicked {
+        results = paths.iter().map(|path| harden_path(path, now)).collect();
+    }
+    results
 }
 
 fn is_stale_temp_file(path: &Path, metadata: &fs::Metadata, now: SystemTime) -> bool {
@@ -953,4 +1300,67 @@ fn is_temp_file_name(name: &std::ffi::OsStr) -> bool {
     name.starts_with(".tmp-")
         || name.starts_with(".flash-link-")
         || name.starts_with(".flash-restore-")
+}
+
+fn push_object_path(path: &mut PathBuf, dir: &Path, id: ObjectId) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    path.clear();
+    path.push(dir);
+    let mut hex = [0u8; ObjectId::HEX_LEN];
+    for (index, byte) in id.as_bytes().iter().enumerate() {
+        hex[index * 2] = HEX[(byte >> 4) as usize];
+        hex[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    if let Ok(text) = std::str::from_utf8(&hex) {
+        path.push(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn blob_batch_dedupes_and_finishes() {
+        let temp = tempdir().expect("temp dir");
+        let vault = Vault::create(&temp.path().join("vault")).expect("vault");
+        let source = temp.path().join("a");
+        fs::write(&source, b"same").expect("write");
+        let batch = BlobBatch::new();
+        let first = vault
+            .put_blob_from_file_deferred_batch(&source, Some(&batch))
+            .expect("first");
+        let second = vault
+            .put_blob_from_file_deferred_batch(&source, Some(&batch))
+            .expect("second");
+        assert_eq!(first.id, second.id);
+        assert_eq!(batch.lock().pending.len(), 1);
+        batch.finish(&vault).expect("finish");
+        assert!(vault.object_path(ObjectKind::Blob, first.id).is_file());
+        assert_eq!(
+            vault.read_object(ObjectKind::Blob, first.id).expect("read"),
+            b"same"
+        );
+    }
+
+    #[test]
+    fn dropped_blob_batch_removes_temp_files() {
+        let temp = tempdir().expect("temp dir");
+        let vault = Vault::create(&temp.path().join("vault")).expect("vault");
+        let source = temp.path().join("a");
+        fs::write(&source, b"same").expect("write");
+        let batch = BlobBatch::new();
+        let captured = vault
+            .put_blob_from_file_deferred_batch(&source, Some(&batch))
+            .expect("capture");
+        drop(batch);
+        assert!(!vault.object_path(ObjectKind::Blob, captured.id).exists());
+        let dir = vault.object_dir(ObjectKind::Blob);
+        assert_eq!(
+            fs::read_dir(&dir).expect("read dir").count(),
+            0,
+            "temporary blob files must be removed on drop"
+        );
+    }
 }

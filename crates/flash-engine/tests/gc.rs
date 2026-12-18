@@ -199,15 +199,15 @@ fn gc_forgets_verified_records_of_removed_objects() {
     fs::write(workspace.join("file.txt"), b"B").expect("write B");
     let newer = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("newer");
     let verified = vault.root().join("VERIFIED");
-    let before = fs::read_to_string(&verified).expect("verified file");
-    assert!(before.contains(&old.to_hex()), "{before}");
+    let before = fs::read(&verified).expect("verified file");
+    assert!(before.windows(32).any(|window| window == old.as_bytes()));
 
     let report = collect_garbage(&vault, u64::MAX, DEFAULT_RETENTION_MS).expect("gc");
     assert!(report.removed_objects > 0);
 
-    let after = fs::read_to_string(&verified).expect("verified file after gc");
-    assert!(!after.contains(&old.to_hex()), "{after}");
-    assert!(after.contains(&newer.to_hex()), "{after}");
+    let after = fs::read(&verified).expect("verified file after gc");
+    assert!(!after.windows(32).any(|window| window == old.as_bytes()));
+    assert!(after.windows(32).any(|window| window == newer.as_bytes()));
 }
 
 fn two_snapshots(vault: &Vault, workspace: &std::path::Path) -> flash_engine::ObjectId {

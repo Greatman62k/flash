@@ -10,6 +10,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::prefetch_blobs;
 use crate::types::ObjectId;
+use crate::vault::objects::BlobBatch;
 use crate::vault::{StatCache, Vault};
 use crate::workspace::{ScanPolicy, ScanReport, scan_workspace_report};
 
@@ -66,7 +67,7 @@ fn an_uncached_file_is_prefetched() {
     let path = fx.workspace.join("a.txt");
     write_aged(&path, b"alpha");
 
-    let prefetched = prefetch_blobs(&fx.vault, &scan(&fx), &StatCache::new());
+    let prefetched = prefetch_blobs(&fx.vault, &scan(&fx), &StatCache::new(), &BlobBatch::new());
 
     let blob = prefetched.get(&path).expect("file was prefetched");
     assert_eq!(blob.id, ObjectId::from_content(b"alpha"));
@@ -79,7 +80,7 @@ fn a_cached_file_is_left_to_the_sequential_pass() {
     let report = scan(&fx);
     let cache = cache_knowing(&report, ObjectId::from_content(b"alpha"));
 
-    assert!(prefetch_blobs(&fx.vault, &report, &cache).is_empty());
+    assert!(prefetch_blobs(&fx.vault, &report, &cache, &BlobBatch::new()).is_empty());
 }
 
 #[test]
@@ -90,7 +91,7 @@ fn a_file_changed_since_it_was_cached_is_prefetched() {
     let cache = cache_knowing(&scan(&fx), ObjectId::from_content(b"alpha"));
     write_aged(&path, b"alpha, edited");
 
-    let prefetched = prefetch_blobs(&fx.vault, &scan(&fx), &cache);
+    let prefetched = prefetch_blobs(&fx.vault, &scan(&fx), &cache, &BlobBatch::new());
 
     let blob = prefetched.get(&path).expect("file was prefetched");
     assert_eq!(blob.id, ObjectId::from_content(b"alpha, edited"));
@@ -108,5 +109,5 @@ fn the_scan_fingerprint_decides_without_a_second_stat() {
     // rejects the change, so prefetching it now would only be wasted work.
     write_aged(&path, b"alpha, edited after the scan");
 
-    assert!(prefetch_blobs(&fx.vault, &report, &cache).is_empty());
+    assert!(prefetch_blobs(&fx.vault, &report, &cache, &BlobBatch::new()).is_empty());
 }

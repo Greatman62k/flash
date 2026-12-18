@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
-use crate::vault::objects::CapturedBlob;
+use crate::vault::objects::{BlobBatch, CapturedBlob};
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
 use crate::workspace::capture::{
     capture_file_for_checkpoint, capture_symlink_for_checkpoint, hash_file_nofollow,
@@ -259,8 +259,27 @@ fn build_tree_parts(
         mode: 0o755,
     };
     let mut captured: HashMap<PathBuf, ObjectId> = HashMap::new();
-    let mut prefetched = prefetch_blobs(vault, &scan, cache);
-    for entry in &scan.entries {
+    let batch = BlobBatch::new();
+    let mut prefetched = prefetch_blobs(vault, &scan, cache, &batch);
+    let mut cached_hits: Vec<Option<ObjectId>> = vec![None; scan.entries.len()];
+    let mut cached_ids = Vec::new();
+    for (index, entry) in scan.entries.iter().enumerate() {
+        if matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile)
+            && !prefetched.contains_key(entry.absolute_path())
+            && let Some(id) = cache.lookup_fingerprint(entry.absolute_path(), entry.fingerprint())
+        {
+            cached_ids.push((index, id));
+        }
+    }
+    let ids: Vec<ObjectId> = cached_ids.iter().map(|(_, id)| *id).collect();
+    let verified = vault.verify_blobs_cached_optional(&ids)?;
+    for ((index, id), exists) in cached_ids.into_iter().zip(verified) {
+        if exists {
+            cached_hits[index] = Some(id);
+        }
+    }
+    let racy_now = now_ms();
+    for (index, entry) in scan.entries.iter().enumerate() {
         let (kind, id) = match entry.kind() {
             EntryKind::Directory => (EntryKind::Directory, ObjectId::from_bytes([0; 32])),
             EntryKind::File | EntryKind::ExecutableFile => {
@@ -270,9 +289,19 @@ fn build_tree_parts(
                         cache.insert_verified(path, blob.fingerprint, blob.id);
                         blob.id
                     }
-                    None => capture_file_for_checkpoint(vault, entry.absolute_path(), cache)?,
+                    None => match cached_hits[index] {
+                        Some(id) => id,
+                        None => capture_file_for_checkpoint(
+                            vault,
+                            entry.absolute_path(),
+                            cache,
+                            &batch,
+                        )?,
+                    },
                 };
-                captured.insert(entry.relative_path().to_path_buf(), id);
+                if entry.fingerprint().is_racy(racy_now) {
+                    captured.insert(entry.relative_path().to_path_buf(), id);
+                }
                 (entry.kind(), id)
             }
             EntryKind::Symlink => (
@@ -298,7 +327,7 @@ fn build_tree_parts(
     ensure_unchanged(&scan, &after, &captured)?;
     forget_vanished_files(cache, workspace, &scan);
 
-    vault.sync_blob_dir()?;
+    batch.finish(vault)?;
     let root_tree = write_tree(vault, &root)?;
     Ok((root_tree, scan.skipped_large_files))
 }
@@ -306,11 +335,11 @@ fn build_tree_parts(
 /// Drop cache entries below the workspace that the scan no longer finds, so
 /// deleted files do not accumulate in the cache forever.
 fn forget_vanished_files(cache: &mut StatCache, workspace: &Path, scan: &ScanReport) {
-    let present: HashSet<&Path> = scan
-        .entries
-        .iter()
-        .map(ScannedEntry::absolute_path)
-        .collect();
+    if cache.len() == scan.entries.len() {
+        return;
+    }
+    let mut present: HashSet<&Path> = HashSet::with_capacity(scan.entries.len());
+    present.extend(scan.entries.iter().map(ScannedEntry::absolute_path));
     cache.retain(|path| !path.starts_with(workspace) || present.contains(path));
 }
 
@@ -326,6 +355,7 @@ fn prefetch_blobs(
     vault: &Vault,
     scan: &ScanReport,
     cache: &StatCache,
+    batch: &BlobBatch,
 ) -> HashMap<PathBuf, CapturedBlob> {
     let misses: Vec<&Path> = scan
         .entries
@@ -344,7 +374,7 @@ fn prefetch_blobs(
         for _ in 0..CAPTURE_THREADS.min(misses.len()) {
             scope.spawn(|| {
                 while let Some(path) = misses.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Ok(blob) = vault.put_blob_from_file_deferred(path)
+                    if let Ok(blob) = vault.put_blob_from_file_deferred_batch(path, Some(batch))
                         && let Ok(mut done) = done.lock()
                     {
                         done.insert(path.to_path_buf(), blob);

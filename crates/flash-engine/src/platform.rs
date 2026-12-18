@@ -53,9 +53,15 @@ pub fn set_private_dir(_path: &Path) -> io::Result<()> {
 /// Enforce private file permissions.
 #[cfg(unix)]
 pub fn set_private_file(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    set_private_file_from_metadata(path, &metadata)
+}
+
+/// Enforce private file permissions using metadata the caller already read.
+#[cfg(unix)]
+pub fn set_private_file_from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -76,6 +82,12 @@ fn set_private_file_fd(file: &File) -> io::Result<()> {
 /// Enforce private file permissions.
 #[cfg(not(unix))]
 pub fn set_private_file(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Enforce private file permissions using metadata the caller already read.
+#[cfg(not(unix))]
+pub fn set_private_file_from_metadata(_path: &Path, _metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 

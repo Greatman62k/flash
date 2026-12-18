@@ -1,6 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
@@ -136,36 +137,23 @@ pub(crate) fn scan_workspace_consistency(
     let tracked = TrackedIndex::new(&policy.tracked_files);
     let now = now_ms();
     let mut report = ScanReport::default();
-    let mut known = HashSet::new();
-    let mut before_paths = HashSet::new();
     let mut relist = BTreeSet::new();
-
-    for entry in &before.entries {
-        before_paths.insert(entry.relative_path().to_path_buf());
-        let metadata = match fs::symlink_metadata(entry.absolute_path()) {
-            Ok(metadata) => metadata,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Err(Error::WorkspaceChanged {
-                    path: entry.relative_path().to_path_buf(),
-                });
-            }
-            Err(error) => return Err(scan_error("stat", entry.absolute_path(), error)),
-        };
-        let current = entry_from_metadata(root, entry.relative_path(), &metadata)?;
-        if current.kind() == EntryKind::Directory
-            && (entry.kind() != EntryKind::Directory
-                || entry.fingerprint() != current.fingerprint()
-                || entry.fingerprint().is_racy(now)
-                || current.fingerprint().is_racy(now))
-        {
+    let mut added = false;
+    let threads = scan_threads();
+    let stats = if threads > 1 && before.entries.len() >= PARALLEL_SCAN_MIN {
+        parallel_before_stats(&before.entries, now, threads)
+    } else {
+        before
+            .entries
+            .iter()
+            .map(|entry| stat_before_entry(entry, now))
+            .collect()
+    };
+    for (entry, result) in before.entries.iter().zip(stats) {
+        let (current, needs_relist) = result?;
+        if needs_relist {
             relist.insert(entry.relative_path().to_path_buf());
         }
-        known.insert(entry.relative_path().to_path_buf());
         report.entries.push(current);
     }
 
@@ -200,18 +188,20 @@ pub(crate) fn scan_workspace_consistency(
             &directory,
             policy,
             &tracked,
-            &before_paths,
-            &mut known,
+            before,
+            &mut added,
             &mut report,
         )?;
     }
 
-    report
-        .entries
-        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    report
-        .entries
-        .dedup_by(|left, right| left.relative_path == right.relative_path);
+    if added {
+        report
+            .entries
+            .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        report
+            .entries
+            .dedup_by(|left, right| left.relative_path == right.relative_path);
+    }
     report.skipped_large_files.sort();
     report.skipped_large_files.dedup();
     Ok(report)
@@ -222,8 +212,8 @@ fn list_directory_for_consistency(
     relative: &Path,
     policy: &ScanPolicy,
     tracked: &TrackedIndex,
-    before_paths: &HashSet<PathBuf>,
-    known: &mut HashSet<PathBuf>,
+    before: &ScanReport,
+    added: &mut bool,
     report: &mut ScanReport,
 ) -> Result<()> {
     let dir = root.join(relative);
@@ -244,7 +234,11 @@ fn list_directory_for_consistency(
         let entry = entry.map_err(|error| scan_error("read directory entry", &dir, error))?;
         let name = entry.file_name();
         let child_relative = relative.join(&name);
-        if known.contains(&child_relative) {
+        if before
+            .entries
+            .binary_search_by(|entry| entry.relative_path().cmp(&child_relative))
+            .is_ok()
+        {
             continue;
         }
         let absolute = root.join(&child_relative);
@@ -255,16 +249,10 @@ fn list_directory_for_consistency(
             if inside && !tracked.has_under(&child_relative) {
                 continue;
             }
-            let current = entry_from_metadata(root, &child_relative, &metadata)?;
-            known.insert(child_relative.clone());
+            let current = entry_from_metadata_at(absolute, &child_relative, &metadata)?;
             report.entries.push(current);
-            if !before_paths.contains(&child_relative) {
-                let start = report.entries.len();
-                scan_dir(root, &child_relative, policy, tracked, report, inside)?;
-                for entry in &report.entries[start..] {
-                    known.insert(entry.relative_path().to_path_buf());
-                }
-            }
+            *added = true;
+            scan_dir(root, &child_relative, policy, tracked, report, inside)?;
             continue;
         }
         if inside && !tracked.contains(&child_relative) {
@@ -279,22 +267,22 @@ fn list_directory_for_consistency(
                 .is_some_and(|limit| metadata.len() > limit)
             {
                 report.skipped_large_files.push(child_relative);
+                *added = true;
                 continue;
             }
         }
-        let current = entry_from_metadata(root, &child_relative, &metadata)?;
-        known.insert(child_relative);
+        let current = entry_from_metadata_at(absolute, &child_relative, &metadata)?;
         report.entries.push(current);
+        *added = true;
     }
     Ok(())
 }
 
-fn entry_from_metadata(
-    root: &Path,
+fn entry_from_metadata_at(
+    absolute: PathBuf,
     relative: &Path,
     metadata: &fs::Metadata,
 ) -> Result<ScannedEntry> {
-    let absolute = root.join(relative);
     let fingerprint = FileFingerprint::from_metadata(metadata);
     if metadata.file_type().is_dir() {
         return Ok(ScannedEntry {
@@ -533,88 +521,253 @@ fn scan_dir(
         ensure_real_directory(&dir)?;
     }
     let read_dir = fs::read_dir(&dir).map_err(|error| scan_error("read directory", &dir, error))?;
-
+    let mut items = Vec::new();
     for entry in read_dir {
         let entry = entry.map_err(|error| scan_error("read directory entry", &dir, error))?;
         let name = entry.file_name();
         let child_relative = relative.join(&name);
         let absolute = root.join(&child_relative);
-        #[cfg(test)]
-        run_before_stat_hook(&child_relative);
-        let metadata = fs::symlink_metadata(&absolute)
-            .map_err(|error| scan_error("stat", &absolute, error))?;
-        let fingerprint = FileFingerprint::from_metadata(&metadata);
+        items.push((name, child_relative, absolute));
+    }
 
-        if metadata.file_type().is_dir() {
-            let dir_is_skipped = inside_skipped || is_skip_directory(&name, policy);
-            if dir_is_skipped && !tracked.has_under(&child_relative) {
-                continue;
-            }
-            report.entries.push(ScannedEntry {
-                relative_path: child_relative.clone(),
-                absolute_path: absolute.clone(),
-                kind: EntryKind::Directory,
-                mode: metadata_mode(&metadata, EntryKind::Directory),
-                fingerprint,
-                symlink_target: None,
-            });
-            scan_dir(
+    let threads = scan_threads();
+    if threads > 1 && items.len() >= PARALLEL_SCAN_MIN {
+        let stats = parallel_metadata(&items, threads);
+        for ((name, child_relative, absolute), metadata) in items.into_iter().zip(stats) {
+            let metadata = metadata.map_err(|error| scan_error("stat", &absolute, error))?;
+            scan_entry(
                 root,
+                &name,
                 &child_relative,
+                &absolute,
+                &metadata,
                 policy,
                 tracked,
                 report,
-                dir_is_skipped,
+                inside_skipped,
             )?;
-            continue;
         }
-        if inside_skipped && !tracked.contains(&child_relative) {
-            continue;
-        }
-        if metadata.file_type().is_file() {
-            if policy.skip_git_locks && is_git_lock(&child_relative) {
-                continue;
-            }
-            if policy
-                .max_file_bytes
-                .is_some_and(|limit| metadata.len() > limit)
-            {
-                report.skipped_large_files.push(child_relative);
-                continue;
-            }
-            let kind = if is_executable(&metadata) {
-                EntryKind::ExecutableFile
-            } else {
-                EntryKind::File
-            };
-            report.entries.push(ScannedEntry {
-                relative_path: child_relative,
-                absolute_path: absolute,
-                kind,
-                mode: metadata_mode(&metadata, kind),
-                fingerprint,
-                symlink_target: None,
-            });
-        } else if metadata.file_type().is_symlink() {
-            let target = fs::read_link(&absolute)
-                .map_err(|error| scan_error("read symlink", &absolute, error))?;
-            report.entries.push(ScannedEntry {
-                relative_path: child_relative,
-                absolute_path: absolute,
-                kind: EntryKind::Symlink,
-                mode: metadata_mode(&metadata, EntryKind::Symlink),
-                fingerprint,
-                symlink_target: Some(target),
-            });
-        } else {
-            return Err(Error::UnsupportedFileType {
-                path: absolute,
-                kind: file_type_name(&metadata),
-            });
+    } else {
+        for (name, child_relative, absolute) in items {
+            #[cfg(test)]
+            run_before_stat_hook(&child_relative);
+            let metadata = fs::symlink_metadata(&absolute)
+                .map_err(|error| scan_error("stat", &absolute, error))?;
+            scan_entry(
+                root,
+                &name,
+                &child_relative,
+                &absolute,
+                &metadata,
+                policy,
+                tracked,
+                report,
+                inside_skipped,
+            )?;
         }
     }
-
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_entry(
+    root: &Path,
+    name: &OsStr,
+    child_relative: &Path,
+    absolute: &Path,
+    metadata: &fs::Metadata,
+    policy: &ScanPolicy,
+    tracked: &TrackedIndex,
+    report: &mut ScanReport,
+    inside_skipped: bool,
+) -> Result<()> {
+    let fingerprint = FileFingerprint::from_metadata(metadata);
+    if metadata.file_type().is_dir() {
+        let dir_is_skipped = inside_skipped || is_skip_directory(name, policy);
+        if dir_is_skipped && !tracked.has_under(child_relative) {
+            return Ok(());
+        }
+        report.entries.push(ScannedEntry {
+            relative_path: child_relative.to_path_buf(),
+            absolute_path: absolute.to_path_buf(),
+            kind: EntryKind::Directory,
+            mode: metadata_mode(metadata, EntryKind::Directory),
+            fingerprint,
+            symlink_target: None,
+        });
+        scan_dir(
+            root,
+            child_relative,
+            policy,
+            tracked,
+            report,
+            dir_is_skipped,
+        )?;
+        return Ok(());
+    }
+    if inside_skipped && !tracked.contains(child_relative) {
+        return Ok(());
+    }
+    if metadata.file_type().is_file() {
+        if policy.skip_git_locks && is_git_lock(child_relative) {
+            return Ok(());
+        }
+        if policy
+            .max_file_bytes
+            .is_some_and(|limit| metadata.len() > limit)
+        {
+            report
+                .skipped_large_files
+                .push(child_relative.to_path_buf());
+            return Ok(());
+        }
+        let kind = if is_executable(metadata) {
+            EntryKind::ExecutableFile
+        } else {
+            EntryKind::File
+        };
+        report.entries.push(ScannedEntry {
+            relative_path: child_relative.to_path_buf(),
+            absolute_path: absolute.to_path_buf(),
+            kind,
+            mode: metadata_mode(metadata, kind),
+            fingerprint,
+            symlink_target: None,
+        });
+    } else if metadata.file_type().is_symlink() {
+        let target =
+            fs::read_link(absolute).map_err(|error| scan_error("read symlink", absolute, error))?;
+        report.entries.push(ScannedEntry {
+            relative_path: child_relative.to_path_buf(),
+            absolute_path: absolute.to_path_buf(),
+            kind: EntryKind::Symlink,
+            mode: metadata_mode(metadata, EntryKind::Symlink),
+            fingerprint,
+            symlink_target: Some(target),
+        });
+    } else {
+        return Err(Error::UnsupportedFileType {
+            path: absolute.to_path_buf(),
+            kind: file_type_name(metadata),
+        });
+    }
+    Ok(())
+}
+
+const PARALLEL_SCAN_MIN: usize = 256;
+const MAX_SCAN_THREADS: usize = 8;
+
+fn scan_threads() -> usize {
+    if cfg!(test) {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(MAX_SCAN_THREADS)
+}
+
+fn parallel_metadata(
+    items: &[(OsString, PathBuf, PathBuf)],
+    threads: usize,
+) -> Vec<io::Result<fs::Metadata>> {
+    let per_thread = items.len().div_ceil(threads);
+    let mut results = Vec::with_capacity(items.len());
+    let mut panicked = false;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let start = thread * per_thread;
+                let end = (start + per_thread).min(items.len());
+                let slice = &items[start..end];
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|(_, _, absolute)| fs::symlink_metadata(absolute))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => results.extend(local),
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if panicked {
+        results.clear();
+        for (_, _, absolute) in items {
+            results.push(fs::symlink_metadata(absolute));
+        }
+    }
+    results
+}
+
+fn stat_before_entry(entry: &ScannedEntry, now: u64) -> Result<(ScannedEntry, bool)> {
+    let metadata = match fs::symlink_metadata(entry.absolute_path()) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(Error::WorkspaceChanged {
+                path: entry.relative_path().to_path_buf(),
+            });
+        }
+        Err(error) => return Err(scan_error("stat", entry.absolute_path(), error)),
+    };
+    let current = entry_from_metadata_at(
+        entry.absolute_path().to_path_buf(),
+        entry.relative_path(),
+        &metadata,
+    )?;
+    let needs_relist = current.kind() == EntryKind::Directory
+        && (entry.kind() != EntryKind::Directory
+            || entry.fingerprint() != current.fingerprint()
+            || entry.fingerprint().is_racy(now)
+            || current.fingerprint().is_racy(now));
+    Ok((current, needs_relist))
+}
+
+fn parallel_before_stats(
+    entries: &[ScannedEntry],
+    now: u64,
+    threads: usize,
+) -> Vec<Result<(ScannedEntry, bool)>> {
+    let per_thread = entries.len().div_ceil(threads);
+    let mut results = Vec::with_capacity(entries.len());
+    let mut panicked = false;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let start = thread * per_thread;
+                let end = (start + per_thread).min(entries.len());
+                let slice = &entries[start..end];
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|entry| stat_before_entry(entry, now))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => results.extend(local),
+                Err(_) => panicked = true,
+            }
+        }
+    });
+    if panicked {
+        results = entries
+            .iter()
+            .map(|entry| stat_before_entry(entry, now))
+            .collect();
+    }
+    results
 }
 
 fn ensure_real_directory(dir: &Path) -> Result<()> {

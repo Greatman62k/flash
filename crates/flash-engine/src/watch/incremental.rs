@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::types::ObjectId;
 use crate::vault::cache::{StatCache, now_ms};
+use crate::vault::objects::BlobBatch;
 use crate::vault::shared_cache;
 use crate::vault::{EntryKind, Vault};
 use crate::workspace::capture::{capture_file_for_checkpoint, capture_symlink_for_checkpoint};
@@ -116,17 +117,19 @@ fn capture_scan(
     scan: &ScanReport,
     cache: &mut StatCache,
 ) -> Result<Vec<(ScannedEntry, ObjectId)>> {
+    let batch = BlobBatch::new();
     let mut captured = Vec::with_capacity(scan.entries.len());
     for entry in &scan.entries {
         let id = match entry.kind() {
             EntryKind::Directory => ObjectId::from_bytes([0; 32]),
             EntryKind::File | EntryKind::ExecutableFile => {
-                capture_file_for_checkpoint(vault, entry.absolute_path(), cache)?
+                capture_file_for_checkpoint(vault, entry.absolute_path(), cache, &batch)?
             }
             EntryKind::Symlink => capture_symlink_for_checkpoint(vault, entry.absolute_path())?,
         };
         captured.push((entry.clone(), id));
     }
+    batch.finish(vault)?;
     Ok(captured)
 }
 

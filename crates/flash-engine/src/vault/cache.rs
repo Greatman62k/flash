@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,8 +7,6 @@ use crate::error::{Error, Result};
 use crate::types::ObjectId;
 use crate::vault::fs::write_atomic_path_unsynced;
 
-const CACHE_HEADER: &str = "flash-cache 3";
-const CHECKSUM_PREFIX: &str = "checksum ";
 const RACY_WINDOW_MS: i128 = 1_000;
 
 /// A rebuildable path-to-blob stat cache.
@@ -161,6 +158,10 @@ impl StatCache {
         self.entries.contains_key(path)
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Keep only the entries whose path `keep` accepts, so deleted files do
     /// not pile up in the cache.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
@@ -176,7 +177,8 @@ impl StatCache {
     /// The cache is rebuildable, so the write is not synced. The trailing
     /// checksum lets `load` reject a file a crash left torn.
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_atomic_path_unsynced(path, self.encode().as_bytes())
+        let encoded = self.encode();
+        write_atomic_path_unsynced(path, &encoded)
     }
 
     /// Save only when entries changed since the load or the last save.
@@ -201,8 +203,8 @@ impl StatCache {
 
     /// Load a cache; a missing cache is empty.
     pub fn load(path: &Path) -> Result<Self> {
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(error) => {
                 return Err(Error::Io {
@@ -212,20 +214,31 @@ impl StatCache {
                 });
             }
         };
-
-        let body = verified_body(path, &contents)?;
-        let mut lines = body.lines();
-        if lines.next() != Some(CACHE_HEADER) {
+        if bytes.len() < CACHE_MAGIC.len() + 4 + CHECKSUM_LEN {
+            return Err(invalid_cache(path, "missing or truncated header"));
+        }
+        let (body, checksum) = bytes.split_at(bytes.len() - CHECKSUM_LEN);
+        if blake3::hash(body).as_bytes() != checksum {
+            return Err(invalid_cache(path, "checksum mismatch"));
+        }
+        let mut reader = Reader::new(body);
+        if reader.take(CACHE_MAGIC.len()) != Some(CACHE_MAGIC) {
             return Err(invalid_cache(path, "missing or unsupported header"));
         }
-
-        let mut entries = HashMap::new();
-        for line in lines {
-            if line.is_empty() {
-                continue;
-            }
-            let (entry_path, entry) = parse_line(path, line)?;
+        let count = reader
+            .u32()
+            .ok_or_else(|| invalid_cache(path, "missing entry count"))?
+            as usize;
+        if count > body.len() / MIN_ENTRY_BYTES {
+            return Err(invalid_cache(path, "entry count exceeds input size"));
+        }
+        let mut entries = HashMap::with_capacity(count);
+        for _ in 0..count {
+            let (entry_path, entry) = decode_entry(path, &mut reader)?;
             entries.insert(entry_path, entry);
+        }
+        if !reader.is_empty() {
+            return Err(invalid_cache(path, "trailing bytes"));
         }
         Ok(Self {
             entries,
@@ -233,73 +246,63 @@ impl StatCache {
         })
     }
 
-    fn encode(&self) -> String {
-        let mut entries: Vec<_> = self.entries.iter().collect();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
-
-        let mut out = String::from(CACHE_HEADER);
-        out.push('\n');
-        for (path, entry) in entries {
-            let path_bytes = path_to_bytes(path);
-            let _ = writeln!(
-                &mut out,
-                "{} {} {} {} {} {} {}",
-                hex_encode(&path_bytes),
-                entry.fingerprint.len,
-                entry.fingerprint.mtime_ns,
-                entry.fingerprint.ctime_ns,
-                entry.fingerprint.inode,
-                entry.blob.to_hex(),
-                entry.hashed_at_ms
-            );
+    fn encode(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(CACHE_MAGIC.len() + 4 + self.entries.len() * 160 + CHECKSUM_LEN);
+        out.extend_from_slice(CACHE_MAGIC);
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        for (path, entry) in &self.entries {
+            let path_bytes = path_bytes(path);
+            out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&path_bytes);
+            out.extend_from_slice(&entry.fingerprint.len.to_le_bytes());
+            out.extend_from_slice(&entry.fingerprint.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.fingerprint.ctime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.fingerprint.inode.to_le_bytes());
+            out.extend_from_slice(entry.blob.as_bytes());
+            out.extend_from_slice(&entry.hashed_at_ms.to_le_bytes());
         }
-        let checksum = blake3::hash(out.as_bytes()).to_hex();
-        let _ = writeln!(&mut out, "{CHECKSUM_PREFIX}{checksum}");
+        let checksum = blake3::hash(&out);
+        out.extend_from_slice(checksum.as_bytes());
         out
     }
 }
 
-/// Split off the checksum line and return the body it covers.
-fn verified_body<'a>(path: &Path, contents: &'a str) -> Result<&'a str> {
-    let without_newline = contents
-        .strip_suffix('\n')
-        .ok_or_else(|| invalid_cache(path, "missing checksum"))?;
-    let start = without_newline.rfind('\n').map_or(0, |index| index + 1);
-    let (body, last) = contents.split_at(start);
-    let expected = last
-        .trim_end()
-        .strip_prefix(CHECKSUM_PREFIX)
-        .ok_or_else(|| invalid_cache(path, "missing checksum"))?;
-    if blake3::hash(body.as_bytes()).to_hex().as_str() != expected {
-        return Err(invalid_cache(path, "checksum mismatch"));
-    }
-    Ok(body)
-}
+const CACHE_MAGIC: &[u8] = b"flash-cache 4\0";
+const CHECKSUM_LEN: usize = 32;
+const MIN_ENTRY_BYTES: usize = 4 + 8 + 16 + 16 + 8 + 32 + 8;
 
-fn parse_line(cache_path: &Path, line: &str) -> Result<(PathBuf, CacheEntry)> {
-    let mut parts = line.split_whitespace();
-    let path_hex = parts
-        .next()
-        .ok_or_else(|| invalid_cache(cache_path, "missing path"))?;
-    let len = parse_u64(parts.next(), cache_path, "invalid size")?;
-    let mtime_ns = parse_i128(parts.next(), cache_path, "invalid mtime")?;
-    let ctime_ns = parse_i128(parts.next(), cache_path, "invalid ctime")?;
-    let inode = parse_u64(parts.next(), cache_path, "invalid inode")?;
-    let blob_hex = parts
-        .next()
-        .ok_or_else(|| invalid_cache(cache_path, "missing blob id"))?;
-    let hashed_at_ms = parse_u64(parts.next(), cache_path, "invalid hash time")?;
-    if parts.next().is_some() {
-        return Err(invalid_cache(cache_path, "extra fields"));
-    }
-
-    let path_bytes =
-        hex_decode(path_hex).ok_or_else(|| invalid_cache(cache_path, "invalid path encoding"))?;
-    let path = path_from_bytes(&path_bytes)
+fn decode_entry(cache_path: &Path, reader: &mut Reader<'_>) -> Result<(PathBuf, CacheEntry)> {
+    let path_len = reader
+        .u32()
+        .ok_or_else(|| invalid_cache(cache_path, "missing path length"))?
+        as usize;
+    let path_bytes = reader
+        .take(path_len)
+        .ok_or_else(|| invalid_cache(cache_path, "truncated path"))?;
+    let path = path_from_bytes(path_bytes)
         .ok_or_else(|| invalid_cache(cache_path, "invalid path bytes"))?;
-    let blob =
-        ObjectId::from_hex(blob_hex).map_err(|_| invalid_cache(cache_path, "invalid blob id"))?;
-
+    let len = reader
+        .u64()
+        .ok_or_else(|| invalid_cache(cache_path, "missing size"))?;
+    let mtime_ns = reader
+        .i128()
+        .ok_or_else(|| invalid_cache(cache_path, "missing mtime"))?;
+    let ctime_ns = reader
+        .i128()
+        .ok_or_else(|| invalid_cache(cache_path, "missing ctime"))?;
+    let inode = reader
+        .u64()
+        .ok_or_else(|| invalid_cache(cache_path, "missing inode"))?;
+    let blob_bytes = reader
+        .take(32)
+        .ok_or_else(|| invalid_cache(cache_path, "missing blob id"))?;
+    let mut blob_array = [0u8; 32];
+    blob_array.copy_from_slice(blob_bytes);
+    let blob = ObjectId::from_bytes(blob_array);
+    let hashed_at_ms = reader
+        .u64()
+        .ok_or_else(|| invalid_cache(cache_path, "missing hash time"))?;
     Ok((
         path,
         CacheEntry {
@@ -315,16 +318,45 @@ fn parse_line(cache_path: &Path, line: &str) -> Result<(PathBuf, CacheEntry)> {
     ))
 }
 
-fn parse_u64(value: Option<&str>, path: &Path, reason: &'static str) -> Result<u64> {
-    value
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| invalid_cache(path, reason))
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
 }
 
-fn parse_i128(value: Option<&str>, path: &Path, reason: &'static str) -> Result<i128> {
-    value
-        .and_then(|value| value.parse::<i128>().ok())
-        .ok_or_else(|| invalid_cache(path, reason))
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.offset.checked_add(len)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        Some(slice)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes = self.take(4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let bytes = self.take(8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(bytes);
+        Some(u64::from_le_bytes(array))
+    }
+
+    fn i128(&mut self) -> Option<i128> {
+        let bytes = self.take(16)?;
+        let mut array = [0u8; 16];
+        array.copy_from_slice(bytes);
+        Some(i128::from_le_bytes(array))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
 }
 
 fn invalid_cache(path: &Path, reason: &'static str) -> Error {
@@ -334,54 +366,22 @@ fn invalid_cache(path: &Path, reason: &'static str) -> Error {
     }
 }
 
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+    std::borrow::Cow::Owned(path.to_string_lossy().as_bytes().to_vec())
+}
+
 pub(crate) fn now_ms() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         Err(_) => 0,
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn hex_decode(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let high = hex_nibble(pair[0])?;
-        let low = hex_nibble(pair[1])?;
-        out.push((high << 4) | low);
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-#[cfg(unix)]
-fn path_to_bytes(path: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-
-    path.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(not(unix))]
-fn path_to_bytes(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]

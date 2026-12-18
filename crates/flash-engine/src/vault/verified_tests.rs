@@ -23,7 +23,7 @@ fn fingerprint() -> FileFingerprint {
     FileFingerprint::new_for_test(1, 2, 3, 4)
 }
 
-fn take_unsaved(cache: &mut VerifiedCache, root: &Path) -> Option<String> {
+fn take_unsaved(cache: &mut VerifiedCache, root: &Path) -> Option<Vec<u8>> {
     cache.take_unsaved_if_due(root, Instant::now(), true)
 }
 
@@ -124,8 +124,8 @@ fn a_flush_before_the_interval_leaves_the_file_alone_and_a_due_one_writes_it() {
     vault
         .flush_verified_cache(Instant::now() + FLUSH_INTERVAL, false)
         .expect("due flush");
-    let text = fs::read_to_string(&file).expect("written once due");
-    assert!(text.contains(&blob.to_hex()), "{text}");
+    let bytes = fs::read(&file).expect("written once due");
+    assert!(bytes.windows(32).any(|window| window == blob.as_bytes()));
 }
 
 #[test]
@@ -136,8 +136,8 @@ fn a_forced_flush_writes_before_the_interval() {
         .flush_verified_cache(Instant::now(), true)
         .expect("forced flush");
 
-    let text = fs::read_to_string(vault.root().join("VERIFIED")).expect("written");
-    assert!(text.contains(&blob.to_hex()), "{text}");
+    let bytes = fs::read(vault.root().join("VERIFIED")).expect("written");
+    assert!(bytes.windows(32).any(|window| window == blob.as_bytes()));
 }
 
 #[test]
@@ -173,8 +173,8 @@ fn a_failed_flush_keeps_the_entries_and_waits_for_the_next_interval() {
     vault
         .flush_verified_cache(Instant::now() + FLUSH_INTERVAL, false)
         .expect("due retry");
-    let text = fs::read_to_string(&file).expect("written on retry");
-    assert!(text.contains(&blob.to_hex()), "{text}");
+    let bytes = fs::read(&file).expect("written on retry");
+    assert!(bytes.windows(32).any(|window| window == blob.as_bytes()));
 }
 
 #[test]

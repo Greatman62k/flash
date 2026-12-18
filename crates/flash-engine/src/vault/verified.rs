@@ -23,7 +23,9 @@ use crate::types::ObjectId;
 
 /// Entries kept per vault before the oldest-by-hash-order tenth is dropped.
 const MAX_VERIFIED_OBJECTS: usize = 100_000;
-const VERIFIED_CACHE_HEADER: &str = "flash-verified 1";
+const VERIFIED_MAGIC: &[u8] = b"flash-verified 2\0";
+const VERIFIED_CHECKSUM_LEN: usize = 32;
+const MIN_VERIFIED_ENTRY_BYTES: usize = 1 + 32 + 8 + 16 + 16 + 8;
 
 static VERIFIED_OBJECTS: OnceLock<Mutex<VerifiedCache>> = OnceLock::new();
 
@@ -72,6 +74,19 @@ impl VerifiedCache {
         self.vault(root).entries.get(&(kind, id)).copied() == Some(fingerprint)
     }
 
+    /// Copy the recorded fingerprints for a batch of objects in one lookup.
+    pub(super) fn fingerprints(
+        &mut self,
+        root: &Path,
+        kind: ObjectKind,
+        ids: &[ObjectId],
+    ) -> Vec<Option<FileFingerprint>> {
+        let vault = self.vault(root);
+        ids.iter()
+            .map(|id| vault.entries.get(&(kind, *id)).copied())
+            .collect()
+    }
+
     pub(super) fn record(
         &mut self,
         root: &Path,
@@ -116,7 +131,7 @@ impl VerifiedCache {
         root: &Path,
         now: Instant,
         force: bool,
-    ) -> Option<String> {
+    ) -> Option<Vec<u8>> {
         let vault = self.vault(root);
         if !vault.dirty {
             return None;
@@ -128,26 +143,43 @@ impl VerifiedCache {
         // A failed write restarts the interval, so it is retried later and not
         // on every tick.
         vault.last_write = now;
-        let mut entries: Vec<_> = vault.entries.iter().collect();
-        entries.sort_by_key(|(key, _)| **key);
-        let mut text = String::from(VERIFIED_CACHE_HEADER);
-        text.push('\n');
-        for ((kind, id), fingerprint) in entries {
-            text.push_str(&format!(
-                "{} {} {} {} {} {}\n",
-                kind.directory(),
-                id.to_hex(),
-                fingerprint.len,
-                fingerprint.mtime_ns,
-                fingerprint.ctime_ns,
-                fingerprint.inode
-            ));
+        let mut out = Vec::with_capacity(
+            VERIFIED_MAGIC.len() + 4 + vault.entries.len() * 160 + VERIFIED_CHECKSUM_LEN,
+        );
+        out.extend_from_slice(VERIFIED_MAGIC);
+        out.extend_from_slice(&(vault.entries.len() as u32).to_le_bytes());
+        for ((kind, id), fingerprint) in &vault.entries {
+            out.push(kind_byte(*kind));
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(&fingerprint.len.to_le_bytes());
+            out.extend_from_slice(&fingerprint.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&fingerprint.ctime_ns.to_le_bytes());
+            out.extend_from_slice(&fingerprint.inode.to_le_bytes());
         }
-        Some(text)
+        let checksum = blake3::hash(&out);
+        out.extend_from_slice(checksum.as_bytes());
+        Some(out)
     }
 
     pub(super) fn mark_unsaved(&mut self, root: &Path) {
         self.vault(root).dirty = true;
+    }
+}
+
+fn kind_byte(kind: ObjectKind) -> u8 {
+    match kind {
+        ObjectKind::Blob => 0,
+        ObjectKind::Tree => 1,
+        ObjectKind::Snapshot => 2,
+    }
+}
+
+fn kind_from_byte(byte: u8) -> Option<ObjectKind> {
+    match byte {
+        0 => Some(ObjectKind::Blob),
+        1 => Some(ObjectKind::Tree),
+        2 => Some(ObjectKind::Snapshot),
+        _ => None,
     }
 }
 
@@ -157,44 +189,119 @@ fn load(root: &Path) -> VaultEntries {
         dirty: false,
         last_write: Instant::now(),
     };
-    if let Ok(contents) = fs::read_to_string(root.join("VERIFIED")) {
-        let mut lines = contents.lines();
-        if lines.next() == Some(VERIFIED_CACHE_HEADER) {
-            for line in lines {
-                if let Some((key, fingerprint)) = parse_line(line) {
-                    vault.entries.insert(key, fingerprint);
-                }
-            }
-        }
+    let Ok(bytes) = fs::read(root.join("VERIFIED")) else {
+        return vault;
+    };
+    if bytes.len() < VERIFIED_MAGIC.len() + 4 + VERIFIED_CHECKSUM_LEN {
+        return vault;
+    }
+    let (body, checksum) = bytes.split_at(bytes.len() - VERIFIED_CHECKSUM_LEN);
+    if blake3::hash(body).as_bytes() != checksum {
+        return vault;
+    }
+    let mut reader = Reader::new(body);
+    if reader.take(VERIFIED_MAGIC.len()) != Some(VERIFIED_MAGIC) {
+        return vault;
+    }
+    let Some(count) = reader.u32() else {
+        return vault;
+    };
+    let count = count as usize;
+    if count > body.len() / MIN_VERIFIED_ENTRY_BYTES {
+        return vault;
+    }
+    vault.entries.reserve(count);
+    for _ in 0..count {
+        let Some(byte) = reader.u8() else {
+            vault.entries.clear();
+            return vault;
+        };
+        let Some(kind) = kind_from_byte(byte) else {
+            vault.entries.clear();
+            return vault;
+        };
+        let Some(id_bytes) = reader.take(32) else {
+            vault.entries.clear();
+            return vault;
+        };
+        let mut id_array = [0u8; 32];
+        id_array.copy_from_slice(id_bytes);
+        let id = ObjectId::from_bytes(id_array);
+        let Some(len) = reader.u64() else {
+            vault.entries.clear();
+            return vault;
+        };
+        let Some(mtime_ns) = reader.i128() else {
+            vault.entries.clear();
+            return vault;
+        };
+        let Some(ctime_ns) = reader.i128() else {
+            vault.entries.clear();
+            return vault;
+        };
+        let Some(inode) = reader.u64() else {
+            vault.entries.clear();
+            return vault;
+        };
+        vault.entries.insert(
+            (kind, id),
+            FileFingerprint {
+                len,
+                mtime_ns,
+                ctime_ns,
+                inode,
+            },
+        );
+    }
+    if !reader.is_empty() {
+        vault.entries.clear();
     }
     vault
 }
 
-fn parse_line(line: &str) -> Option<(ObjectKey, FileFingerprint)> {
-    let mut parts = line.split_whitespace();
-    let kind = match parts.next()? {
-        "blob" => ObjectKind::Blob,
-        "tree" => ObjectKind::Tree,
-        "snap" => ObjectKind::Snapshot,
-        _ => return None,
-    };
-    let id = ObjectId::from_hex(parts.next()?).ok()?;
-    let len = parts.next()?.parse::<u64>().ok()?;
-    let mtime_ns = parts.next()?.parse::<i128>().ok()?;
-    let ctime_ns = parts.next()?.parse::<i128>().ok()?;
-    let inode = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
     }
-    Some((
-        (kind, id),
-        FileFingerprint {
-            len,
-            mtime_ns,
-            ctime_ns,
-            inode,
-        },
-    ))
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.offset.checked_add(len)?;
+        let slice = self.bytes.get(self.offset..end)?;
+        self.offset = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|bytes| bytes[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes = self.take(4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let bytes = self.take(8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(bytes);
+        Some(u64::from_le_bytes(array))
+    }
+
+    fn i128(&mut self) -> Option<i128> {
+        let bytes = self.take(16)?;
+        let mut array = [0u8; 16];
+        array.copy_from_slice(bytes);
+        Some(i128::from_le_bytes(array))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset == self.bytes.len()
+    }
 }
 
 #[cfg(test)]

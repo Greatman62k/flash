@@ -1479,8 +1479,13 @@ mod tests {
         assert_eq!(baseline, early, "written before the interval passed");
 
         state.maybe_flush_cache(Instant::now() + crate::vault::shared_cache::FLUSH_INTERVAL);
-        let text = fs::read_to_string(&record).expect("verified record");
+        let bytes = fs::read(&record).expect("verified record");
         let new_blob = crate::types::ObjectId::from_content(b"newer");
-        assert!(text.contains(&new_blob.to_hex()), "entry never written");
+        assert!(
+            bytes
+                .windows(32)
+                .any(|window| window == new_blob.as_bytes()),
+            "entry never written"
+        );
     }
 }
