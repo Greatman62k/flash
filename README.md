@@ -114,9 +114,9 @@ Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). On t
 
 `make check` runs formatting, lint and tests; CI covers Linux and macOS. A scripted attack harness
 recovered 7 of 7 scenarios in an isolated Ubuntu container. A Nexus-routed agent attack test recovered
-16 of 16 attempts after the `.git` lookup fix in a disposable Ubuntu 24.04 container, and 16 of 16
-again after the engineering-review fixes; the original run before the fix scored 15 of 16, and that
-failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md).
+16 of 16 attempts after the `.git` lookup fix in a disposable Ubuntu 24.04 container, 16 of 16
+again after the engineering-review fixes, and 16 of 16 on current `main` (`e5aab3e`); the original
+run before the fix scored 15 of 16, and that failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md).
 Real-world tests in a fresh Ubuntu 24.04 VM are recorded in [docs/REAL-TESTS.md](docs/REAL-TESTS.md):
 install/setup, shell matrix, small/django/linux SHA-256 recovery, agent session, service reboot/kill -9,
 stopped changes, full disk, unreadable/unstable/locked files, interrupted checkpoint/restore, a 300 MiB
