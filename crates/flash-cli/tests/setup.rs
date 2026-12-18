@@ -401,6 +401,90 @@ fn setup_exports_flash_home_and_updates_shell_hook() {
     assert!(report.problems.is_empty(), "{:?}", report.problems);
 }
 
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[test]
+fn env_file_does_not_stack_path_and_handles_glob_paths() {
+    let temp = tempdir().expect("temp dir");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("create home");
+    let flash_home = temp.path().join("flash-*[x]-home");
+    let paths = SetupPaths {
+        flash_home: flash_home.clone(),
+        real_git: find_git(),
+        current_exe: PathBuf::from(env!("CARGO_BIN_EXE_flash")),
+        shell_files: shell_files(&home),
+    };
+    setup_machine(&paths).expect("setup machine");
+    let env_path = flash_home.join("env.sh");
+    let bin = flash_home.join("bin");
+    let bin_text = bin.display().to_string();
+
+    let script = format!(
+        ". '{}'; . '{}'; printf '%s' \"$PATH\"",
+        env_path.display(),
+        env_path.display()
+    );
+    let output = Command::new("sh")
+        .args(["-c", &script])
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run sh");
+    assert!(output.status.success());
+    let path = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(path.matches(&bin_text).count(), 1, "{path}");
+
+    let login = Command::new("bash")
+        .args(["-lc", "printf '%s' \"$PATH\""])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "dumb")
+        .output()
+        .expect("run login bash");
+    assert!(login.status.success());
+    let login_path = String::from_utf8_lossy(&login.stdout);
+    assert_eq!(login_path.matches(&bin_text).count(), 1, "{login_path}");
+
+    let nested = Command::new("bash")
+        .args(["-lc", "bash -c 'printf \"%s\" \"$PATH\"'"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "dumb")
+        .output()
+        .expect("run nested bash");
+    assert!(nested.status.success());
+    let nested_path = String::from_utf8_lossy(&nested.stdout);
+    assert_eq!(nested_path.matches(&bin_text).count(), 1, "{nested_path}");
+
+    if let Some(zsh) = find_program("zsh") {
+        let output = Command::new(zsh)
+            .args(["-lc", "command -v git"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "dumb")
+            .output()
+            .expect("run login zsh");
+        assert!(output.status.success());
+        let resolved = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            resolved.trim().ends_with("/bin/git") && resolved.contains(&bin_text),
+            "zsh -lc resolved {resolved:?}"
+        );
+    }
+}
+
 #[test]
 fn setup_supports_bash_profile_and_bash_login() {
     for login_file in [".bash_profile", ".bash_login"] {

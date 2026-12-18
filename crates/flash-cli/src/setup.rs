@@ -56,6 +56,7 @@ pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
         home.join(".bashrc"),
         home.join(".zshrc"),
         home.join(".zshenv"),
+        home.join(".zprofile"),
     ];
     let mut login = Vec::new();
     for name in [".bash_profile", ".bash_login", ".profile"] {
@@ -168,9 +169,14 @@ pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u
     out.extend_from_slice(b"export FLASH_HOME=");
     out.extend_from_slice(&shell_quote(flash_home)?);
     out.push(b'\n');
-    out.extend_from_slice(b"export PATH=");
+    out.extend_from_slice(b"_flash_bin=");
     out.extend_from_slice(&shell_quote(bin_dir)?);
-    out.extend_from_slice(b":\"$PATH\"\n");
+    out.push(b'\n');
+    out.extend_from_slice(b"case \":${PATH:-}:\" in\n");
+    out.extend_from_slice(b"  *\":${_flash_bin}:\"*) ;;\n");
+    out.extend_from_slice(b"  *) export PATH=\"${_flash_bin}${PATH:+:${PATH}}\" ;;\n");
+    out.extend_from_slice(b"esac\n");
+    out.extend_from_slice(b"unset _flash_bin\n");
     Ok(out)
 }
 
