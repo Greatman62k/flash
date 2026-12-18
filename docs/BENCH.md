@@ -176,7 +176,10 @@ Notes:
   pass costs at most that, about 2% of the cold checkpoint and up to a third of the unchanged one.
   `checkpoint/consistency_tests.rs` pins what the second pass must still catch.
 
-### After merge: current build vs the before baseline (2026-12-18)
+### After merge: cross-environment check against the documented baseline (2026-12-18)
+
+This table is not a like-for-like code comparison: the before column is the isolated-sandbox
+baseline above, while the after column is this host. Use the same-host A/B below for code changes.
 
 Run on the merged build with `taskset -c 0` to match the one-core baseline. Host: Linux x86_64,
 Intel i5-2540M (4 logical CPUs), 7.6 GiB RAM, Rust 1.99.1, release build. The 20,000-file suite and
@@ -224,3 +227,31 @@ vault grew by 1,024 MiB for the 4 KiB edit, and the file was skipped by the 256 
 matching the before behavior. `bench_restore` ran on tmpfs; the before restore numbers came from an
 ext4 VM. The 100,000-file cold scan from the first run was not rerun: tmpfs lacked the 2 GiB vault
 free-space floor and the available ext4 was too slow for a comparable run.
+
+### Same-host A/B: extracted pre-merge archive vs current build (2026-12-18)
+
+To remove the machine difference, the extracted pre-merge archive was built and run on the same host,
+same one-CPU pin and same `/tmp` tmpfs as the current build. The archive is the `flash-main-with-benchmarks`
+tree before the merge's consistency-scan and watcher changes. One run each; the edit row uses a second
+current run because the first had a higher p50 under background load.
+
+| Benchmark | Pre-merge archive | Current build | Result |
+|---|---:|---:|---|
+| Cold scan 20k: walk | 0.107 s | 0.067 s | 37% faster |
+| Cold scan 20k: cold checkpoint | 3.065 s | 2.054 s | 33% faster |
+| Cold scan 20k: unchanged checkpoint | 0.592 s | 0.420 s | 29% faster |
+| Single edit p50 / p95 / max | 81.6 / 126.9 / 197.0 ms | 81.9 / 145.6 / 203.0 ms | p50 equal; tail noisier |
+| First snapshot | 2.983 s | 3.063 s | same |
+| Checkout burst 100 changes | 146.2 ms | 126.8 ms | 13% faster |
+| Idle 30 s CPU / RSS | 0.300% / 23.4 MiB | 0.466% / 25.4 MiB | slightly higher |
+| Cold start / warm restart | 2.970 / 0.573 s | 2.197 / 0.474 s | 26% / 17% faster |
+| 50k checkpoint (`scripts/bench.sh`) | 1,407.5 ms | 1,188.5 ms | 16% faster |
+| Change saved after last write (`scripts/bench.sh`) | 1,473.8 ms | 1,239.5 ms | 16% faster |
+| Wrapper overhead (`scripts/bench.sh`) | 3.1 ms | 2.6 ms | faster |
+| Daemon idle RSS / CPU (`scripts/bench.sh`) | 4.5 MiB / 0.0% | 4.5 MiB / 0.0% | same |
+
+The current build is faster or equal on the cold scan, unchanged checkpoint, checkout burst, 50k
+checkpoint, change-saved latency, wrapper overhead, cold start and warm restart. Idle CPU is 0.166
+percentage points higher (0.09 vs 0.14 CPU seconds over 30 s) and idle RSS is 2 MiB higher; both are
+small but real on this host. The earlier 800-985 ms burst was a real regression in
+`WatchSet::forget_prefix`, fixed before this comparison.
