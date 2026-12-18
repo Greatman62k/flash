@@ -3,11 +3,20 @@ use std::path::{Component, Path, PathBuf};
 
 use super::WatchConfig;
 
-pub(super) fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> bool {
+/// Filter ignored paths before they enter the bounded event queue.
+///
+/// This deliberately skips the file-size stat: a normal path must be queued
+/// without a system call, or a burst of events overflows the queue and forces
+/// a full scan. The loop applies `path_should_react` and drops oversized files.
+pub(super) fn path_should_enqueue(path: &Path, workspace: &Path, config: &WatchConfig) -> bool {
     let Ok(relative) = path.strip_prefix(workspace) else {
         return false;
     };
-    if is_skipped(workspace, relative, config) {
+    !is_skipped(workspace, relative, config)
+}
+
+pub(super) fn path_should_react(path: &Path, workspace: &Path, config: &WatchConfig) -> bool {
+    if !path_should_enqueue(path, workspace, config) {
         return false;
     }
     !matches!(

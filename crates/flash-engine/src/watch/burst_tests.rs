@@ -383,6 +383,22 @@ fn only_paths_inside_an_existing_skipped_directory_are_ignored() {
 }
 
 #[test]
+fn enqueue_filter_skips_only_ignored_paths() {
+    let fx = fixture();
+    let config = fast_config();
+    assert!(events::path_should_enqueue(
+        &fx.workspace.join("a.txt"),
+        &fx.workspace,
+        &config
+    ));
+    assert!(!events::path_should_enqueue(
+        &fx.workspace.join("target/out.o"),
+        &fx.workspace,
+        &config
+    ));
+}
+
+#[test]
 fn tracked_files_react_even_inside_skipped_directories() {
     let fx = fixture();
     let config = WatchConfig {

@@ -175,3 +175,52 @@ Notes:
 - A checkpoint scans the workspace twice. The walk is about 0.05 s per 20,000 files here, so the second
   pass costs at most that, about 2% of the cold checkpoint and up to a third of the unchanged one.
   `checkpoint/consistency_tests.rs` pins what the second pass must still catch.
+
+### After merge: current build vs the before baseline (2026-12-18)
+
+Run on the merged build with `taskset -c 0` to match the one-core baseline. Host: Linux x86_64,
+Intel i5-2540M (4 logical CPUs), 7.6 GiB RAM, Rust 1.99.1, release build. The 20,000-file suite and
+`scripts/bench.sh` used `/tmp` (tmpfs, 3.9 GiB); the 1 GiB large-file benchmark used `/home` (ext4)
+because tmpfs could not satisfy the vault's 2 GiB free-space floor. The before baseline was an
+isolated 1-core sandbox; this host had desktop and editor processes running. One run each unless
+noted.
+
+| Benchmark | Before baseline | After merge | Change |
+|---|---:|---:|---:|
+| Cold scan, 20,000 files: walk | 0.053 s | 0.067 s | slower |
+| Cold scan, 20,000 files: cold checkpoint | 2.816 s | 2.054 s | 27% faster |
+| Cold scan, 20,000 files: unchanged checkpoint | 0.311 s | 0.420 s | 35% slower |
+| Single edit, 20 rounds: p50 | 74.6 ms | 98.6 ms | slower |
+| Single edit, 20 rounds: p95 | 97.8 ms | 141.3 ms | slower |
+| Single edit: first snapshot | 2.793 s | 2.111 s | faster |
+| Checkout burst, 100 changes, saved after last write | 118.1 ms | 126.8 ms | +7% |
+| Checkout burst, 1,000 changes | 658-830 ms (first run) | 215.9 ms | faster |
+| Checkout burst, 5,000 changes | 1,907 ms (first run) | 1,232.7 ms | faster |
+| Idle 30 s: CPU | 0.233% | 0.466% | higher |
+| Idle 30 s: RSS | 24.2 MiB | 25.4 MiB | +5% |
+| Cold start | 3.850 s | 2.197 s | faster |
+| Warm restart | 0.334 s | 0.474 s | slower |
+| 50k checkpoint, 10 changed (`scripts/bench.sh`) | 1,404.9 ms (latest host) | 1,188.5 ms | 15% faster |
+| Change saved after last write (`scripts/bench.sh`) | 1,490.9 ms (latest host) | 1,239.5 ms | 17% faster; still > 1 s |
+| Wrapper overhead (`scripts/bench.sh`) | 2.6 ms (latest host) | 2.6 ms | same |
+| Idle RSS / CPU (`scripts/bench.sh`) | 4.3 MiB / 0.0% | 4.5 MiB / 0.0% | same |
+| Restore, 10 modified files | 67-88 ms (ext4 VM) | 86.8 ms (tmpfs) | in range |
+| Preview restore | 10-14 ms | 13.4 ms | in range |
+| One 1 GiB file: first / unchanged / edit | 2.37 s / 1 ms / 1.17 s (cheap-fsync virtual disk) | 25.042 s / 0.153 s / 32.086 s (real ext4) | disk-bound, not comparable |
+
+During benchmarking, the 100-change checkout burst first measured 800-985 ms. The cause was
+`WatchSet::forget_prefix` scanning every watched directory on each file event; that slowed the event
+loop enough to overflow the 256-event queue and force a full scan. Returning immediately when the
+path itself is not watched fixed it; the burst then measured 126.8 ms. The callback filter now uses
+`path_should_enqueue`, which skips the file-size stat before the queue, while the loop still applies
+`path_should_react` and drops oversized files.
+
+The unchanged checkpoint, single-edit latency, idle CPU and warm restart were slower on this host,
+while the cold scan and the official 50k checkpoint were faster. The before baseline was an isolated
+sandbox, so single-thread-sensitive differences are noisy. The 1 GiB large-file benchmark could not
+run on tmpfs because the vault requires 2 GiB free; its ext4 run is disk-bound and its absolute
+timings are not comparable to the cheap-fsync baseline. Streaming RSS stayed flat (+0.4 MiB), the
+vault grew by 1,024 MiB for the 4 KiB edit, and the file was skipped by the 256 MiB timeline cutoff,
+matching the before behavior. `bench_restore` ran on tmpfs; the before restore numbers came from an
+ext4 VM. The 100,000-file cold scan from the first run was not rerun: tmpfs lacked the 2 GiB vault
+free-space floor and the available ext4 was too slow for a comparable run.

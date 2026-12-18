@@ -9,7 +9,7 @@ in between, so you can get the work back.
 - **Works with any agent, editor or script.** The watcher reads the disk, not your editor.
 - **Covers what Git doesn't.** Uncommitted, untracked and ignored files, including `.env`.
 - **Fails safe.** If Flash cannot save a checkpoint, the risky command does not run.
-- **Stays out of the way.** Safe Git commands pass straight through (5.0 ms on tmpfs; 10.2 ms median on the ext4 VM, above the 10 ms target).
+- **Stays out of the way.** Safe Git commands pass straight through (2.6 ms overhead on tmpfs; 7.1 ms median on the ext4 VM, below the 10 ms target).
 - **Local only.** No cloud, no account, no AI in the protection path.
 
 ## Quick start
@@ -79,11 +79,11 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 
 | Measure | Target | Result |
 |---|---:|---:|
-| Overhead on safe commands (tmpfs benchmark) | < 10 ms | 5.0 ms |
+| Overhead on safe commands (tmpfs benchmark) | < 10 ms | 2.6 ms |
 | Overhead on safe commands (ext4 VM) | < 10 ms | 7.1 ms |
-| Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 935.8 ms, **missed** |
-| Change saved after last write | < 1 s | 999.3 ms |
-| Idle CPU / memory | ~0% / < 100 MB | 0.0% / 3.7 MiB |
+| Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 1188.5 ms, **missed** |
+| Change saved after last write | < 1 s | 1239.5 ms, **missed** |
+| Idle CPU / memory | ~0% / < 100 MB | 0.0% / 4.5 MiB |
 
 Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). On the current build, 10,000 files took 143.5 s for the first snapshot, 3.02 s for a checkpoint with 10 changed files, and 6.99 s for undo; wrapper overhead was 7.1 ms median. The original 440.7 s first snapshot and 506.8 s undo remain recorded as the pre-fix baseline. Cold capture is still dominated by per-file copy/fsync; undo now skips matching files.
 

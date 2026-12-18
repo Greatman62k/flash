@@ -49,7 +49,7 @@ impl WatchSet {
                             || event.paths.is_empty()
                             || match callback_filter.lock() {
                                 Ok(config) => event.paths.iter().any(|path| {
-                                    events::path_should_react(path, &filter_workspace, &config)
+                                    events::path_should_enqueue(path, &filter_workspace, &config)
                                 }),
                                 Err(_) => true,
                             }
@@ -297,6 +297,9 @@ impl WatchSet {
     }
 
     fn forget_prefix(&mut self, path: &Path) {
+        if !self.watched_dirs.contains(path) && !self.watched_files.contains(path) {
+            return;
+        }
         self.watched_dirs
             .retain(|watched| !watched.starts_with(path));
         self.watched_files
