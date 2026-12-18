@@ -60,6 +60,15 @@ pub enum StepState {
     Fail,
 }
 
+/// Visual state of one doctor check row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
 /// Semantic colour for a line on a colour terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -105,6 +114,26 @@ pub fn format_step(state: StepState, label: &str, color: bool) -> String {
         return plain;
     }
     let code = tone_code(step_tone(state));
+    if code.is_empty() {
+        plain
+    } else {
+        format!("{code}{plain}{RESET}")
+    }
+}
+
+/// Format one doctor check row. Pure so tests can check both plain and colour modes.
+pub fn format_check(state: CheckState, label: &str, color: bool) -> String {
+    let (symbol, tone) = match state {
+        CheckState::Ok => ("✓", Tone::Ok),
+        CheckState::Warn => ("!", Tone::Warn),
+        CheckState::Fail => ("✗", Tone::Fail),
+        CheckState::Skip => ("–", Tone::Muted),
+    };
+    let plain = format!("{symbol} {label}");
+    if !color {
+        return plain;
+    }
+    let code = tone_code(tone);
     if code.is_empty() {
         plain
     } else {
@@ -193,17 +222,12 @@ impl Ui {
         self.printer.line(format_args!("{text}"))
     }
 
-    /// Show a static pass/fail check row.
-    pub fn check(&mut self, passed: bool, label: &str) -> io::Result<bool> {
+    /// Show a static doctor check row.
+    pub fn check(&mut self, state: CheckState, label: &str) -> io::Result<bool> {
         if !self.tty {
             return Ok(true);
         }
-        let state = if passed {
-            StepState::Ok
-        } else {
-            StepState::Fail
-        };
-        let text = format_step(state, label, self.color);
+        let text = format_check(state, label, self.color);
         self.printer.line(format_args!("{text}"))
     }
 
@@ -283,5 +307,27 @@ mod tests {
         assert_eq!(text, "… Waiting for watcher");
         assert!(!text.contains('\r'));
         assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn check_rows_use_distinct_symbols_and_colours() {
+        assert_eq!(
+            format_check(CheckState::Ok, "Git wrapper", false),
+            "✓ Git wrapper"
+        );
+        assert_eq!(
+            format_check(CheckState::Warn, "BASH_ENV", false),
+            "! BASH_ENV"
+        );
+        assert_eq!(
+            format_check(CheckState::Fail, "bash -c", false),
+            "✗ bash -c"
+        );
+        assert_eq!(format_check(CheckState::Skip, "zsh -c", false), "– zsh -c");
+        let warn = format_check(CheckState::Warn, "BASH_ENV", true);
+        assert!(warn.starts_with("\x1b[33m"));
+        assert!(warn.ends_with(RESET));
+        let skip = format_check(CheckState::Skip, "zsh -c", true);
+        assert!(skip.starts_with("\x1b[2m"));
     }
 }

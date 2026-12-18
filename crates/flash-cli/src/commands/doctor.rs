@@ -3,12 +3,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use flash_engine::{Vault, project_status};
 
-use crate::output::{Tone, Ui};
+use crate::output::{CheckState, Tone, Ui};
 use crate::project;
 use crate::setup::{
-    DoctorReport, SetupPaths, doctor_machine, find_block, home_dir, is_executable_file,
-    managed_block, path_from_bytes, render_env_file, resolve_link_target, shell_files_for,
-    trim_newline,
+    DoctorCheckState, DoctorReport, SetupPaths, doctor_machine, find_block, home_dir,
+    is_executable_file, managed_block, path_from_bytes, render_env_file, resolve_link_target,
+    shell_files_for, trim_newline,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -16,13 +16,11 @@ use std::path::{Path, PathBuf};
 
 pub fn run() -> u8 {
     match run_doctor() {
-        Ok(report) if report.problems.is_empty() => {
+        Ok(report) if report.problems.is_empty() && report.warnings.is_empty() => {
             let mut ui = Ui::detect();
             match ui.styled_line(Tone::Ok, format_args!("flash: doctor found no problems")) {
                 Ok(_) => {
-                    for check in &report.checks {
-                        let _ = ui.check(true, check.name);
-                    }
+                    print_checks(&mut ui, &report);
                     0
                 }
                 Err(error) => {
@@ -31,6 +29,24 @@ pub fn run() -> u8 {
                 }
             }
         }
+        Ok(report) if report.problems.is_empty() => {
+            let mut ui = Ui::detect();
+            if ui.is_interactive() {
+                let _ = ui.styled_line(
+                    Tone::Warn,
+                    format_args!("flash: doctor found {} warning(s)", report.warnings.len()),
+                );
+            }
+            print_checks(&mut ui, &report);
+            for warning in report.warnings {
+                match ui.error_line(Tone::Warn, format_args!("warning: {warning}")) {
+                    Ok(true) => {}
+                    Ok(false) => return 0,
+                    Err(_) => return 1,
+                }
+            }
+            0
+        }
         Ok(report) => {
             let mut ui = Ui::detect();
             if ui.is_interactive() {
@@ -38,12 +54,17 @@ pub fn run() -> u8 {
                     Tone::Fail,
                     format_args!("flash: doctor found {} problem(s)", report.problems.len()),
                 );
-                for check in &report.checks {
-                    let _ = ui.check(check.problems.is_empty(), check.name);
-                }
             }
+            print_checks(&mut ui, &report);
             for problem in report.problems {
                 match ui.error_line(Tone::Fail, format_args!("problem: {problem}")) {
+                    Ok(true) => {}
+                    Ok(false) => return 0,
+                    Err(_) => return 1,
+                }
+            }
+            for warning in report.warnings {
+                match ui.error_line(Tone::Warn, format_args!("warning: {warning}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
                     Err(_) => return 1,
@@ -59,6 +80,18 @@ pub fn run() -> u8 {
     }
 }
 
+fn print_checks(ui: &mut Ui, report: &DoctorReport) {
+    for check in &report.checks {
+        let state = match check.state {
+            DoctorCheckState::Ok => CheckState::Ok,
+            DoctorCheckState::Warn => CheckState::Warn,
+            DoctorCheckState::Fail => CheckState::Fail,
+            DoctorCheckState::Skip => CheckState::Skip,
+        };
+        let _ = ui.check(state, check.name);
+    }
+}
+
 fn run_doctor() -> Result<DoctorReport> {
     let flash_home = project::flash_home()?;
     let current_exe = std::env::current_exe().context("find current executable")?;
@@ -70,6 +103,7 @@ fn run_doctor() -> Result<DoctorReport> {
         shell_files: shell_files_for(&home),
     };
     let mut report = doctor_machine(&paths, std::env::var_os("PATH").as_deref());
+    crate::shell_probe::check_shells(&paths, std::env::var_os("PATH").as_deref(), &mut report);
     if let Err(error) = crate::service::check(&flash_home) {
         report.add("Background service", vec![error.to_string()]);
     }

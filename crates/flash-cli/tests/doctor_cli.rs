@@ -50,11 +50,12 @@ fn write_executable(path: &Path, contents: &[u8]) {
     fs::set_permissions(path, permissions).expect("chmod executable");
 }
 
-fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let home = temp.path().join("home");
     let flash_home = temp.path().join("flash-home");
     let workspace = temp.path().join("repo");
     let service_bin = temp.path().join("service-bin");
+    let system_bin = temp.path().join("system-bin");
     fs::create_dir_all(&home).expect("create home");
     fs::create_dir_all(&workspace).expect("create repo");
     assert!(
@@ -85,9 +86,12 @@ fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, Pat
     );
     write_executable(&service_bin.join("systemctl"), b"#!/bin/sh\nexit 3\n");
     write_executable(&service_bin.join("launchctl"), b"#!/bin/sh\nexit 1\n");
+    fs::create_dir_all(&system_bin).expect("create system bin");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), system_bin.join("git"))
+        .expect("create system wrapper");
     let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
     Vault::create(&vault_root).expect("create vault");
-    (home, flash_home, workspace, service_bin)
+    (home, flash_home, workspace, service_bin, system_bin)
 }
 
 fn run_doctor(
@@ -95,23 +99,48 @@ fn run_doctor(
     flash_home: &Path,
     workspace: &Path,
     service_bin: &Path,
+    system_bin: Option<&Path>,
+) -> std::process::Output {
+    run_doctor_with_bash_env(
+        home,
+        flash_home,
+        workspace,
+        service_bin,
+        system_bin,
+        system_bin.is_some(),
+    )
+}
+
+fn run_doctor_with_bash_env(
+    home: &Path,
+    flash_home: &Path,
+    workspace: &Path,
+    service_bin: &Path,
+    system_bin: Option<&Path>,
+    with_bash_env: bool,
 ) -> std::process::Output {
     let original_path = std::env::var_os("PATH").expect("PATH is set");
     let path_env = std::env::join_paths(
         std::iter::once(flash_home.join("bin"))
+            .chain(system_bin.map(Path::to_path_buf))
             .chain(std::iter::once(service_bin.to_path_buf()))
             .chain(std::env::split_paths(&original_path)),
     )
     .expect("join PATH");
-    Command::new(env!("CARGO_BIN_EXE_flash"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flash"));
+    command
         .current_dir(workspace)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("FLASH_HOME", flash_home)
         .env("PATH", path_env)
-        .arg("doctor")
-        .output()
-        .expect("run doctor")
+        .arg("doctor");
+    if with_bash_env {
+        command.env("BASH_ENV", flash_home.join("env.sh"));
+    } else {
+        command.env_remove("BASH_ENV");
+    }
+    command.output().expect("run doctor")
 }
 
 fn write_status(vault_root: &Path, degraded: bool) {
@@ -139,12 +168,18 @@ fn write_status(vault_root: &Path, degraded: bool) {
 #[test]
 fn doctor_passes_when_protected_and_reports_watcher_degradation() {
     let temp = tempdir().expect("temp dir");
-    let (home, flash_home, workspace, service_bin) = setup_doctor_env(&temp);
+    let (home, flash_home, workspace, service_bin, system_bin) = setup_doctor_env(&temp);
     let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
 
     write_status(&vault_root, false);
     project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
-    let healthy = run_doctor(&home, &flash_home, &workspace, &service_bin);
+    let healthy = run_doctor(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+    );
     assert!(
         healthy.status.success(),
         "stdout={} stderr={}",
@@ -163,7 +198,13 @@ fn doctor_passes_when_protected_and_reports_watcher_degradation() {
 
     write_status(&vault_root, true);
     project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
-    let degraded = run_doctor(&home, &flash_home, &workspace, &service_bin);
+    let degraded = run_doctor(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+    );
     assert!(!degraded.status.success());
     let stderr = String::from_utf8_lossy(&degraded.stderr);
     assert!(stderr.contains("watcher degraded"), "{stderr}");
@@ -173,12 +214,18 @@ fn doctor_passes_when_protected_and_reports_watcher_degradation() {
 #[test]
 fn doctor_fails_when_service_is_installed_but_not_active() {
     let temp = tempdir().expect("temp dir");
-    let (home, flash_home, workspace, service_bin) = setup_doctor_env(&temp);
+    let (home, flash_home, workspace, service_bin, system_bin) = setup_doctor_env(&temp);
     let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
     write_status(&vault_root, false);
     let _ = fs::remove_file(flash_home.join("DAEMON"));
 
-    let output = run_doctor(&home, &flash_home, &workspace, &service_bin);
+    let output = run_doctor(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let reports_inactive_service = if cfg!(target_os = "macos") {
@@ -187,4 +234,45 @@ fn doctor_fails_when_service_is_installed_but_not_active() {
         stderr.contains("not active") || stderr.contains("service")
     };
     assert!(reports_inactive_service, "{stderr}");
+}
+
+#[test]
+fn doctor_reports_uncovered_fresh_non_interactive_shells() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin, _system_bin) = setup_doctor_env(&temp);
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    write_status(&vault_root, false);
+    project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+
+    let output = run_doctor(&home, &flash_home, &workspace, &service_bin, None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bash -c"), "{stderr}");
+    assert!(stderr.contains("sh -c"), "{stderr}");
+    assert!(stderr.contains("flash run"), "{stderr}");
+    assert!(
+        !stderr.contains('\x1b'),
+        "piped output must stay plain: {stderr}"
+    );
+}
+
+#[test]
+fn doctor_warns_when_bash_env_is_not_set() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin, system_bin) = setup_doctor_env(&temp);
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    write_status(&vault_root, false);
+    project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+
+    let output = run_doctor_with_bash_env(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+        false,
+    );
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BASH_ENV is not set"), "{stderr}");
 }

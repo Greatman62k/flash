@@ -19,10 +19,20 @@ pub struct SetupPaths {
     pub shell_files: Vec<PathBuf>,
 }
 
+/// Result state of one doctor check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorCheckState {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
 /// One doctor check and the problems it found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorCheck {
     pub name: &'static str,
+    pub state: DoctorCheckState,
     pub problems: Vec<String>,
 }
 
@@ -31,12 +41,35 @@ pub struct DoctorCheck {
 pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
     pub problems: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 impl DoctorReport {
     pub(crate) fn add(&mut self, name: &'static str, problems: Vec<String>) {
-        self.problems.extend(problems.iter().cloned());
-        self.checks.push(DoctorCheck { name, problems });
+        let state = if problems.is_empty() {
+            DoctorCheckState::Ok
+        } else {
+            DoctorCheckState::Fail
+        };
+        self.add_state(name, state, problems);
+    }
+
+    pub(crate) fn add_state(
+        &mut self,
+        name: &'static str,
+        state: DoctorCheckState,
+        problems: Vec<String>,
+    ) {
+        match state {
+            DoctorCheckState::Fail => self.problems.extend(problems.iter().cloned()),
+            DoctorCheckState::Warn => self.warnings.extend(problems.iter().cloned()),
+            DoctorCheckState::Ok | DoctorCheckState::Skip => {}
+        }
+        self.checks.push(DoctorCheck {
+            name,
+            state,
+            problems,
+        });
     }
 }
 

@@ -11,6 +11,7 @@ mod output;
 pub mod project;
 pub mod service;
 pub mod setup;
+mod shell_probe;
 pub mod time;
 
 /// The role the current process was launched as.
