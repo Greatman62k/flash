@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub mod commands;
 pub mod guard;
+mod json;
 mod output;
 pub mod project;
 pub mod service;

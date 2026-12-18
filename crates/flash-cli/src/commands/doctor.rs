@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use flash_engine::{Vault, project_status};
 
+use crate::json;
 use crate::output::{CheckState, Tone, Ui};
 use crate::project;
 use crate::setup::{
@@ -14,13 +15,63 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn run() -> u8 {
-    match run_doctor() {
-        Ok(report) if report.problems.is_empty() && report.warnings.is_empty() => {
+pub fn run(json_output: bool) -> u8 {
+    let report = match run_doctor() {
+        Ok(report) => report,
+        Err(error) => return json::emit_error(json_output, &error),
+    };
+    if json_output {
+        return print_json_report(&report);
+    }
+    run_report(report)
+}
+
+fn print_json_report(report: &DoctorReport) -> u8 {
+    let checks: Vec<serde_json::Value> = report
+        .checks
+        .iter()
+        .map(|check| {
+            serde_json::json!({
+                "name": check.name,
+                "state": check.state.as_str(),
+                "problems": check.problems,
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "version": 1,
+        "ok": report.problems.is_empty(),
+        "problems": report.problems,
+        "warnings": report.warnings,
+        "checks": checks,
+    });
+    match json::write_line(&value) {
+        Ok(true) => {
+            if report.problems.is_empty() {
+                0
+            } else {
+                1
+            }
+        }
+        Ok(false) => 0,
+        Err(error) => {
+            eprintln!("flash: {error}");
+            1
+        }
+    }
+}
+
+fn run_report(report: DoctorReport) -> u8 {
+    match report {
+        DoctorReport {
+            problems,
+            warnings,
+            checks,
+        } if problems.is_empty() && warnings.is_empty() => {
             let mut ui = Ui::detect();
             match ui.styled_line(Tone::Ok, format_args!("flash: doctor found no problems")) {
                 Ok(_) => {
-                    print_checks(&mut ui, &report);
+                    print_checks(&mut ui, &checks);
                     0
                 }
                 Err(error) => {
@@ -29,16 +80,20 @@ pub fn run() -> u8 {
                 }
             }
         }
-        Ok(report) if report.problems.is_empty() => {
+        DoctorReport {
+            problems,
+            warnings,
+            checks,
+        } if problems.is_empty() => {
             let mut ui = Ui::detect();
             if ui.is_interactive() {
                 let _ = ui.styled_line(
                     Tone::Warn,
-                    format_args!("flash: doctor found {} warning(s)", report.warnings.len()),
+                    format_args!("flash: doctor found {} warning(s)", warnings.len()),
                 );
             }
-            print_checks(&mut ui, &report);
-            for warning in report.warnings {
+            print_checks(&mut ui, &checks);
+            for warning in warnings {
                 match ui.error_line(Tone::Warn, format_args!("warning: {warning}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
@@ -47,23 +102,27 @@ pub fn run() -> u8 {
             }
             0
         }
-        Ok(report) => {
+        DoctorReport {
+            problems,
+            warnings,
+            checks,
+        } => {
             let mut ui = Ui::detect();
             if ui.is_interactive() {
                 let _ = ui.styled_line(
                     Tone::Fail,
-                    format_args!("flash: doctor found {} problem(s)", report.problems.len()),
+                    format_args!("flash: doctor found {} problem(s)", problems.len()),
                 );
             }
-            print_checks(&mut ui, &report);
-            for problem in report.problems {
+            print_checks(&mut ui, &checks);
+            for problem in problems {
                 match ui.error_line(Tone::Fail, format_args!("problem: {problem}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
                     Err(_) => return 1,
                 }
             }
-            for warning in report.warnings {
+            for warning in warnings {
                 match ui.error_line(Tone::Warn, format_args!("warning: {warning}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
@@ -72,16 +131,11 @@ pub fn run() -> u8 {
             }
             1
         }
-        Err(error) => {
-            let ui = Ui::detect();
-            let _ = ui.error_line(Tone::Fail, format_args!("flash: {error}"));
-            1
-        }
     }
 }
 
-fn print_checks(ui: &mut Ui, report: &DoctorReport) {
-    for check in &report.checks {
+fn print_checks(ui: &mut Ui, checks: &[crate::setup::DoctorCheck]) {
+    for check in checks {
         let state = match check.state {
             DoctorCheckState::Ok => CheckState::Ok,
             DoctorCheckState::Warn => CheckState::Warn,

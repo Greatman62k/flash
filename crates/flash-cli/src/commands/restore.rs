@@ -6,13 +6,16 @@ use flash_engine::{
     ObjectId, Vault, preview_restore_filtered, restore_in_place_filtered,
     restore_to_new_dir_filtered, snapshot_at_or_before,
 };
+use serde_json::json;
 
+use crate::json;
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::time::parse_time_ms;
 
 use super::prompt::{confirm, print_preview};
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     targets: &[OsString],
     at: Option<&str>,
@@ -20,16 +23,15 @@ pub fn run(
     in_place: bool,
     exact: bool,
     yes: bool,
+    json_output: bool,
 ) -> u8 {
-    match run_restore(targets, at, to, in_place, exact, yes) {
+    match run_restore(targets, at, to, in_place, exact, yes, json_output) {
         Ok(()) => 0,
-        Err(error) => {
-            eprintln!("flash: {error}");
-            1
-        }
+        Err(error) => json::emit_error(json_output, &error),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_restore(
     targets: &[OsString],
     at: Option<&str>,
@@ -37,6 +39,7 @@ fn run_restore(
     in_place: bool,
     exact: bool,
     yes: bool,
+    json_output: bool,
 ) -> Result<()> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
@@ -52,20 +55,73 @@ fn run_restore(
     let (id, paths) = resolve_snapshot(&vault, targets, at)?;
     match (to, in_place) {
         (Some(target), false) => {
-            ui.step("Restoring snapshot", || {
+            if !json_output {
+                ui.step("Restoring snapshot", || {
+                    restore_to_new_dir_filtered(&vault, id, target, &paths)?;
+                    Ok(())
+                })?;
+                let _ = ui.styled_line(
+                    Tone::Ok,
+                    format_args!("flash: restored {id} into {}", target.display()),
+                )?;
+            } else {
                 restore_to_new_dir_filtered(&vault, id, target, &paths)?;
-                Ok(())
-            })?;
-            let _ = ui.styled_line(
-                Tone::Ok,
-                format_args!("flash: restored {id} into {}", target.display()),
-            )?;
+                let value = json!({
+                    "version": 1,
+                    "ok": true,
+                    "snapshot_id": id.to_hex(),
+                    "in_place": false,
+                    "exact": exact,
+                    "to": json::path_value(target),
+                    "restored": null,
+                    "removed": null,
+                    "pre_restore_snapshot": null,
+                });
+                let _ = json::write_line(&value)?;
+            }
         }
         (Some(_), true) => bail!("choose either --to or --in-place, not both"),
         (None, _) => {
             let preview = preview_restore_filtered(&vault, id, &workspace, exact, &paths)?;
             if preview.changes.is_empty() {
-                let _ = ui.styled_line(Tone::Normal, format_args!("flash: nothing to restore"))?;
+                if json_output {
+                    let value = json!({
+                        "version": 1,
+                        "ok": true,
+                        "snapshot_id": id.to_hex(),
+                        "in_place": true,
+                        "exact": exact,
+                        "to": null,
+                        "nothing_to_restore": true,
+                        "restored": [],
+                        "removed": [],
+                        "pre_restore_snapshot": null,
+                    });
+                    let _ = json::write_line(&value)?;
+                } else {
+                    let _ =
+                        ui.styled_line(Tone::Normal, format_args!("flash: nothing to restore"))?;
+                }
+                return Ok(());
+            }
+            if json_output {
+                if !yes {
+                    bail!("restore with --json requires --yes");
+                }
+                let report = restore_in_place_filtered(&vault, id, &workspace, exact, &paths)?;
+                let value = json!({
+                    "version": 1,
+                    "ok": true,
+                    "snapshot_id": id.to_hex(),
+                    "in_place": true,
+                    "exact": exact,
+                    "to": null,
+                    "nothing_to_restore": false,
+                    "restored": json::paths_value(&report.restored),
+                    "removed": json::paths_value(&report.removed),
+                    "pre_restore_snapshot": report.pre_restore_snapshot.to_hex(),
+                });
+                let _ = json::write_line(&value)?;
                 return Ok(());
             }
             if !print_preview(&preview)? {

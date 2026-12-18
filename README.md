@@ -76,6 +76,11 @@ This machine uses Flash to protect the workspace.
 - Flash protects against accidents; it is not a security boundary.
 ```
 
+`flash status --json`, `flash log --json`, `flash restore --json`, `flash undo --json` and
+`flash doctor --json` emit machine-readable output with no ANSI codes. `log --json` prints one
+JSON object per line; errors are a single `{"version":1,"ok":false,"error":"..."}` object with a
+non-zero exit code.
+
 ## How it works
 
 1. **Guard.** A `git` wrapper on your PATH recognises risky commands, aliases included, and takes a
@@ -97,13 +102,13 @@ Flash keeps 7 days of history and runs garbage collection automatically in the b
 | `flash setup --system` | Also install `/usr/local/bin/git` for fresh non-interactive shells (opt-in) |
 | `flash run -- <command>` | Run an agent or command with the wrapper and `BASH_ENV` active |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, last check age, capture lag, disk use and skipped files |
+| `flash status` | Health, last check age, capture lag, disk use and skipped files (`--json` available) |
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command |
-| `flash log [path]` | List snapshots or file versions |
-| `flash restore` | Recover a snapshot or selected paths |
+| `flash log [path]` | List snapshots or file versions (`--json` streams JSON Lines) |
+| `flash restore` | Recover a snapshot or selected paths (`--json` with `--yes` for in-place) |
 | `flash allow-once` | Let one blocked command run without a checkpoint (interactive only) |
-| `flash doctor` | Diagnose problems, including fresh-shell coverage |
+| `flash doctor` | Diagnose problems, including fresh-shell coverage (`--json` available) |
 | `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
 
 ## Performance

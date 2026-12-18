@@ -111,14 +111,14 @@ fn run_doctor(
     )
 }
 
-fn run_doctor_with_bash_env(
+fn doctor_command(
     home: &Path,
     flash_home: &Path,
     workspace: &Path,
     service_bin: &Path,
     system_bin: Option<&Path>,
     with_bash_env: bool,
-) -> std::process::Output {
+) -> Command {
     let original_path = std::env::var_os("PATH").expect("PATH is set");
     let path_env = std::env::join_paths(
         std::iter::once(flash_home.join("bin"))
@@ -140,7 +140,27 @@ fn run_doctor_with_bash_env(
     } else {
         command.env_remove("BASH_ENV");
     }
-    command.output().expect("run doctor")
+    command
+}
+
+fn run_doctor_with_bash_env(
+    home: &Path,
+    flash_home: &Path,
+    workspace: &Path,
+    service_bin: &Path,
+    system_bin: Option<&Path>,
+    with_bash_env: bool,
+) -> std::process::Output {
+    doctor_command(
+        home,
+        flash_home,
+        workspace,
+        service_bin,
+        system_bin,
+        with_bash_env,
+    )
+    .output()
+    .expect("run doctor")
 }
 
 fn write_status(vault_root: &Path, degraded: bool) {
@@ -275,4 +295,61 @@ fn doctor_warns_when_bash_env_is_not_set() {
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("BASH_ENV is not set"), "{stderr}");
+}
+
+#[test]
+fn doctor_json_reports_checks_and_problems() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin, system_bin) = setup_doctor_env(&temp);
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    write_status(&vault_root, false);
+    project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+
+    let healthy = doctor_command(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+        true,
+    )
+    .arg("--json")
+    .output()
+    .expect("run doctor --json");
+    assert!(
+        healthy.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&healthy.stdout);
+    assert!(!stdout.contains('\x1b'), "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("parse doctor JSON");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["ok"], true);
+    assert!(value["checks"].as_array().is_some_and(|checks| {
+        checks
+            .iter()
+            .any(|check| check["name"] == "Git wrapper" && check["state"] == "ok")
+    }));
+
+    let broken = doctor_command(&home, &flash_home, &workspace, &service_bin, None, false)
+        .arg("--json")
+        .output()
+        .expect("run doctor --json uncovered");
+    assert!(!broken.status.success());
+    let stdout = String::from_utf8_lossy(&broken.stdout);
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("parse doctor JSON");
+    assert_eq!(value["ok"], false);
+    assert!(value["problems"].as_array().is_some_and(|problems| {
+        problems.iter().any(|problem| {
+            problem
+                .as_str()
+                .is_some_and(|text| text.contains("bash -c"))
+        })
+    }));
+    assert!(value["checks"].as_array().is_some_and(|checks| {
+        checks.iter().any(|check| {
+            check["name"] == "Non-interactive bash (bash -c)" && check["state"] == "fail"
+        })
+    }));
 }

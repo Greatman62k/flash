@@ -63,6 +63,9 @@ pub enum Command {
     Log {
         /// Optional path filter.
         path: Option<PathBuf>,
+        /// Print one JSON object per line.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Restore a snapshot by id or time.
@@ -85,6 +88,9 @@ pub enum Command {
         /// Confirm without an interactive terminal.
         #[arg(long)]
         yes: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Return to the state before the last guarded command.
@@ -92,13 +98,24 @@ pub enum Command {
         /// Confirm without an interactive terminal.
         #[arg(long)]
         yes: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show protection health, lag, and disk use.
-    Status,
+    Status {
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Diagnose wrapper, service, watch limits, and disk.
-    Doctor,
+    Doctor {
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Run the background watcher daemon.
     Daemon,
@@ -130,7 +147,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::On => on::run(),
         Command::Off => off::run(),
         Command::Checkpoint => checkpoint::run(),
-        Command::Log { path } => log::run(path.as_deref()),
+        Command::Log { path, json } => log::run(path.as_deref(), json),
         Command::Restore {
             targets,
             at,
@@ -138,10 +155,19 @@ pub fn run(args: Vec<OsString>) -> u8 {
             in_place,
             exact,
             yes,
-        } => restore::run(&targets, at.as_deref(), to.as_deref(), in_place, exact, yes),
-        Command::Undo { yes } => undo::run(yes),
-        Command::Status => status::run(),
-        Command::Doctor => doctor::run(),
+            json,
+        } => restore::run(
+            &targets,
+            at.as_deref(),
+            to.as_deref(),
+            in_place,
+            exact,
+            yes,
+            json,
+        ),
+        Command::Undo { yes, json } => undo::run(yes, json),
+        Command::Status { json } => status::run(json),
+        Command::Doctor { json } => doctor::run(json),
         Command::Daemon => daemon::run(),
         Command::AllowOnce => allow_once::run(),
         Command::AgentInstructions => agent_instructions::run(),

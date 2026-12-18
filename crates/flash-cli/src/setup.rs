@@ -28,6 +28,18 @@ pub enum DoctorCheckState {
     Skip,
 }
 
+impl DoctorCheckState {
+    /// Stable name used in JSON output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+            Self::Skip => "skip",
+        }
+    }
+}
+
 /// One doctor check and the problems it found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorCheck {
