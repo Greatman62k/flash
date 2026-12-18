@@ -14,6 +14,7 @@ pub mod off;
 pub mod on;
 mod prompt;
 pub mod restore;
+pub mod run;
 pub mod setup;
 pub mod status;
 pub mod undo;
@@ -36,6 +37,13 @@ pub struct Cli {
 pub enum Command {
     /// Set up the Git wrapper and shell hooks.
     Setup,
+
+    /// Run a command with Flash's Git wrapper and shell environment active.
+    Run {
+        /// Command and arguments to run.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<OsString>,
+    },
 
     /// Start protecting this project.
     On,
@@ -110,6 +118,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
 
     match cli.command {
         Command::Setup => setup::run(),
+        Command::Run { command } => run::run(&command),
         Command::On => on::run(),
         Command::Off => off::run(),
         Command::Checkpoint => checkpoint::run(),
