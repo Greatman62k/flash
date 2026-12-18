@@ -57,7 +57,7 @@ Without `--to`, `restore` writes into the project. It saves the current state fi
    content is stored once, and cloned instead of copied where the filesystem supports it.
 4. **Restore.** Saved objects are verified before anything is written.
 
-The engine has a 7-day retention window, but this build does not schedule garbage collection automatically. Below 2 GiB of free disk space, Flash stops saving and blocks guarded commands.
+Flash keeps 7 days of history and runs garbage collection automatically in the background daemon. Below 2 GiB of free disk space, Flash stops saving and blocks guarded commands.
 
 ## Commands
 

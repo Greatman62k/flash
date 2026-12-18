@@ -169,8 +169,8 @@ or `.git` lives outside the project (linked worktrees).
 ### Self-management
 - systemd user service (Linux) or launchd agent (macOS), restarted on failure.
 - Keep 7 days of history. Garbage collection runs under the lock and never removes the latest
-  snapshot or the latest guard snapshot and what they use. The engine implements GC, but this
-  build does not schedule it automatically (documented in the README).
+  snapshot or the latest guard snapshot and what they use. The daemon runs GC at startup and
+  hourly for each protected project.
 - Free-space floor 2 GiB: stop saving, show it in `status`, block guarded commands.
 - Put the wrapper on PATH for interactive and login shells; non-interactive bash needs `BASH_ENV` in the parent environment (documented limit). `doctor` checks PATH order, hook content and service health.
 

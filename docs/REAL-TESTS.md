@@ -99,6 +99,10 @@ Result: **7/7 PASS** (`edit and commit`, `branch create and switch`, `stash push
 Finding: after undo of a conflicted rebase, `git status` was clean and no rebase state files remained,
 but an empty `.git/rebase-merge` directory was left behind.
 
+Update (2026-12-18): exact undo now removes extra `.git` state directories, including
+`.git/rebase-merge`, and the engine `undo_in_place` helper uses the same exact restore as
+`flash undo`. Engine and CLI regression tests cover a real conflicted rebase.
+
 ## 4. Service
 
 Commands:
@@ -224,7 +228,9 @@ snapshot and undo improved substantially; undo now skips files that already matc
   running, causing contention.
 - Retention/garbage collection is not scheduled automatically in this build; history grows until the
   free-space floor is reached.
+  Update (2026-12-18): the daemon now runs GC at startup and hourly for each protected project.
 - `flash status` immediately after `flash on` reported the watcher as not running until the daemon synced.
   This was addressed after this VM run by the `flash on` readiness handshake and is covered by local tests.
 - Undo after a conflicted rebase leaves an empty `.git/rebase-merge` directory.
+  Update (2026-12-18): exact undo now removes `.git/rebase-merge`; covered by engine and CLI regression tests.
 - Service starts at login after reboot, not before login, because `Linger=no`.

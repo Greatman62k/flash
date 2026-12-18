@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use flash_engine::{Vault, WatchConfig, WatcherHandle};
+use flash_engine::{
+    DEFAULT_RETENTION_MS, GcReport, Vault, WatchConfig, WatcherHandle, collect_garbage,
+};
 
 use crate::project;
 
@@ -14,6 +16,7 @@ const MAX_BACKOFF_SECS: u64 = 60;
 const METADATA_ERROR_INTERVAL: Duration = Duration::from_secs(60);
 const TRACKED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const TRACKED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 type TrackedResult = std::result::Result<Vec<PathBuf>, String>;
 
@@ -24,6 +27,8 @@ struct DaemonState {
     metadata_errors: HashMap<String, Instant>,
     tracked_refreshes: HashMap<PathBuf, mpsc::Receiver<TrackedResult>>,
     last_tracked_refresh: HashMap<PathBuf, Instant>,
+    gc_runs: HashMap<PathBuf, mpsc::Receiver<std::result::Result<GcReport, String>>>,
+    last_gc: HashMap<PathBuf, Instant>,
 }
 
 struct ProjectFailure {
@@ -66,6 +71,7 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
     let report = project::enrolled_projects_report(home)?;
     report_metadata_errors(state, report.errors, now);
     poll_tracked_refreshes(state);
+    poll_gc_runs(state);
 
     let mut active = HashSet::new();
     for enrolled in report.projects {
@@ -141,6 +147,11 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         if due && !state.tracked_refreshes.contains_key(&vault_root) {
             spawn_tracked_refresh(state, home, &vault_root, &enrolled.workspace, now);
         }
+        if gc_due(state.last_gc.get(&vault_root).copied(), now)
+            && !state.gc_runs.contains_key(&vault_root)
+        {
+            spawn_gc(state, &vault_root, now);
+        }
     }
     let inactive: Vec<PathBuf> = state
         .watchers
@@ -152,6 +163,8 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         remove_watcher(state, &root);
     }
     state.failures.retain(|root, _| active.contains(root));
+    state.gc_runs.retain(|root, _| active.contains(root));
+    state.last_gc.retain(|root, _| active.contains(root));
     Ok(())
 }
 
@@ -194,6 +207,53 @@ fn poll_tracked_refreshes(state: &mut DaemonState) {
             let _ = watcher.update_tracked_files(result);
         }
     }
+}
+
+fn poll_gc_runs(state: &mut DaemonState) {
+    let roots: Vec<PathBuf> = state.gc_runs.keys().cloned().collect();
+    for root in roots {
+        let outcome = match state.gc_runs.get(&root).map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(TryRecvError::Empty)) | None => None,
+            Some(Err(TryRecvError::Disconnected)) => {
+                Some(Err("garbage collection stopped".to_string()))
+            }
+        };
+        let Some(result) = outcome else {
+            continue;
+        };
+        state.gc_runs.remove(&root);
+        if let Err(error) = result {
+            eprintln!(
+                "flash: daemon: garbage collection for {} failed: {error}",
+                root.display()
+            );
+        }
+    }
+}
+
+fn gc_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= GC_INTERVAL)
+}
+
+fn spawn_gc(state: &mut DaemonState, vault_root: &Path, now: Instant) {
+    let (tx, rx) = mpsc::channel();
+    let root = vault_root.to_path_buf();
+    thread::spawn(move || {
+        let result = Vault::open(&root)
+            .and_then(|vault| collect_garbage(&vault, current_time_ms(), DEFAULT_RETENTION_MS))
+            .map_err(|error| error.to_string());
+        let _ = tx.send(result);
+    });
+    state.gc_runs.insert(vault_root.to_path_buf(), rx);
+    state.last_gc.insert(vault_root.to_path_buf(), now);
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn spawn_tracked_refresh(
@@ -299,6 +359,63 @@ mod tests {
             "broken WORKSPACE",
             now + METADATA_ERROR_INTERVAL
         ));
+    }
+
+    #[test]
+    fn daemon_schedules_garbage_collection() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        fs::create_dir_all(&home).expect("create flash home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"old").expect("write old");
+        let vault_root = project::vault_path(&home, &workspace).expect("vault path");
+        let vault = Vault::create(&vault_root).expect("create vault");
+        project::write_workspace(&vault_root, &workspace).expect("write workspace");
+
+        let built = flash_engine::build_snapshot(
+            &vault,
+            &workspace,
+            flash_engine::SnapshotKind::Auto,
+            None,
+        )
+        .expect("build old snapshot");
+        let old = flash_engine::Snapshot {
+            root: built.root_tree,
+            parent: None,
+            time_ms: 0,
+            kind: flash_engine::SnapshotKind::Auto,
+            label: None,
+        };
+        let old_id = vault.put_snapshot(&old).expect("put old snapshot");
+        flash_engine::commit_snapshot(&vault, old_id).expect("commit old snapshot");
+        fs::write(workspace.join("file.txt"), b"latest").expect("write latest");
+        let latest =
+            flash_engine::checkpoint(&vault, &workspace, flash_engine::SnapshotKind::Auto, None)
+                .expect("latest snapshot");
+
+        let mut state = DaemonState::default();
+        sync_watchers(&home, &mut state, Instant::now()).expect("sync");
+        let started = Instant::now();
+        while vault.read_snapshot(old_id).is_ok() {
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!("daemon did not collect the expired snapshot");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(vault.read_snapshot(latest).is_ok());
+        drop(state);
+    }
+
+    #[test]
+    fn gc_is_due_at_start_and_after_the_interval() {
+        let now = Instant::now();
+        assert!(gc_due(None, now));
+        assert!(!gc_due(
+            Some(now),
+            now + GC_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(gc_due(Some(now), now + GC_INTERVAL));
     }
 
     #[test]

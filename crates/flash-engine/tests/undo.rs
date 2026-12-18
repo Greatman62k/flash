@@ -65,15 +65,19 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+fn git_output(dir: &Path, args: &[&str]) -> std::process::Output {
     let flash_home = tempfile::tempdir().expect("temp flash home");
-    let output = Command::new(real_git())
+    Command::new(real_git())
         .env("FLASH_HOME", flash_home.path())
         .arg("-C")
         .arg(dir)
         .args(args)
         .output()
-        .expect("run git");
+        .expect("run git")
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = git_output(dir, args);
     assert!(
         output.status.success(),
         "git {:?} failed: {}",
@@ -223,4 +227,53 @@ fn s8_branch_delete_is_undone() {
 
     undo_in_place(&vault, &workspace).expect("undo branch delete");
     assert!(git(&workspace, &["branch", "--list", "feature"]).contains("feature"));
+}
+
+#[test]
+fn s8_conflicted_rebase_leaves_no_rebase_state() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"base").expect("write base");
+    commit_all(&workspace, "base");
+    git(&workspace, &["checkout", "-b", "feature"]);
+    fs::write(workspace.join("file.txt"), b"feature").expect("write feature");
+    commit_all(&workspace, "feature");
+    git(&workspace, &["checkout", "main"]);
+    fs::write(workspace.join("file.txt"), b"main").expect("write main");
+    commit_all(&workspace, "main");
+    git(&workspace, &["checkout", "feature"]);
+
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    guard_snapshot(&vault, &workspace);
+    let rebase = git_output(&workspace, &["rebase", "main"]);
+    assert!(!rebase.status.success(), "rebase should conflict");
+    assert!(
+        workspace.join(".git/rebase-merge").is_dir(),
+        "expected a conflicted rebase"
+    );
+
+    undo_in_place(&vault, &workspace).expect("undo conflicted rebase");
+    let rebase_dir = workspace.join(".git/rebase-merge");
+    let contents: Vec<_> = fs::read_dir(&rebase_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !rebase_dir.exists(),
+        "empty .git/rebase-merge left behind; contents: {contents:?}"
+    );
+    assert!(!workspace.join(".git/rebase-apply").exists());
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read undone"),
+        b"feature"
+    );
+    assert!(
+        git(&workspace, &["status", "--porcelain"]).is_empty(),
+        "working tree should be clean after undo"
+    );
 }
