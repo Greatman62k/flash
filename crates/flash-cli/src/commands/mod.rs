@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+pub mod agent_instructions;
 pub mod allow_once;
 pub mod checkpoint;
 pub mod daemon;
@@ -104,6 +105,9 @@ pub enum Command {
 
     /// Allow the next blocked guarded Git command once.
     AllowOnce,
+
+    /// Print Markdown instructions to paste into AGENTS.md or CLAUDE.md.
+    AgentInstructions,
 }
 
 /// Parse and execute the CLI, returning a process exit code.
@@ -140,5 +144,6 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Doctor => doctor::run(),
         Command::Daemon => daemon::run(),
         Command::AllowOnce => allow_once::run(),
+        Command::AgentInstructions => agent_instructions::run(),
     }
 }

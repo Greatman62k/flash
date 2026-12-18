@@ -49,6 +49,33 @@ flash restore --at "2026-12-18 14:15" src   # restore a path as it was (time is 
 
 Without `--to`, `restore` writes into the project. It saves the current state first.
 
+## Using Flash with coding agents
+
+Agents often start commands through non-interactive shells. Launch the agent through Flash so
+`PATH`, `BASH_ENV` and `FLASH_HOME` are set regardless of where the agent was started:
+
+```sh
+flash run -- your-agent ...
+```
+
+For agents launched by cron, a GUI or an IDE, optionally install a system-wide wrapper with
+`sudo flash setup --system`. `flash doctor` probes `bash -c`, `bash -lc`, `bash -ic`, `sh -c`,
+`zsh -c` and `zsh -lc` separately and reports any mode that resolves to real Git.
+
+Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `CLAUDE.md`:
+
+```md
+## Flash
+
+This machine uses Flash to protect the workspace.
+- If you delete or overwrite work by mistake, run `flash undo --yes`.
+- For older state, run `flash log` and `flash restore <id> --to <dir> --yes`.
+- Before risky operations outside Git (for example `rm`), run `flash checkpoint`.
+- Launch commands with `flash run -- <command>` so non-interactive shells use the Flash wrapper.
+- Do not run `flash off`.
+- Flash protects against accidents; it is not a security boundary.
+```
+
 ## How it works
 
 1. **Guard.** A `git` wrapper on your PATH recognises risky commands, aliases included, and takes a
@@ -67,6 +94,8 @@ Flash keeps 7 days of history and runs garbage collection automatically in the b
 | Command | What it does |
 |---|---|
 | `flash setup` | Install the wrapper, shell hooks and background service |
+| `flash setup --system` | Also install `/usr/local/bin/git` for fresh non-interactive shells (opt-in) |
+| `flash run -- <command>` | Run an agent or command with the wrapper and `BASH_ENV` active |
 | `flash on` / `off` | Start or stop protecting this project |
 | `flash status` | Health, last check age, capture lag, disk use and skipped files |
 | `flash checkpoint` | Save a snapshot now |
@@ -74,7 +103,8 @@ Flash keeps 7 days of history and runs garbage collection automatically in the b
 | `flash log [path]` | List snapshots or file versions |
 | `flash restore` | Recover a snapshot or selected paths |
 | `flash allow-once` | Let one blocked command run without a checkpoint (interactive only) |
-| `flash doctor` | Diagnose problems |
+| `flash doctor` | Diagnose problems, including fresh-shell coverage |
+| `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
 
 ## Performance
 
@@ -93,7 +123,7 @@ Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). On t
 ## Limits
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
-- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. Or use zsh.
+- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper unless `BASH_ENV` is inherited, a system wrapper exists, or the command runs under `flash run`. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
 - `rm` and scripts are covered by the timeline only: you get the last saved version.
 - A change made and destroyed before it is saved is lost.
 - The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
