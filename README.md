@@ -60,7 +60,9 @@ flash run -- your-agent ...
 
 For agents launched by cron, a GUI or an IDE, optionally install a system-wide wrapper with
 `sudo flash setup --system`. `flash doctor` probes `bash -c`, `bash -lc`, `bash -ic`, `sh -c`,
-`zsh -c` and `zsh -lc` separately and reports any mode that resolves to real Git.
+`zsh -c` and `zsh -lc` separately and reports any mode that resolves to real Git. `flash run` also
+puts `rm` and `mv` shims first on `PATH`; inside a protected workspace they take a Guard checkpoint
+before running the real command.
 
 Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `CLAUDE.md`:
 
@@ -117,19 +119,19 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 
 | Measure | Target | Result |
 |---|---:|---:|
-| Overhead on safe commands (tmpfs benchmark) | < 10 ms | 2.6 ms |
+| Overhead on safe commands (tmpfs benchmark) | < 10 ms | 2.3 ms |
 | Overhead on safe commands (ext4 VM) | < 10 ms | 7.1 ms |
-| Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 1188.5 ms, **missed** |
-| Change saved after last write | < 1 s | 1239.5 ms, **missed** |
+| Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 502.5 ms, borderline |
+| Change saved after last write | < 1 s | 637.9 ms |
 | Idle CPU / memory | ~0% / < 100 MB | 0.0% / 4.5 MiB |
 
-Real-world ext4 VM timings are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). On the current build, 10,000 files took 143.5 s for the first snapshot, 3.02 s for a checkpoint with 10 changed files, and 6.99 s for undo; wrapper overhead was 7.1 ms median. The original 440.7 s first snapshot and 506.8 s undo remain recorded as the pre-fix baseline. Cold capture is still dominated by per-file copy/fsync; undo now skips matching files.
+Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-content checkpoint fell from 1.58-1.66 s to 0.45-0.54 s; 50k unique-content checkpoint fell from 1.73-2.05 s to 0.60-0.72 s; on ext4 with 10k unique files the first snapshot was 2.7-3.1 s (was 3.09 s) and a 10-change checkpoint was 0.16-0.28 s (was 0.42-0.47 s). The ext4 VM numbers in [docs/REAL-TESTS.md](docs/REAL-TESTS.md) (143.5 s first snapshot for 10k files, 3.02 s checkpoint, 6.99 s undo) were not rerun on this build; the original 440.7 s first snapshot and 506.8 s undo remain recorded as the pre-fix baseline. See [docs/BENCH.md](docs/BENCH.md) for details.
 
 ## Limits
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
 - Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper unless `BASH_ENV` is inherited, a system wrapper exists, or the command runs under `flash run`. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
-- `rm` and scripts are covered by the timeline only: you get the last saved version.
+- `rm` and scripts: under `flash run`, `rm` and `mv` resolve to shims that take a Guard checkpoint inside a protected workspace before the real command runs. Outside `flash run`, or when a script calls `/bin/rm` directly or uses a non-shell API, they are covered by the timeline only: you get the last saved version.
 - A change made and destroyed before it is saved is lost.
 - The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
   Tracked files inside skipped folders are still included. Guard checkpoints include them.

@@ -255,3 +255,35 @@ checkpoint, change-saved latency, wrapper overhead, cold start and warm restart.
 percentage points higher (0.09 vs 0.14 CPU seconds over 30 s) and idle RSS is 2 MiB higher; both are
 small but real on this host. The earlier 800-985 ms burst was a real regression in
 `WatchSet::forget_prefix`, fixed before this comparison.
+
+### Agent compatibility pass (2026-12-18)
+
+Measured on the same host with `target/release/flash`, `/tmp` tmpfs for the 50k
+runs and `/var/tmp` ext4 for the 10k run. The before binary was built from
+commit `1d94217`; the after binary is commit `0d99b99`. Each row shows the
+first checkpoint after creating the files, then three checkpoints after
+changing 10 files (with a one-second pause before each to leave the racy
+window). The 50k files were either all identical (`duplicate`, the official
+`scripts/bench.sh` shape) or unique per file (`unique`).
+
+| Run | Before | After |
+|---|---:|---:|
+| 50k duplicate tmpfs: first checkpoint | 3565.1 ms | 3733.3 ms |
+| 50k duplicate tmpfs: 10 changed | 1578.7 / 1662.7 / 1235.6 ms | 529.6 / 540.8 / 458.1 ms |
+| 50k unique tmpfs: first checkpoint | 4892.2 ms | 4161.6 ms |
+| 50k unique tmpfs: 10 changed | 2028.6 / 2048.1 / 1727.5 ms | 643.7 / 656.1 / 649.8 ms |
+| 10k unique ext4: first checkpoint | 3093.0 ms | 2705.6-3074.3 ms (two runs) |
+| 10k unique ext4: 10 changed | 472.9 / 459.3 / 416.7 ms | 162.5-275.5 ms |
+
+`scripts/bench.sh` on the after build: wrapper overhead 2.3 ms, 50k checkpoint
+502.5 ms, change saved after last write 637.9 ms, daemon idle 4.5 MiB / 0.0%
+CPU. The 50k duplicate checkpoint is at the 500 ms target boundary; the unique
+50k case remains above it. The original ext4 VM timing of 143.5 s for a 10k
+first snapshot was not rerun; this pass changed the blob durability path from
+one fsync per new blob to one `syncfs` per Linux batch of at least 64 blobs
+(per-file sync for smaller batches and on macOS), renamed temps after the sync,
+and parallelised renames, blob verification, workspace scans, consistency
+checks, and vault permission hardening. The stat cache (`flash-cache 4`) and
+verified-object record (`flash-verified 2`) are now checksummed binary files
+written without sorting. `syncfs` flushes the whole filesystem containing the
+vault, which may include unrelated dirty data on a busy shared filesystem.

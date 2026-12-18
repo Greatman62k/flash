@@ -170,3 +170,45 @@ Add `--json` to `status`, `log`, `restore`, `undo`, and `doctor`:
 7. Profile and fix cold-snapshot fsync batching, then 50k checkpoint overhead.
 8. `rm`/`mv` shim under `flash run`, with the remaining transient-file limit
    documented.
+
+## Implementation status (2026-12-18)
+
+Implemented and tested on Linux:
+
+- `env.sh` prepends the wrapper directory when it is missing or not first, so
+  nested shells do not stack `PATH` and macOS `path_helper` reordering does not
+  leave real Git first. `.zprofile` is installed for zsh login shells.
+- `flash doctor` runs separate fresh-environment probes for `bash -c`,
+  `bash -lc`, `bash -ic`, `sh -c`, `zsh -c` and `zsh -lc`, reports missing
+  shells as skipped, warns when `BASH_ENV` is not set in the current
+  environment, and fails when a fresh mode resolves to real Git.
+- `flash run -- <command>` launches with `PATH` (run shims then wrapper),
+  `BASH_ENV`, `ENV` and `FLASH_HOME`, and uses `exec` on Unix.
+- `flash setup --system` installs `/usr/local/bin/git` as a symlink to the
+  canonical Flash binary, refuses other targets, and reports the sudo command
+  when not writable.
+- `flash agent-instructions` prints the agent Markdown block and the README
+  contains the same block.
+- `status`, `log`, `restore`, `undo` and `doctor` accept `--json`; `log`
+  streams JSON Lines, in-place restore/undo require `--yes`, errors are JSON
+  objects with non-zero exit, and non-UTF-8 paths carry a hex form.
+- `flash run` puts `rm` and `mv` shims first on `PATH`; inside a protected
+  workspace they take a Guard checkpoint before the real command, and pass
+  through outside a protected workspace.
+- Performance: see `docs/BENCH.md`. The same-host A/B improved the 50k
+  duplicate checkpoint from about 1.6 s to about 0.5 s, the 50k unique
+  checkpoint from about 1.9 s to about 0.65 s, and the 10k ext4 10-change
+  checkpoint from about 0.45 s to about 0.2 s. `scripts/bench.sh` measured
+  502.5 ms for the 50k checkpoint and 637.9 ms for change-saved latency.
+
+Not verified here:
+
+- macOS `zsh -lc` / `bash -ic` probe behaviour outside CI, and interactive
+  appearance on macOS terminals.
+- The ext4 VM 10k first-snapshot timing (143.5 s on the old build) was not
+  rerun in QEMU; the host ext4 A/B above is the only new measurement.
+- Agent pre-command hooks were not implemented; `flash run` plus the optional
+  system wrapper is the supported interception point.
+- `rm`/`mv` shims do not cover absolute paths, non-shell APIs, or commands run
+  outside `flash run`; those remain timeline-only and can lose a file created
+  and destroyed between saves.
