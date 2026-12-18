@@ -8,7 +8,7 @@ description = "Flash engine: vault, checkpoints, restore, and watcher"
 
 [dependencies]
 blake3 = "1"
-notify = "9"
+notify = { version = "9", features = ["macos_kqueue"] }
 reflink-copy = "0.1"
 rustix = { version = "1", features = ["fs"] }
 thiserror = "2"

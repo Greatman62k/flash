@@ -82,28 +82,43 @@ impl WatchSet {
     }
 
     /// Keep watches in step with directory creates, removes, and renames.
-    pub(super) fn on_event(&mut self, event: &Event) {
-        let touched = event.kind.is_create()
-            || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
-            || event.kind.is_remove();
-        if !touched {
-            return;
-        }
+    ///
+    /// kqueue reports a change inside a watched directory on the directory
+    /// itself, so a watched directory event also refreshes its direct children.
+    pub(super) fn on_event(&mut self, event: &Event) -> notify::Result<()> {
+        let create = event.kind.is_create();
+        let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+        let remove = event.kind.is_remove();
         for path in &event.paths {
-            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-                let _ = self.watch_tree(path);
-            } else {
+            if remove {
                 self.forget_prefix(path);
+                continue;
+            }
+            if rename {
+                if is_dir(path) {
+                    self.watch_tree(path)?;
+                } else {
+                    self.forget_prefix(path);
+                }
+                continue;
+            }
+            if self.watched.contains(path) {
+                self.refresh_children(path)?;
+                continue;
+            }
+            if create && is_dir(path) {
+                self.watch_tree(path)?;
             }
         }
+        Ok(())
     }
 
     /// Add watches for tracked files inside skipped directories and drop
     /// watches for skipped directories that no longer contain any.
-    pub(super) fn refresh_tracked(&mut self) {
+    pub(super) fn refresh_tracked(&mut self) -> notify::Result<()> {
         let tracked = match self.filter_config.lock() {
             Ok(config) => config.tracked_files.clone(),
-            Err(_) => return,
+            Err(_) => return Ok(()),
         };
         let mut dirs = Vec::new();
         for file in &tracked {
@@ -119,7 +134,7 @@ impl WatchSet {
         dirs.sort();
         dirs.dedup();
         for dir in dirs {
-            let _ = self.watch_one(&dir);
+            self.watch_one(&dir)?;
         }
         let watched: Vec<PathBuf> = self.watched.iter().cloned().collect();
         for path in watched {
@@ -129,16 +144,15 @@ impl WatchSet {
                 self.watched.remove(&path);
             }
         }
+        Ok(())
     }
 
     fn watch_tree(&mut self, dir: &Path) -> notify::Result<()> {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(current) = stack.pop() {
-            let relative = current.strip_prefix(&self.workspace).unwrap_or(&current);
-            if !self.should_watch_dir(relative) {
+            if !self.watch_one(&current)? {
                 continue;
             }
-            self.watch_one(&current)?;
             let entries = match fs::read_dir(&current) {
                 Ok(entries) => entries,
                 Err(error)
@@ -162,7 +176,7 @@ impl WatchSet {
                     }
                 };
                 let path = entry.path();
-                if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+                if is_dir(&path) {
                     stack.push(path);
                 }
             }
@@ -170,20 +184,57 @@ impl WatchSet {
         Ok(())
     }
 
-    fn watch_one(&mut self, dir: &Path) -> notify::Result<()> {
-        let relative = dir.strip_prefix(&self.workspace).unwrap_or(dir);
-        if !self.should_watch_dir(relative) {
-            return Ok(());
+    fn refresh_children(&mut self, dir: &Path) -> notify::Result<()> {
+        self.watch_one(dir)?;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                self.forget_prefix(dir);
+                return Ok(());
+            }
+            Err(error) => return Err(notify::Error::io(error).add_path(dir.to_path_buf())),
+        };
+        let mut present = HashSet::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(notify::Error::io(error).add_path(dir.to_path_buf())),
+            };
+            let path = entry.path();
+            if is_dir(&path) {
+                present.insert(path.clone());
+                self.watch_tree(&path)?;
+            }
         }
-        if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            return Ok(());
+        let gone: Vec<PathBuf> = self
+            .watched
+            .iter()
+            .filter(|path| path.parent() == Some(dir) && !present.contains(path.as_path()))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.forget_prefix(&path);
+        }
+        Ok(())
+    }
+
+    fn watch_one(&mut self, dir: &Path) -> notify::Result<bool> {
+        let relative = dir.strip_prefix(&self.workspace).unwrap_or(dir);
+        if !self.should_watch_dir(relative) || !is_dir(dir) {
+            return Ok(false);
         }
         if self.watched.contains(dir) {
-            return Ok(());
+            return Ok(false);
         }
         self.watcher.watch(dir, RecursiveMode::NonRecursive)?;
         self.watched.insert(dir.to_path_buf());
-        Ok(())
+        Ok(true)
     }
 
     fn should_watch_dir(&self, relative: &Path) -> bool {
@@ -220,6 +271,10 @@ impl WatchSet {
     }
 }
 
+fn is_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
 fn is_under_skipped(relative: &Path, config: &WatchConfig) -> bool {
     relative.components().any(|component| match component {
         Component::Normal(name) => config
@@ -236,7 +291,7 @@ mod tests {
     use std::sync::mpsc;
     use tempfile::tempdir;
 
-    use notify::event::CreateKind;
+    use notify::event::{CreateKind, DataChange, ModifyKind};
 
     fn start(workspace: &Path, config: WatchConfig) -> WatchSet {
         let (tx, _rx) = mpsc::sync_channel(16);
@@ -287,7 +342,7 @@ mod tests {
         fs::create_dir_all(workspace.join("src/a")).expect("create src/a");
         let event =
             Event::new(EventKind::Create(CreateKind::Folder)).add_path(workspace.join("src"));
-        set.on_event(&event);
+        set.on_event(&event).expect("handle event");
         assert!(set.is_watching(&workspace.join("src")));
         assert!(set.is_watching(&workspace.join("src/a")));
     }
@@ -304,11 +359,30 @@ mod tests {
             tracked_files: vec![PathBuf::from("target/keep.txt")],
             ..WatchConfig::default()
         };
-        set.refresh_tracked();
+        set.refresh_tracked().expect("refresh tracked");
         assert!(set.is_watching(&workspace.join("target")));
 
         *set.filter_config.lock().expect("config") = WatchConfig::default();
-        set.refresh_tracked();
+        set.refresh_tracked().expect("refresh tracked");
         assert!(!set.is_watching(&workspace.join("target")));
+    }
+
+    #[test]
+    fn directory_modify_event_adds_new_children_and_forgets_removed_ones() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let mut set = start(&workspace, WatchConfig::default());
+        fs::create_dir_all(workspace.join("src/a")).expect("create src/a");
+        let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            .add_path(workspace.clone());
+        set.on_event(&event).expect("handle modify");
+        assert!(set.is_watching(&workspace.join("src")));
+        assert!(set.is_watching(&workspace.join("src/a")));
+
+        fs::remove_dir_all(workspace.join("src")).expect("remove src");
+        set.on_event(&event).expect("handle modify");
+        assert!(!set.is_watching(&workspace.join("src")));
+        assert!(!set.is_watching(&workspace.join("src/a")));
     }
 }

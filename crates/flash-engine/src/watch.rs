@@ -214,9 +214,7 @@ impl Drop for WatcherHandle {
 /// A close after writing is still reported. `tests/watch_idle.rs` runs the
 /// real watcher with nothing happening and fails if this loop comes back.
 fn watcher_config() -> Config {
-    Config::default()
-        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
-        .with_fsevent_latency(Duration::from_millis(200))
+    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
 }
 
 fn create_watcher(
@@ -478,8 +476,14 @@ impl LoopState {
         match message {
             Message::Event(Ok(event)) => {
                 self.seen_seq = self.seen_seq.saturating_add(1);
-                if let Some(watcher) = self.watcher.as_mut() {
-                    watcher.on_event(&event);
+                let watcher_error = self
+                    .watcher
+                    .as_mut()
+                    .and_then(|watcher| watcher.on_event(&event).err());
+                if let Some(error) = watcher_error {
+                    self.watch_error = Some(error.to_string());
+                    self.reconciling = true;
+                    self.mark_pending();
                 }
                 if event.need_rescan() || event.paths.is_empty() {
                     self.force_full_save = true;
@@ -537,8 +541,12 @@ impl LoopState {
                         if let Ok(mut shared) = self.filter_config.lock() {
                             shared.tracked_files = self.config.tracked_files.clone();
                         }
-                        if let Some(watcher) = self.watcher.as_mut() {
-                            watcher.refresh_tracked();
+                        let watcher_error = self
+                            .watcher
+                            .as_mut()
+                            .and_then(|watcher| watcher.refresh_tracked().err());
+                        if let Some(error) = watcher_error {
+                            self.watch_error = Some(error.to_string());
                         }
                         self.tracked_files_error = None;
                     }
@@ -1378,11 +1386,6 @@ mod tests {
         assert!(
             kinds.contains(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
             "creates, changes, removes and a close after writing must still be reported"
-        );
-        assert_eq!(
-            watcher_config().fsevent_latency(),
-            Duration::from_millis(200),
-            "FSEvents must coalesce a burst before it overflows into rescans"
         );
     }
 
