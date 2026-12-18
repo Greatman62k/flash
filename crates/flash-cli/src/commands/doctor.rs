@@ -6,8 +6,9 @@ use flash_engine::{Vault, project_status};
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::setup::{
-    SetupPaths, doctor_machine, find_block, home_dir, is_executable_file, managed_block,
-    path_from_bytes, render_env_file, resolve_link_target, shell_files_for, trim_newline,
+    DoctorReport, SetupPaths, doctor_machine, find_block, home_dir, is_executable_file,
+    managed_block, path_from_bytes, render_env_file, resolve_link_target, shell_files_for,
+    trim_newline,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -15,25 +16,33 @@ use std::path::{Path, PathBuf};
 
 pub fn run() -> u8 {
     match run_doctor() {
-        Ok(problems) if problems.is_empty() => {
+        Ok(report) if report.problems.is_empty() => {
             let mut ui = Ui::detect();
             match ui.styled_line(Tone::Ok, format_args!("flash: doctor found no problems")) {
-                Ok(_) => 0,
+                Ok(_) => {
+                    for check in &report.checks {
+                        let _ = ui.check(true, check.name);
+                    }
+                    0
+                }
                 Err(error) => {
                     let _ = ui.error_line(Tone::Fail, format_args!("flash: {error}"));
                     1
                 }
             }
         }
-        Ok(problems) => {
+        Ok(report) => {
             let mut ui = Ui::detect();
             if ui.is_interactive() {
                 let _ = ui.styled_line(
                     Tone::Fail,
-                    format_args!("flash: doctor found {} problem(s)", problems.len()),
+                    format_args!("flash: doctor found {} problem(s)", report.problems.len()),
                 );
+                for check in &report.checks {
+                    let _ = ui.check(check.problems.is_empty(), check.name);
+                }
             }
-            for problem in problems {
+            for problem in report.problems {
                 match ui.error_line(Tone::Fail, format_args!("problem: {problem}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
@@ -50,7 +59,7 @@ pub fn run() -> u8 {
     }
 }
 
-fn run_doctor() -> Result<Vec<String>> {
+fn run_doctor() -> Result<DoctorReport> {
     let flash_home = project::flash_home()?;
     let current_exe = std::env::current_exe().context("find current executable")?;
     let home = home_dir()?;
@@ -60,47 +69,49 @@ fn run_doctor() -> Result<Vec<String>> {
         current_exe,
         shell_files: shell_files_for(&home),
     };
-    let mut problems = doctor_machine(&paths, std::env::var_os("PATH").as_deref()).problems;
+    let mut report = doctor_machine(&paths, std::env::var_os("PATH").as_deref());
     if let Err(error) = crate::service::check(&flash_home) {
-        problems.push(error.to_string());
+        report.add("Background service", vec![error.to_string()]);
     }
 
     if let Ok(current) = std::env::current_dir()
         && let Ok(workspace) = project::find_workspace_from_vault(&flash_home, &current)
     {
+        let mut project_problems = Vec::new();
         let vault_root = project::vault_path(&flash_home, &workspace)?;
         if !vault_root.is_dir() {
-            problems.push(format!(
+            project_problems.push(format!(
                 "project {} is not protected; run `flash on`",
                 workspace.display()
             ));
         } else if project::is_disabled(&vault_root) {
-            problems.push(format!(
+            project_problems.push(format!(
                 "protection is off for {}; run `flash on`",
                 workspace.display()
             ));
         } else {
             match Vault::open(&vault_root) {
                 Ok(vault) => match project_status(&vault, current_ms(), 5_000) {
-                    Ok(status) if !status.protected => problems.push(format!(
+                    Ok(status) if !status.protected => project_problems.push(format!(
                         "project {} is not protected: {}",
                         workspace.display(),
                         status.reason.as_deref().unwrap_or("unknown")
                     )),
                     Ok(_) => {}
-                    Err(error) => problems.push(format!(
+                    Err(error) => project_problems.push(format!(
                         "cannot read protection status for {}: {error}",
                         workspace.display()
                     )),
                 },
-                Err(error) => problems.push(format!(
+                Err(error) => project_problems.push(format!(
                     "cannot open vault for {}: {error}",
                     workspace.display()
                 )),
             }
         }
+        report.add("Project protection", project_problems);
     }
-    Ok(problems)
+    Ok(report)
 }
 
 fn current_ms() -> u64 {

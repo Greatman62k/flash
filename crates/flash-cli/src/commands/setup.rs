@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 
 use crate::output::{Tone, Ui};
 use crate::project;
-use crate::setup::{SetupPaths, home_dir, setup_machine, shell_files_for};
+use crate::setup::{SetupPaths, home_dir, shell_files_for};
 
 pub fn run() -> u8 {
     match run_setup() {
@@ -28,10 +28,16 @@ fn run_setup() -> Result<()> {
         current_exe,
         shell_files: shell_files_for(&home),
     };
-    ui.step("Installing Git wrapper and shell hooks", || {
-        setup_machine(&paths)
+    ui.step("Installing Git wrapper", || {
+        crate::setup::setup_wrapper(&paths)
     })?;
-    ui.step("Installing background service", || {
+    ui.step("Writing shell environment", || {
+        crate::setup::setup_env(&paths)
+    })?;
+    ui.step("Updating shell hooks", || {
+        crate::setup::setup_shell_hooks(&paths)
+    })?;
+    ui.long_step("Installing background service", || {
         crate::service::install(&paths.flash_home, &paths.current_exe).map_err(|error| {
             error.context(
                 "background service was not installed; protection is not active until the service runs",

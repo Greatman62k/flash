@@ -488,6 +488,62 @@ fn setup_preserves_non_utf8_shell_content_and_paths_where_supported() {
 }
 
 #[test]
+fn doctor_groups_checks_and_attributes_env_problem() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, paths) = setup_machine_for(&temp);
+    let path_env = std::env::join_paths([
+        flash_home.join("bin").as_path(),
+        paths.real_git.parent().expect("real git parent"),
+    ])
+    .expect("join PATH");
+    let report = doctor_machine(&paths, Some(path_env.as_os_str()));
+    let names: Vec<&str> = report.checks.iter().map(|check| check.name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Git wrapper",
+            "Real Git path",
+            "Shell environment file",
+            "Shell hooks",
+            "Git on PATH",
+            "Free disk space",
+        ]
+    );
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report.checks.iter().all(|check| check.problems.is_empty()));
+
+    fs::write(flash_home.join("env.sh"), b"stale env\n").expect("write stale env");
+    let report = doctor_machine(&paths, Some(path_env.as_os_str()));
+    let env_check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "Shell environment file")
+        .expect("env check");
+    assert!(
+        env_check
+            .problems
+            .iter()
+            .any(|problem| problem.contains("outdated")),
+        "{:?}",
+        env_check.problems
+    );
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains("outdated")),
+        "{:?}",
+        report.problems
+    );
+    let wrapper_check = report
+        .checks
+        .iter()
+        .find(|check| check.name == "Git wrapper")
+        .expect("wrapper check");
+    assert!(wrapper_check.problems.is_empty());
+}
+
+#[test]
 fn doctor_reports_outdated_shell_hook_content() {
     let temp = tempdir().expect("temp dir");
     let (_flash_home, paths) = setup_machine_for(&temp);

@@ -37,38 +37,6 @@ impl Printer {
             Err(error) => Err(error),
         }
     }
-
-    /// Write raw bytes without adding a newline.
-    pub fn raw(&mut self, bytes: &[u8]) -> io::Result<bool> {
-        if self.broken {
-            return Ok(false);
-        }
-        let mut stdout = io::stdout().lock();
-        match stdout.write_all(bytes) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                self.broken = true;
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Flush stdout, treating a closed pipe as a normal stop.
-    pub fn flush(&mut self) -> io::Result<bool> {
-        if self.broken {
-            return Ok(false);
-        }
-        let mut stdout = io::stdout().lock();
-        match stdout.flush() {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                self.broken = true;
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
 }
 
 /// Write one stderr line. Returns `Ok(false)` after a closed pipe and `Err` for other failures.
@@ -103,7 +71,6 @@ pub enum Tone {
 }
 
 const RESET: &str = "\x1b[0m";
-const CLEAR_LINE: &str = "\r\x1b[2K";
 
 fn tone_code(tone: Tone) -> &'static str {
     match tone {
@@ -143,12 +110,6 @@ pub fn format_step(state: StepState, label: &str, color: bool) -> String {
     } else {
         format!("{code}{plain}{RESET}")
     }
-}
-
-/// Format a progress line with elapsed seconds. Pure for tests.
-pub fn format_progress(label: &str, elapsed: std::time::Duration, color: bool) -> String {
-    let label = format!("{label} ({:.1}s)", elapsed.as_secs_f64());
-    format_step(StepState::Running, &label, color)
 }
 
 /// Interactive inline renderer. In non-TTY mode step methods are no-ops and
@@ -212,36 +173,38 @@ impl Ui {
         }
     }
 
-    fn write_progress(&mut self, text: &str) -> io::Result<bool> {
-        if !self.tty {
-            return Ok(true);
-        }
-        let line = format!("{CLEAR_LINE}{text}");
-        if !self.printer.raw(line.as_bytes())? {
-            return Ok(false);
-        }
-        self.printer.flush()
-    }
-
-    /// Show a running step in place. No output when stdout is not a terminal.
+    /// Show a complete running step line. No output when stdout is not a
+    /// terminal. This is a full line, not an in-place update, so Ctrl-C cannot
+    /// leave a half-drawn line behind.
     pub fn running(&mut self, label: &str) -> io::Result<bool> {
         if !self.tty {
             return Ok(true);
         }
-        self.write_progress(&format_step(StepState::Running, label, self.color))
+        let text = format_step(StepState::Running, label, self.color);
+        self.printer.line(format_args!("{text}"))
     }
 
-    /// Replace the running line with a finished step.
+    /// Show a complete finished step line.
     pub fn finish(&mut self, state: StepState, label: &str) -> io::Result<bool> {
         if !self.tty {
             return Ok(true);
         }
         let text = format_step(state, label, self.color);
-        let line = format!("{CLEAR_LINE}{text}\n");
-        if !self.printer.raw(line.as_bytes())? {
-            return Ok(false);
+        self.printer.line(format_args!("{text}"))
+    }
+
+    /// Show a static pass/fail check row.
+    pub fn check(&mut self, passed: bool, label: &str) -> io::Result<bool> {
+        if !self.tty {
+            return Ok(true);
         }
-        self.printer.flush()
+        let state = if passed {
+            StepState::Ok
+        } else {
+            StepState::Fail
+        };
+        let text = format_step(state, label, self.color);
+        self.printer.line(format_args!("{text}"))
     }
 
     /// Mark the current step successful.
@@ -254,17 +217,29 @@ impl Ui {
         self.finish(StepState::Fail, label)
     }
 
-    /// Update a progress line while waiting.
-    pub fn progress(&mut self, label: &str, elapsed: std::time::Duration) -> io::Result<bool> {
-        if !self.tty {
-            return Ok(true);
+    /// Run a quick action and print one completed step line. Non-TTY callers
+    /// still get the action's result and no extra output.
+    pub fn step<T>(
+        &mut self,
+        label: &str,
+        action: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match action() {
+            Ok(value) => {
+                let _ = self.done(label)?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.failed(label)?;
+                Err(error)
+            }
         }
-        self.write_progress(&format_progress(label, elapsed, self.color))
     }
 
-    /// Run an action while showing one inline step. Non-TTY callers still get
-    /// the action's result and no extra output.
-    pub fn step<T>(
+    /// Run a potentially long action, showing a complete running line first and
+    /// a completed line afterwards. Both are normal lines, so an interrupt
+    /// cannot leave a partial line.
+    pub fn long_step<T>(
         &mut self,
         label: &str,
         action: impl FnOnce() -> anyhow::Result<T>,
@@ -286,7 +261,6 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn plain_step_output_has_no_escape_codes() {
@@ -304,9 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn progress_includes_elapsed_seconds() {
-        let text = format_progress("Waiting for watcher", Duration::from_millis(1234), false);
-        assert!(text.contains("Waiting for watcher (1.2s)"));
+    fn running_step_is_a_complete_line() {
+        let text = format_step(StepState::Running, "Waiting for watcher", false);
+        assert_eq!(text, "… Waiting for watcher");
+        assert!(!text.contains('\r'));
         assert!(!text.contains('\x1b'));
     }
 }

@@ -36,7 +36,7 @@ fn run_on() -> Result<bool> {
         // Do not let the daemon discover a half-enrolled vault before its
         // baseline exists; remove any stale marker first.
         project::clear_workspace(&vault_root)?;
-        ui.step("Saving baseline snapshot", || {
+        ui.long_step("Saving baseline snapshot", || {
             Ok(checkpoint(
                 &vault,
                 &workspace,
@@ -130,7 +130,6 @@ fn wait_for_watcher(
         let _ = ui.failed("Waiting for watcher");
         return None;
     };
-    let started = Instant::now();
     let _ = ui.running("Waiting for watcher");
     loop {
         if let Ok(Some(status)) = WatcherStatus::read(vault_root)
@@ -150,7 +149,6 @@ fn wait_for_watcher(
             let _ = ui.failed("Waiting for watcher");
             return None;
         }
-        let _ = ui.progress("Waiting for watcher", started.elapsed());
         thread::sleep(Duration::from_millis(50));
     }
 }

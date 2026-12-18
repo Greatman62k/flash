@@ -19,10 +19,25 @@ pub struct SetupPaths {
     pub shell_files: Vec<PathBuf>,
 }
 
-/// Problems found by doctor.
+/// One doctor check and the problems it found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheck {
+    pub name: &'static str,
+    pub problems: Vec<String>,
+}
+
+/// Problems found by doctor, grouped by check.
 #[derive(Debug, Default)]
 pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>,
     pub problems: Vec<String>,
+}
+
+impl DoctorReport {
+    pub(crate) fn add(&mut self, name: &'static str, problems: Vec<String>) {
+        self.problems.extend(problems.iter().cloned());
+        self.checks.push(DoctorCheck { name, problems });
+    }
 }
 
 /// Current user's home directory, preferring `HOME` so tests and custom shells work.
@@ -56,20 +71,37 @@ pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Install the Git wrapper and shell hooks.
+/// Install the Git wrapper, environment file and shell hooks.
 pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
+    setup_wrapper(paths)?;
+    setup_env(paths)?;
+    setup_shell_hooks(paths)
+}
+
+fn ensure_layout(paths: &SetupPaths) -> Result<PathBuf> {
     let bin_dir = paths.flash_home.join("bin");
     platform::create_private_dir_all(&paths.flash_home)
         .with_context(|| format!("create {}", paths.flash_home.display()))?;
     platform::create_private_dir_all(&bin_dir)
         .with_context(|| format!("create {}", bin_dir.display()))?;
+    Ok(bin_dir)
+}
 
+pub(crate) fn setup_wrapper(paths: &SetupPaths) -> Result<()> {
+    let bin_dir = ensure_layout(paths)?;
     let real_git_file = paths.flash_home.join("real-git");
     write_private(&real_git_file, &path_bytes(&paths.real_git)?)?;
-    install_wrapper(&bin_dir.join("git"), &paths.current_exe)?;
+    install_wrapper(&bin_dir.join("git"), &paths.current_exe)
+}
 
+pub(crate) fn setup_env(paths: &SetupPaths) -> Result<()> {
+    let bin_dir = ensure_layout(paths)?;
     let env_path = paths.flash_home.join("env.sh");
-    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)?;
+    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)
+}
+
+pub(crate) fn setup_shell_hooks(paths: &SetupPaths) -> Result<()> {
+    let env_path = paths.flash_home.join("env.sh");
     let block = managed_block(&env_path)?;
     for file in &paths.shell_files {
         install_managed_block(file, &block)?;
@@ -79,33 +111,52 @@ pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
 
 /// Check setup health.
 pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorReport {
-    let mut problems = Vec::new();
+    let mut report = DoctorReport::default();
     let wrapper = paths.flash_home.join("bin/git");
     let env_path = paths.flash_home.join("env.sh");
-    let wrapper_target = crate::commands::doctor::check_wrapper(paths, &wrapper, &mut problems);
+
+    let mut wrapper_problems = Vec::new();
+    let wrapper_target =
+        crate::commands::doctor::check_wrapper(paths, &wrapper, &mut wrapper_problems);
+    report.add("Git wrapper", wrapper_problems);
+
+    let mut real_git_problems = Vec::new();
     crate::commands::doctor::check_real_git(
         paths,
         &wrapper,
         wrapper_target.as_deref(),
-        &mut problems,
+        &mut real_git_problems,
     );
-    crate::commands::doctor::check_env_file(paths, &env_path, &mut problems);
-    crate::commands::doctor::check_shell_hooks(&paths.shell_files, &env_path, &mut problems);
+    report.add("Real Git path", real_git_problems);
+
+    let mut env_problems = Vec::new();
+    crate::commands::doctor::check_env_file(paths, &env_path, &mut env_problems);
+    report.add("Shell environment file", env_problems);
+
+    let mut hook_problems = Vec::new();
+    crate::commands::doctor::check_shell_hooks(&paths.shell_files, &env_path, &mut hook_problems);
+    report.add("Shell hooks", hook_problems);
+
+    let mut path_problems = Vec::new();
     crate::commands::doctor::check_effective_git(
         path_env,
         &wrapper,
         wrapper_target.as_deref(),
-        &mut problems,
+        &mut path_problems,
     );
+    report.add("Git on PATH", path_problems);
+
+    let mut disk_problems = Vec::new();
     match crate::project::available_bytes(&paths.flash_home) {
-        Ok(bytes) if bytes < crate::project::FREE_SPACE_FLOOR => problems.push(format!(
+        Ok(bytes) if bytes < crate::project::FREE_SPACE_FLOOR => disk_problems.push(format!(
             "only {} MiB free; Flash needs at least 2 GiB",
             bytes / (1024 * 1024)
         )),
         Ok(_) => {}
-        Err(error) => problems.push(format!("cannot check free space: {error}")),
+        Err(error) => disk_problems.push(format!("cannot check free space: {error}")),
     }
-    DoctorReport { problems }
+    report.add("Free disk space", disk_problems);
+    report
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
