@@ -2,6 +2,7 @@
 
 mod fs;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs as std_fs;
@@ -15,7 +16,7 @@ use crate::checkpoint::checkpoint_locked_with_modes;
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::{ObjectId, SnapshotKind};
-use crate::vault::cache::FileFingerprint;
+use crate::vault::cache::{FileFingerprint, StatCache, now_ms};
 use crate::vault::{EntryKind, ObjectKind, Tree, Vault};
 use crate::workspace::capture::hash_file_nofollow;
 use crate::workspace::{PathFilter, ScanPolicy, ScannedEntry, scan_workspace};
@@ -55,6 +56,9 @@ pub struct RestoreChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePreview {
     pub changes: Vec<RestoreChange>,
+    /// Always `false`: a preview does not hash the stored blobs. A restore
+    /// verifies every blob it is about to write before it changes anything.
+    pub blobs_verified: bool,
 }
 
 /// What an in-place restore changed and which snapshot protects its prior state.
@@ -85,6 +89,17 @@ impl Drop for LockedPin {
 
 /// Verify every object needed by a snapshot without writing anything.
 pub fn verify_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    verify_snapshot_with(vault, snapshot_id, false)
+}
+
+/// Like `verify_snapshot`, but a blob whose stored metadata is unchanged since
+/// it was last verified is not hashed again. This is the trust model the
+/// checkpoint already uses for cache hits.
+fn verify_snapshot_cached(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    verify_snapshot_with(vault, snapshot_id, true)
+}
+
+fn verify_snapshot_with(vault: &Vault, snapshot_id: ObjectId, cached: bool) -> Result<()> {
     let snapshot = vault.read_snapshot(snapshot_id)?;
     let mut files = Vec::new();
     collect_files(
@@ -93,7 +108,8 @@ pub fn verify_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
         Path::new(""),
         &PathFilter::default(),
         &mut files,
-    )
+    )?;
+    verify_blobs(vault, files.iter(), cached)
 }
 
 /// Preview an in-place restore of the whole workspace.
@@ -125,7 +141,8 @@ pub fn preview_restore_filtered(
         .collect();
     let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
     let current_entries = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
-    let current = current_entries_map(&current_entries)?;
+    let cache = StatCache::load_or_new(&vault.root().join("cache"));
+    let current = current_entries_map(&current_entries, &cache)?;
     let plan = removal_plan(
         &current_entries,
         &snapshot_kinds,
@@ -163,7 +180,10 @@ pub fn preview_restore_filtered(
         }
     }
     changes.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(RestorePreview { changes })
+    Ok(RestorePreview {
+        changes,
+        blobs_verified: false,
+    })
 }
 
 /// Restore a snapshot into a new or empty directory.
@@ -184,6 +204,7 @@ pub fn restore_to_new_dir_filtered(
     let mut files = Vec::new();
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
+    verify_blobs(vault, files.iter(), false)?;
     let target = prepare_new_target(target)?;
 
     for file in &files {
@@ -239,11 +260,30 @@ pub fn restore_in_place_filtered(
         &relaxed.original_modes,
     )?;
     let _pre_pin = pin_locked(vault, pre_restore_snapshot)?;
-    verify_snapshot(vault, pre_restore_snapshot)?;
+    // The checkpoint has just stored or verified these blobs, so the cached
+    // check is enough; the public `flash verify` still hashes every byte.
+    verify_snapshot_cached(vault, pre_restore_snapshot)?;
     #[cfg(test)]
     run_after_pre_restore_hook(pre_restore_snapshot);
 
-    match apply_in_place(vault, workspace, &files, exact, &filter, &mut relaxed) {
+    // Nothing has been changed yet, so a corrupt blob stops the restore here
+    // and is reported as it is. The pre-restore snapshot is already saved.
+    let prepared = match prepare_apply(
+        vault,
+        workspace,
+        pre_restore_snapshot,
+        &files,
+        exact,
+        &filter,
+    ) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            relaxed.restore_all();
+            return Err(error);
+        }
+    };
+
+    match apply_in_place(vault, workspace, &files, prepared, &mut relaxed) {
         Ok((restored, removed)) => Ok(RestoreReport {
             pre_restore_snapshot,
             restored,
@@ -259,12 +299,254 @@ pub fn restore_in_place_filtered(
     }
 }
 
+/// The workspace as it stands right before an in-place restore writes to it.
+struct PreparedApply {
+    entries: Vec<ScannedEntry>,
+    current: HashMap<PathBuf, CurrentEntry>,
+    plan: HashSet<PathBuf>,
+    /// Planned removals that can wait until everything is written: paths the
+    /// snapshot does not have, and that no snapshot path needs out of the way.
+    deferred: HashSet<PathBuf>,
+    /// Every existing file or symlink the restore will delete or overwrite, as
+    /// the pre-restore snapshot captured it.
+    verified: HashMap<PathBuf, Verified>,
+}
+
+/// A file or symlink that matched the pre-restore snapshot when it was checked.
+#[derive(Debug, Clone, Copy)]
+struct Verified {
+    kind: EntryKind,
+    id: ObjectId,
+    fingerprint: FileFingerprint,
+}
+
+/// Scan the workspace, plan the changes, and check everything that can be
+/// checked before the first one. Nothing is changed, so a failure leaves the
+/// workspace as it was:
+///
+/// - every blob that will be written is intact, and
+/// - every file about to be overwritten or deleted is still what the
+///   pre-restore snapshot captured, so no edit made since the checkpoint is
+///   lost without a copy.
+fn prepare_apply(
+    vault: &Vault,
+    workspace: &Path,
+    pre_restore_snapshot: ObjectId,
+    files: &[SnapshotFile],
+    exact: bool,
+    filter: &PathFilter,
+) -> Result<PreparedApply> {
+    let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
+        .iter()
+        .map(|file| (file.path.clone(), file.kind))
+        .collect();
+    let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
+    let current_entries = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
+    let cache = StatCache::load_or_new(&vault.root().join("cache"));
+    let current = current_entries_map(&current_entries, &cache)?;
+    let plan = removal_plan(
+        &current_entries,
+        &snapshot_kinds,
+        filter,
+        exact,
+        snapshot_has_git,
+    );
+
+    // Files that already match are left alone, so their blobs are not read.
+    let pending: Vec<&SnapshotFile> = files
+        .iter()
+        .filter(|file| {
+            current
+                .get(&file.path)
+                .is_none_or(|state| !entry_matches_target(workspace, &file.path, file, state))
+        })
+        .collect();
+    verify_blobs(vault, pending.iter().copied(), false)?;
+
+    let verified = verify_against_pre_restore(
+        vault,
+        pre_restore_snapshot,
+        workspace,
+        &current_entries,
+        &current,
+        &plan,
+        &pending,
+    )?;
+    let deferred = plan
+        .iter()
+        .filter(|path| can_wait_for_writes(path, &snapshot_kinds))
+        .cloned()
+        .collect();
+    Ok(PreparedApply {
+        entries: current_entries,
+        current,
+        plan,
+        deferred,
+        verified,
+    })
+}
+
+/// Whether removing `path` can wait until the snapshot has been written: the
+/// snapshot has nothing at `path`, and nothing above it that is not a
+/// directory (a file there needs this whole subtree gone first).
+fn can_wait_for_writes(path: &Path, snapshot_kinds: &HashMap<PathBuf, EntryKind>) -> bool {
+    !snapshot_kinds.contains_key(path)
+        && !path.ancestors().skip(1).any(|ancestor| {
+            snapshot_kinds
+                .get(ancestor)
+                .is_some_and(|kind| *kind != EntryKind::Directory)
+        })
+}
+
+/// Check that each existing file or symlink the restore will delete or
+/// overwrite is exactly what the pre-restore snapshot holds for that path.
+///
+/// Files are hashed from disk, not through the stat cache: this is the last
+/// look before a delete that nothing else backs up. Only the files that will
+/// be touched are read.
+fn verify_against_pre_restore(
+    vault: &Vault,
+    pre_restore_snapshot: ObjectId,
+    workspace: &Path,
+    entries: &[ScannedEntry],
+    current: &HashMap<PathBuf, CurrentEntry>,
+    plan: &HashSet<PathBuf>,
+    pending: &[&SnapshotFile],
+) -> Result<HashMap<PathBuf, Verified>> {
+    let overwritten: HashSet<&Path> = pending
+        .iter()
+        .filter(|file| file.kind != EntryKind::Directory)
+        .map(|file| file.path.as_path())
+        .collect();
+    let touched: Vec<&ScannedEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.kind() != EntryKind::Directory
+                && (plan.contains(entry.relative_path())
+                    || overwritten.contains(entry.relative_path()))
+        })
+        .collect();
+    if touched.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let snapshot = vault.read_snapshot(pre_restore_snapshot)?;
+    let mut captured_files = Vec::new();
+    collect_files(
+        vault,
+        snapshot.root,
+        Path::new(""),
+        &PathFilter::default(),
+        &mut captured_files,
+    )?;
+    let captured: HashMap<&Path, (EntryKind, ObjectId)> = captured_files
+        .iter()
+        .map(|file| (file.path.as_path(), (file.kind, file.id)))
+        .collect();
+
+    let mut verified = HashMap::new();
+    for entry in touched {
+        let path = entry.relative_path();
+        let changed = || Error::ChangedBeforeRestore {
+            path: path.to_path_buf(),
+        };
+        let absolute = workspace.join(path);
+        let still_scanned = || {
+            std_fs::symlink_metadata(&absolute).is_ok_and(|metadata| {
+                FileFingerprint::from_metadata(&metadata) == entry.fingerprint()
+            })
+        };
+        if !still_scanned() {
+            return Err(changed());
+        }
+        let id = match entry.kind() {
+            EntryKind::File | EntryKind::ExecutableFile => hash_file_nofollow(&absolute)?,
+            _ => current
+                .get(path)
+                .map(|state| state.id)
+                .ok_or_else(changed)?,
+        };
+        // A write during the hash would leave an id that belongs to neither
+        // the old content nor the new.
+        if !still_scanned() || captured.get(path) != Some(&(entry.kind(), id)) {
+            return Err(changed());
+        }
+        verified.insert(
+            path.to_path_buf(),
+            Verified {
+                kind: entry.kind(),
+                id,
+                fingerprint: entry.fingerprint(),
+            },
+        );
+    }
+    Ok(verified)
+}
+
+/// Right before a delete or overwrite: the entry must still be the one that
+/// was checked. An entry that is already gone is fine. A racy timestamp proves
+/// nothing, so such a file is hashed again.
+fn ensure_still_verified(workspace: &Path, path: &Path, verified: &Verified) -> Result<()> {
+    let absolute = workspace.join(path);
+    let metadata = match std_fs::symlink_metadata(&absolute) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error("stat", &absolute, error)),
+    };
+    let unchanged = FileFingerprint::from_metadata(&metadata) == verified.fingerprint
+        && (!verified.fingerprint.is_racy(now_ms())
+            || !matches!(verified.kind, EntryKind::File | EntryKind::ExecutableFile)
+            || hash_file_nofollow(&absolute)? == verified.id);
+    if unchanged {
+        Ok(())
+    } else {
+        Err(Error::ChangedBeforeRestore {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Delete the planned entries that are (`later`) or are not deferred: files
+/// and symlinks first, then directories, deepest first.
+fn remove_planned(
+    workspace: &Path,
+    prepared: &mut PreparedApply,
+    later: bool,
+    removed: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let selected =
+        |path: &Path| prepared.plan.contains(path) && prepared.deferred.contains(path) == later;
+    for entry in &prepared.entries {
+        let path = entry.relative_path();
+        if selected(path) && entry.kind() != EntryKind::Directory {
+            if let Some(verified) = prepared.verified.get(path) {
+                ensure_still_verified(workspace, path, verified)?;
+            }
+            remove_workspace_entry(workspace, path, false)?;
+            // The path may be taken by something new; the old check is spent.
+            prepared.verified.remove(path);
+            removed.push(path.to_path_buf());
+        }
+    }
+    let mut directories: Vec<&ScannedEntry> = prepared
+        .entries
+        .iter()
+        .filter(|entry| selected(entry.relative_path()) && entry.kind() == EntryKind::Directory)
+        .collect();
+    directories.sort_by_cached_key(|entry| Reverse(entry.relative_path().components().count()));
+    for entry in directories {
+        let path = entry.relative_path();
+        remove_workspace_entry(workspace, path, true)?;
+        removed.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
 fn apply_in_place(
     vault: &Vault,
     workspace: &Path,
     files: &[SnapshotFile],
-    exact: bool,
-    filter: &PathFilter,
+    mut prepared: PreparedApply,
     relaxed: &mut RelaxedModes,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     #[cfg(test)]
@@ -274,56 +556,26 @@ fn apply_in_place(
             reason: "injected test failure",
         });
     }
-    let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
-        .iter()
-        .map(|file| (file.path.clone(), file.kind))
-        .collect();
-    let snapshot_has_git = files.iter().any(|file| is_git_path(&file.path));
-    let current_entries = scan_workspace(workspace, &ScanPolicy::checkpoint())?;
-    let current = current_entries_map(&current_entries)?;
-    let plan = removal_plan(
-        &current_entries,
-        &snapshot_kinds,
-        filter,
-        exact,
-        snapshot_has_git,
-    );
+    #[cfg(test)]
+    run_after_prepare_hook();
 
+    // Only what stands in the snapshot's way goes first. Everything else that
+    // is deleted waits until the snapshot is written, so a failed write never
+    // leaves those deletions done.
     let mut removed = Vec::new();
-    for entry in &current_entries {
-        let path = entry.relative_path();
-        if plan.contains(path) && entry.kind() != EntryKind::Directory {
-            remove_workspace_entry(workspace, path, false)?;
-            removed.push(path.to_path_buf());
-        }
-    }
-    let mut directories: Vec<&ScannedEntry> = current_entries
-        .iter()
-        .filter(|entry| {
-            plan.contains(entry.relative_path()) && entry.kind() == EntryKind::Directory
-        })
-        .collect();
-    directories.sort_by(|left, right| {
-        right
-            .relative_path()
-            .components()
-            .count()
-            .cmp(&left.relative_path().components().count())
-    });
-    for entry in directories {
-        let path = entry.relative_path();
-        remove_workspace_entry(workspace, path, true)?;
-        removed.push(path.to_path_buf());
-    }
+    remove_planned(workspace, &mut prepared, false, &mut removed)?;
 
     let mut dirty_directories = BTreeSet::new();
     let apply_result = (|| -> Result<Vec<PathBuf>> {
         let mut restored = Vec::new();
         for file in files {
-            if let Some(state) = current.get(&file.path)
+            if let Some(state) = prepared.current.get(&file.path)
                 && entry_matches_target(workspace, &file.path, file, state)
             {
                 continue;
+            }
+            if let Some(verified) = prepared.verified.get(&file.path) {
+                ensure_still_verified(workspace, &file.path, verified)?;
             }
             #[cfg(test)]
             restore_write_record(&file.path);
@@ -348,11 +600,17 @@ fn apply_in_place(
             source: error,
         });
     }
+    remove_planned(workspace, &mut prepared, true, &mut removed)?;
     let references: Vec<&SnapshotFile> = files.iter().collect();
     apply_final_directory_modes(workspace, &references, relaxed)?;
     Ok((restored, removed))
 }
 
+/// Entries to delete before the snapshot is written.
+///
+/// `current` must be in scan order (sorted by path, component-wise), which
+/// keeps every directory's descendants right behind it: a conflicting
+/// directory takes its subtree with one forward walk.
 fn removal_plan(
     current: &[ScannedEntry],
     snapshot_kinds: &HashMap<PathBuf, EntryKind>,
@@ -360,8 +618,14 @@ fn removal_plan(
     exact: bool,
     snapshot_has_git: bool,
 ) -> HashSet<PathBuf> {
+    debug_assert!(
+        current
+            .windows(2)
+            .all(|pair| pair[0].relative_path() <= pair[1].relative_path()),
+        "removal_plan needs entries in scan order"
+    );
     let mut plan = HashSet::new();
-    for entry in current {
+    for (index, entry) in current.iter().enumerate() {
         let path = entry.relative_path().to_path_buf();
         match snapshot_kinds.get(&path) {
             Some(kind) if *kind == entry.kind() => {}
@@ -369,15 +633,16 @@ fn removal_plan(
                 plan.insert(path);
             }
             Some(_) => {
-                plan.insert(path.clone());
                 if entry.kind() == EntryKind::Directory {
-                    for other in current {
-                        let other_path = other.relative_path();
-                        if other_path != path && other_path.starts_with(&path) {
-                            plan.insert(other_path.to_path_buf());
-                        }
-                    }
+                    plan.extend(
+                        current[index + 1..]
+                            .iter()
+                            .map(ScannedEntry::relative_path)
+                            .take_while(|other| other.starts_with(&path))
+                            .map(Path::to_path_buf),
+                    );
                 }
+                plan.insert(path);
             }
             None => {
                 if filter.matches(&path) && should_remove_extra(&path, exact, snapshot_has_git) {
@@ -394,6 +659,27 @@ fn is_git_path(path: &Path) -> bool {
         path.components().next(),
         Some(std::path::Component::Normal(name)) if name == OsStr::new(".git")
     )
+}
+
+/// Check the stored blob of every file and symlink in `files`, once per id:
+/// a full hash, or with `cached` only when its metadata changed.
+fn verify_blobs<'a>(
+    vault: &Vault,
+    files: impl Iterator<Item = &'a SnapshotFile>,
+    cached: bool,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for file in files {
+        if file.kind == EntryKind::Directory || !seen.insert(file.id) {
+            continue;
+        }
+        if cached {
+            vault.verify_object_cached(ObjectKind::Blob, file.id)?;
+        } else {
+            vault.verify_object(ObjectKind::Blob, file.id)?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_matches(
@@ -434,7 +720,6 @@ fn collect_files(
                 }
             }
             kind if filter.matches(&path) => {
-                vault.verify_object(ObjectKind::Blob, entry.id())?;
                 files.push(SnapshotFile {
                     path,
                     kind,
@@ -456,12 +741,20 @@ struct CurrentEntry {
     fingerprint: FileFingerprint,
 }
 
-fn current_entries_map(entries: &[ScannedEntry]) -> Result<HashMap<PathBuf, CurrentEntry>> {
+/// Content ids of the scanned entries. A file whose stat fingerprint matches a
+/// non-racy cache entry keeps its cached id; every other file is hashed.
+fn current_entries_map(
+    entries: &[ScannedEntry],
+    cache: &StatCache,
+) -> Result<HashMap<PathBuf, CurrentEntry>> {
     let mut files = HashMap::new();
     for entry in entries {
         let id = match entry.kind() {
             EntryKind::File | EntryKind::ExecutableFile => {
-                hash_file_nofollow(entry.absolute_path())?
+                match cache.lookup_fingerprint(entry.absolute_path(), entry.fingerprint()) {
+                    Some(id) => id,
+                    None => hash_file_nofollow(entry.absolute_path())?,
+                }
             }
             EntryKind::Symlink => {
                 let target = entry
@@ -617,6 +910,29 @@ fn run_after_pre_restore_hook(id: ObjectId) {
 }
 
 #[cfg(test)]
+type AfterPrepareHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_PREPARE_HOOK: std::cell::RefCell<Option<AfterPrepareHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_after_prepare_hook(hook: Option<AfterPrepareHook>) {
+    AFTER_PREPARE_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_after_prepare_hook() {
+    AFTER_PREPARE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
 thread_local! {
     static FAIL_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -648,11 +964,47 @@ fn restore_written_names() -> Vec<String> {
 }
 
 #[cfg(test)]
+mod plan_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::checkpoint::checkpoint;
+
+    #[test]
+    fn cached_snapshot_verification_still_catches_a_changed_blob() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::write(workspace.join("a.txt"), b"alpha").expect("write a");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Manual, None).expect("checkpoint");
+
+        verify_snapshot_cached(&vault, snapshot).expect("first cached verify");
+        verify_snapshot_cached(&vault, snapshot).expect("second cached verify");
+
+        let snapshot_data = vault.read_snapshot(snapshot).expect("read snapshot");
+        let tree = Tree::decode(
+            &vault
+                .read_object(ObjectKind::Tree, snapshot_data.root)
+                .expect("read tree"),
+        )
+        .expect("decode tree");
+        let blob = tree.entries().first().expect("one entry").id();
+        std::fs::write(vault.object_path(ObjectKind::Blob, blob), b"corrupt").expect("corrupt");
+
+        assert!(matches!(
+            verify_snapshot_cached(&vault, snapshot),
+            Err(Error::CorruptObject { .. })
+        ));
+        assert!(matches!(
+            verify_snapshot(&vault, snapshot),
+            Err(Error::CorruptObject { .. })
+        ));
+    }
 
     #[test]
     fn in_place_restore_skips_files_that_already_match() {
@@ -722,6 +1074,148 @@ mod tests {
                 .expect("pins after")
                 .contains(&report.pre_restore_snapshot)
         );
+    }
+
+    /// A workspace with `a.txt`, snapshotted, then edited so that a restore
+    /// would overwrite `a.txt` and (exact) delete `extra.txt`.
+    fn edited_workspace() -> (tempfile::TempDir, PathBuf, Vault, ObjectId) {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::write(workspace.join("a.txt"), b"a").expect("write a");
+        std::fs::write(workspace.join("b.txt"), b"b").expect("write b");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+        std::fs::write(workspace.join("a.txt"), b"edited a").expect("edit a");
+        std::fs::write(workspace.join("b.txt"), b"edited b").expect("edit b");
+        std::fs::write(workspace.join("extra.txt"), b"extra").expect("write extra");
+        (temp, workspace, vault, snapshot)
+    }
+
+    #[test]
+    fn restore_stops_when_a_file_it_would_overwrite_changed_after_the_checkpoint() {
+        let (_temp, workspace, vault, snapshot) = edited_workspace();
+        let edited = workspace.join("a.txt");
+        set_after_pre_restore_hook(Some(Box::new(move |_| {
+            std::fs::write(&edited, b"typed after the checkpoint").expect("late edit");
+        })));
+        let result = restore_in_place(&vault, snapshot, &workspace, true);
+        set_after_pre_restore_hook(None);
+
+        assert!(
+            matches!(&result, Err(Error::ChangedBeforeRestore { path }) if path == Path::new("a.txt")),
+            "{result:?}"
+        );
+        // Nothing was changed: not the late edit, and not the other files.
+        let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
+        assert_eq!(read("a.txt"), b"typed after the checkpoint");
+        assert_eq!(read("b.txt"), b"edited b");
+        assert_eq!(read("extra.txt"), b"extra");
+    }
+
+    #[test]
+    fn restore_stops_when_a_file_it_would_delete_changed_after_the_checkpoint() {
+        let (_temp, workspace, vault, snapshot) = edited_workspace();
+        let extra = workspace.join("extra.txt");
+        set_after_pre_restore_hook(Some(Box::new(move |_| {
+            std::fs::write(&extra, b"extra, then more").expect("late edit");
+        })));
+        let result = restore_in_place(&vault, snapshot, &workspace, true);
+        set_after_pre_restore_hook(None);
+
+        assert!(
+            matches!(&result, Err(Error::ChangedBeforeRestore { path }) if path == Path::new("extra.txt")),
+            "{result:?}"
+        );
+        let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
+        assert_eq!(read("extra.txt"), b"extra, then more");
+        assert_eq!(read("a.txt"), b"edited a");
+    }
+
+    #[test]
+    fn restore_stops_when_a_file_changes_between_the_check_and_the_write() {
+        let (_temp, workspace, vault, snapshot) = edited_workspace();
+        let edited = workspace.join("b.txt");
+        set_after_prepare_hook(Some(Box::new(move || {
+            std::fs::write(&edited, b"typed during the restore").expect("late edit");
+        })));
+        let result = restore_in_place(&vault, snapshot, &workspace, true);
+        set_after_prepare_hook(None);
+
+        match result {
+            Err(Error::RestoreFailed { reason, .. }) => {
+                assert!(reason.contains("b.txt changed after"), "{reason}");
+            }
+            other => panic!("expected RestoreFailed, got {other:?}"),
+        }
+        let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
+        assert_eq!(read("b.txt"), b"typed during the restore");
+        // Deletions that can wait had not started.
+        assert_eq!(read("extra.txt"), b"extra");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_files_it_would_have_deleted() {
+        let (_temp, workspace, vault, snapshot) = edited_workspace();
+        // `b.txt` is written after `a.txt`. Its blob is intact when the restore
+        // checks it and torn right after, so the write itself fails.
+        let blob = vault.object_path(ObjectKind::Blob, ObjectId::from_content(b"b"));
+        set_after_prepare_hook(Some(Box::new(move || {
+            std::fs::write(&blob, b"torn").expect("corrupt blob");
+        })));
+        let result = restore_in_place(&vault, snapshot, &workspace, true);
+        set_after_prepare_hook(None);
+
+        assert!(
+            matches!(result, Err(Error::RestoreFailed { .. })),
+            "{result:?}"
+        );
+        let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
+        assert_eq!(read("a.txt"), b"a", "written before the failure");
+        assert_eq!(
+            read("extra.txt"),
+            b"extra",
+            "deleted only after every write"
+        );
+    }
+
+    #[test]
+    fn deletions_follow_the_writes_but_conflicts_clear_the_way_first() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("d")).expect("create d");
+        std::fs::write(workspace.join("x"), b"file").expect("write x");
+        std::fs::write(workspace.join("d/keep.txt"), b"keep").expect("write keep");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+        // `x` becomes a directory and `d` becomes a file; each blocks a write.
+        std::fs::remove_file(workspace.join("x")).expect("remove x");
+        std::fs::create_dir_all(workspace.join("x/sub")).expect("create x");
+        std::fs::write(workspace.join("x/sub/inner.txt"), b"inner").expect("write inner");
+        std::fs::remove_dir_all(workspace.join("d")).expect("remove d");
+        std::fs::write(workspace.join("d"), b"now a file").expect("write d");
+        std::fs::write(workspace.join("extra.txt"), b"extra").expect("write extra");
+
+        let report = restore_in_place(&vault, snapshot, &workspace, true).expect("restore");
+        assert_eq!(std::fs::read(workspace.join("x")).expect("x"), b"file");
+        assert_eq!(
+            std::fs::read(workspace.join("d/keep.txt")).expect("keep"),
+            b"keep"
+        );
+        assert!(!workspace.join("extra.txt").exists());
+        // The blocking entries are removed before the extra file.
+        let position = |name: &str| {
+            report
+                .removed
+                .iter()
+                .position(|path| path == Path::new(name))
+                .unwrap_or_else(|| panic!("{name} not removed: {:?}", report.removed))
+        };
+        assert!(position("x/sub/inner.txt") < position("extra.txt"));
+        assert!(position("d") < position("extra.txt"));
     }
 
     #[test]

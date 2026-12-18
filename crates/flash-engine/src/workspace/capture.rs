@@ -19,7 +19,7 @@ pub(crate) fn capture_file_for_checkpoint(
     cache: &mut StatCache,
 ) -> Result<ObjectId> {
     capture_file_with(vault, source, cache, true, |vault, source| {
-        vault.put_blob_from_file_verified(source)
+        vault.put_blob_from_file_deferred(source)
     })
 }
 

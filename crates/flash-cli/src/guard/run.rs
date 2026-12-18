@@ -313,9 +313,21 @@ fn block_hint(error: &anyhow::Error) -> &'static str {
         .any(|cause| cause.to_string().contains("outside the project"))
     {
         "run inside the main repository; Flash does not guard linked worktrees"
+    } else if is_workspace_changing(error) {
+        "something is still writing to the project; pause the build, dev server or watcher and retry, or run `flash allow-once`"
     } else {
         "fix the problem and retry, or run `flash allow-once`"
     }
+}
+
+/// The checkpoint gave up because files kept changing while it was built.
+fn is_workspace_changing(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<flash_engine::Error>(),
+            Some(flash_engine::Error::WorkspaceChanged { .. })
+        )
+    })
 }
 
 fn is_low_disk(error: &anyhow::Error) -> bool {
@@ -388,4 +400,29 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkpoint_that_kept_seeing_changes_says_what_to_do() {
+        let error = anyhow::Error::from(flash_engine::Error::WorkspaceChanged {
+            path: PathBuf::from("target/out/a.o"),
+        })
+        .context("checkpoint failed; Git was not run");
+        let hint = block_hint(&error);
+        assert!(hint.contains("still writing"), "{hint}");
+        assert!(hint.contains("flash allow-once"), "{hint}");
+    }
+
+    #[test]
+    fn other_failures_keep_the_general_hint() {
+        let error = anyhow::anyhow!("something else broke");
+        assert_eq!(
+            block_hint(&error),
+            "fix the problem and retry, or run `flash allow-once`"
+        );
+    }
 }

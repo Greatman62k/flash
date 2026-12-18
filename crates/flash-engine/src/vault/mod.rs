@@ -1,11 +1,19 @@
 //! Content-addressed vault storage.
 
 pub mod cache;
+#[cfg(test)]
+mod cache_tests;
 pub(crate) mod fs;
 pub mod gc;
 pub mod objects;
+pub(crate) mod shared_cache;
+#[cfg(test)]
+mod shared_cache_tests;
 pub mod snapshot;
 pub mod tree;
+mod verified;
+#[cfg(test)]
+mod verified_tests;
 
 pub use cache::StatCache;
 pub use gc::{DEFAULT_RETENTION_MS, GcReport, collect_garbage};

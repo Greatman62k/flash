@@ -95,13 +95,51 @@ fn capture_file_stores_blob_and_returns_the_same_id() {
     assert_eq!(second, first);
 }
 
+/// Fill values count the writer's passes, so every state the file can be in is
+/// recognisable: `[pass p ... | pass p-1 ...]`. 251 is prime and fits a byte.
+const PASS_MODULUS: u64 = 251;
+
+fn pass_value(pass: u64) -> u8 {
+    (pass % PASS_MODULUS) as u8
+}
+
+/// A capture may hold only bytes that the file really had at one instant.
+///
+/// A file rewritten in place from the start is never all one value part-way
+/// through, and a capture taken while the writer is descheduled for the whole
+/// capture is a correct copy of that part-way state. What a capture must never
+/// hold is a splice of two moments: more than two runs, or an older pass in
+/// front of a newer one. Reading forward, a copy that raced the writer shows
+/// exactly that.
+fn assert_is_a_state_the_file_had(bytes: &[u8]) {
+    let mut runs: Vec<(u8, usize)> = Vec::new();
+    for &byte in bytes {
+        match runs.last_mut() {
+            Some((value, length)) if *value == byte => *length += 1,
+            _ => runs.push((byte, 1)),
+        }
+    }
+    match runs.as_slice() {
+        [_] => {}
+        [(newer, _), (older, _)] => {
+            let expected_older = (u64::from(*newer) + PASS_MODULUS - 1) % PASS_MODULUS;
+            assert_eq!(
+                u64::from(*older),
+                expected_older,
+                "captured an older pass ahead of a newer one: {runs:?}"
+            );
+        }
+        _ => panic!("captured bytes from more than two moments: {runs:?}"),
+    }
+}
+
 #[test]
 fn a_file_rewritten_mid_read_is_never_accepted() {
     let temp = tempdir().expect("temp dir");
     let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
     let source = temp.path().join("source");
     const SIZE: usize = 4 * 1024 * 1024;
-    fs::write(&source, vec![b'A'; SIZE]).expect("write source");
+    fs::write(&source, vec![pass_value(0); SIZE]).expect("write source");
 
     let stop = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&stop);
@@ -111,14 +149,14 @@ fn a_file_rewritten_mid_read_is_never_accepted() {
             .write(true)
             .open(&writer_path)
             .expect("open source for writing");
-        let mut value = b'B';
+        let mut pass = 1u64;
         while !writer_stop.load(Ordering::Relaxed) {
-            let block = vec![value; 64 * 1024];
+            let block = vec![pass_value(pass); 64 * 1024];
             file.seek(SeekFrom::Start(0)).expect("seek source");
             for _ in 0..(SIZE / block.len()) {
                 file.write_all(&block).expect("rewrite source");
             }
-            value = if value == b'B' { b'C' } else { b'B' };
+            pass += 1;
             thread::yield_now();
         }
     });
@@ -129,8 +167,7 @@ fn a_file_rewritten_mid_read_is_never_accepted() {
                 let bytes = vault
                     .read_object(ObjectKind::Blob, id)
                     .expect("read captured blob");
-                let first = bytes.first().copied();
-                assert!(bytes.iter().all(|byte| Some(*byte) == first));
+                assert_is_a_state_the_file_had(&bytes);
             }
             Err(Error::UnstableFile { .. }) => {}
             Err(error) => panic!("unexpected capture error: {error}"),

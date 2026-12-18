@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::time::{Duration, SystemTime};
 
 use flash_engine::SnapshotKind;
 use flash_engine::checkpoint::checkpoint;
@@ -184,4 +185,105 @@ fn pinned_corrupt_snapshot_is_cleaned_without_aborting_gc() {
     collect_garbage(&vault, u64::MAX, 0).expect("gc tolerates corrupt pinned snapshot");
     assert!(!vault.pinned_snapshots().expect("pins").contains(&id));
     drop(pin);
+}
+
+#[test]
+fn gc_forgets_verified_records_of_removed_objects() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    fs::write(workspace.join("file.txt"), b"A").expect("write A");
+    let old = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("old");
+    fs::write(workspace.join("file.txt"), b"B").expect("write B");
+    let newer = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("newer");
+    let verified = vault.root().join("VERIFIED");
+    let before = fs::read_to_string(&verified).expect("verified file");
+    assert!(before.contains(&old.to_hex()), "{before}");
+
+    let report = collect_garbage(&vault, u64::MAX, DEFAULT_RETENTION_MS).expect("gc");
+    assert!(report.removed_objects > 0);
+
+    let after = fs::read_to_string(&verified).expect("verified file after gc");
+    assert!(!after.contains(&old.to_hex()), "{after}");
+    assert!(after.contains(&newer.to_hex()), "{after}");
+}
+
+fn two_snapshots(vault: &Vault, workspace: &std::path::Path) -> flash_engine::ObjectId {
+    fs::write(workspace.join("file.txt"), b"A").expect("write A");
+    let older = checkpoint(vault, workspace, SnapshotKind::Auto, None).expect("older");
+    fs::write(workspace.join("file.txt"), b"B").expect("write B");
+    checkpoint(vault, workspace, SnapshotKind::Auto, None).expect("newer");
+    older
+}
+
+fn age_file(path: &std::path::Path, age: Duration) {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open pin to age it");
+    file.set_modified(SystemTime::now() - age)
+        .expect("set pin mtime");
+}
+
+#[test]
+fn recent_legacy_pin_without_a_lock_still_protects_its_snapshot() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let older = two_snapshots(&vault, &workspace);
+
+    // What an older version wrote: the bare id, no owner suffix, no lock.
+    let legacy = vault.root().join("pins").join(older.to_hex());
+    fs::write(&legacy, b"pin\n").expect("write legacy pin");
+
+    collect_garbage(&vault, u64::MAX, 0).expect("gc with recent legacy pin");
+    assert!(legacy.exists(), "recent legacy pin must be kept");
+    assert!(
+        vault.read_snapshot(older).is_ok(),
+        "pinned snapshot must survive"
+    );
+}
+
+#[test]
+fn old_legacy_pin_is_reclaimed_so_a_crashed_process_cannot_pin_forever() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let older = two_snapshots(&vault, &workspace);
+
+    let legacy = vault.root().join("pins").join(older.to_hex());
+    fs::write(&legacy, b"pin\n").expect("write legacy pin");
+    age_file(&legacy, Duration::from_secs(48 * 60 * 60));
+
+    collect_garbage(&vault, u64::MAX, 0).expect("gc with old legacy pin");
+    assert!(!legacy.exists(), "old legacy pin should be removed");
+    assert!(
+        vault.read_snapshot(older).is_err(),
+        "stale pin must not retain it"
+    );
+}
+
+#[test]
+fn old_owner_named_pin_is_not_covered_by_the_legacy_grace() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let older = two_snapshots(&vault, &workspace);
+
+    // Current pins prove liveness with a lock, so a fresh unlocked file is
+    // abandoned however recent it is.
+    let abandoned = vault
+        .root()
+        .join("pins")
+        .join(format!("{}.999999.1.1", older.to_hex()));
+    fs::write(&abandoned, b"pin\n").expect("write abandoned pin");
+
+    collect_garbage(&vault, u64::MAX, 0).expect("gc with abandoned pin");
+    assert!(!abandoned.exists());
+    assert!(vault.read_snapshot(older).is_err());
 }

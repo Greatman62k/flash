@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,9 +67,14 @@ pub(crate) fn create_unique_temp_file(dir: &Path) -> Result<(TempPath, File)> {
     ))
 }
 
-pub(crate) fn rename_temp(mut temp: TempPath, target: &Path, parent: &Path) -> Result<()> {
+pub(crate) fn rename_temp_unsynced_dir(mut temp: TempPath, target: &Path) -> Result<()> {
     fs::rename(temp.path(), target).map_err(|error| io_error("rename", target, error))?;
     temp.disarm();
+    Ok(())
+}
+
+pub(crate) fn rename_temp(temp: TempPath, target: &Path, parent: &Path) -> Result<()> {
+    rename_temp_unsynced_dir(temp, target)?;
     platform::sync_dir(parent).map_err(|error| io_error("sync directory", parent, error))
 }
 
@@ -93,6 +98,24 @@ pub(crate) fn hash_file(path: &Path) -> Result<ObjectId> {
         });
     }
     let mut file = File::open(path).map_err(|error| io_error("open", path, error))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| io_error("read", path, error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Hash an already-open file from the start, leaving its position at the end.
+pub(crate) fn hash_open_file(file: &mut File, path: &Path) -> Result<ObjectId> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| io_error("seek", path, error))?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {

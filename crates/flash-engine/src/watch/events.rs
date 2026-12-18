@@ -24,15 +24,17 @@ fn is_skipped(workspace: &Path, relative: &Path, config: &WatchConfig) -> bool {
             continue;
         };
         prefix.push(name);
-        let is_directory =
-            fs::symlink_metadata(workspace.join(&prefix)).is_ok_and(|metadata| metadata.is_dir());
-        if is_directory
-            && config
-                .skip_directories
-                .iter()
-                .any(|skip| skip.as_os_str() == name)
+        // Only a name on the skip list needs a look at the disk, to tell a
+        // directory from a file that happens to share the name. Everything
+        // else is decided without a system call.
+        if config
+            .skip_directories
+            .iter()
+            .any(|skip| skip.as_os_str() == name)
+            && fs::symlink_metadata(workspace.join(&prefix)).is_ok_and(|metadata| metadata.is_dir())
         {
             inside_skipped = true;
+            break;
         }
     }
     if !inside_skipped {

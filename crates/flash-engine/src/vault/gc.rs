@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, Result};
 use crate::history::{HistoryEntry, history};
@@ -13,6 +14,15 @@ use crate::vault::tree::{EntryKind, Tree};
 
 /// Default retention window: seven days.
 pub const DEFAULT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How long a legacy pin file stays live without a lock to prove it.
+///
+/// Older versions pinned a snapshot with a plain `pins/<id>` file and no OS
+/// lock, so a newer GC cannot tell a running restore from a crashed one. A
+/// recent file is assumed live, which protects an old-version restore that is
+/// still running after an upgrade. An old file is reclaimed, so a pin left by
+/// a crashed process cannot hold a snapshot's objects forever.
+const LEGACY_PIN_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Result of one garbage-collection pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +95,9 @@ fn pin_is_active(path: &Path) -> bool {
     if crate::vault::objects::pin_is_active_in_process(path) {
         return true;
     }
+    if is_legacy_pin(path) && legacy_pin_is_recent(path) {
+        return true;
+    }
     let file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
@@ -95,6 +108,27 @@ fn pin_is_active(path: &Path) -> bool {
         Err(fs::TryLockError::WouldBlock) => true,
         Err(fs::TryLockError::Error(_)) => true,
     }
+}
+
+/// Whether `path` is named like a legacy pin: the bare snapshot id, with no
+/// owner suffix. Current pins always carry one (`<id>.<pid>.<nanos>.<seq>`).
+fn is_legacy_pin(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ObjectId::from_hex(name).is_ok())
+}
+
+/// Whether a legacy pin was written within [`LEGACY_PIN_GRACE`]. Anything
+/// unreadable or dated in the future counts as recent: wrongly keeping a pin
+/// costs some disk until the next pass, wrongly dropping one can lose a
+/// snapshot that a restore is reading.
+fn legacy_pin_is_recent(path: &Path) -> bool {
+    let Ok(modified) = fs::symlink_metadata(path).and_then(|metadata| metadata.modified()) else {
+        return true;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map_or(true, |age| age < LEGACY_PIN_GRACE)
 }
 
 fn mark_pinned_snapshot(
@@ -183,9 +217,15 @@ fn remove_unmarked(vault: &Vault, marked: &HashSet<(ObjectKind, ObjectId)>) -> R
                     path,
                     source: error,
                 })?;
+                vault.forget_verified_object(kind, id)?;
                 removed += 1;
             }
         }
+    }
+    if removed > 0 {
+        // The verified-object file is rebuildable, so a failed write must not
+        // turn a completed collection into an error.
+        let _ = vault.save_verified_cache();
     }
     Ok(removed)
 }

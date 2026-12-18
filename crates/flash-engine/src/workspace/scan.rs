@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -7,7 +8,7 @@ use std::cell::RefCell;
 
 use crate::error::{Error, Result};
 use crate::vault::EntryKind;
-use crate::vault::cache::FileFingerprint;
+use crate::vault::cache::{FileFingerprint, now_ms};
 use crate::workspace::tracked::TrackedIndex;
 
 /// Policy for walking a workspace.
@@ -121,6 +122,223 @@ pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanRep
     Ok(report)
 }
 
+/// Verify a previous scan without listing quiet directories again.
+///
+/// Every entry from the first scan is stat-ed again. A directory is listed only
+/// when its own metadata changed or is inside the racy window, plus the root so
+/// top-level additions and removals are always seen. Newly found directories
+/// are scanned recursively.
+pub(crate) fn scan_workspace_consistency(
+    root: &Path,
+    before: &ScanReport,
+    policy: &ScanPolicy,
+) -> Result<ScanReport> {
+    let tracked = TrackedIndex::new(&policy.tracked_files);
+    let now = now_ms();
+    let mut report = ScanReport::default();
+    let mut known = HashSet::new();
+    let mut before_paths = HashSet::new();
+    let mut relist = BTreeSet::new();
+
+    for entry in &before.entries {
+        before_paths.insert(entry.relative_path().to_path_buf());
+        let metadata = match fs::symlink_metadata(entry.absolute_path()) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(Error::WorkspaceChanged {
+                    path: entry.relative_path().to_path_buf(),
+                });
+            }
+            Err(error) => return Err(scan_error("stat", entry.absolute_path(), error)),
+        };
+        let current = entry_from_metadata(root, entry.relative_path(), &metadata)?;
+        if current.kind() == EntryKind::Directory
+            && (entry.kind() != EntryKind::Directory
+                || entry.fingerprint() != current.fingerprint()
+                || entry.fingerprint().is_racy(now)
+                || current.fingerprint().is_racy(now))
+        {
+            relist.insert(entry.relative_path().to_path_buf());
+        }
+        known.insert(entry.relative_path().to_path_buf());
+        report.entries.push(current);
+    }
+
+    for path in &before.skipped_large_files {
+        let absolute = root.join(path);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(Error::WorkspaceChanged { path: path.clone() });
+            }
+            Err(error) => return Err(scan_error("stat", &absolute, error)),
+        };
+        if !metadata.file_type().is_file()
+            || !policy
+                .max_file_bytes
+                .is_some_and(|limit| metadata.len() > limit)
+        {
+            return Err(Error::WorkspaceChanged { path: path.clone() });
+        }
+        report.skipped_large_files.push(path.clone());
+    }
+
+    relist.insert(PathBuf::new());
+    for directory in relist {
+        list_directory_for_consistency(
+            root,
+            &directory,
+            policy,
+            &tracked,
+            &before_paths,
+            &mut known,
+            &mut report,
+        )?;
+    }
+
+    report
+        .entries
+        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    report
+        .entries
+        .dedup_by(|left, right| left.relative_path == right.relative_path);
+    report.skipped_large_files.sort();
+    report.skipped_large_files.dedup();
+    Ok(report)
+}
+
+fn list_directory_for_consistency(
+    root: &Path,
+    relative: &Path,
+    policy: &ScanPolicy,
+    tracked: &TrackedIndex,
+    before_paths: &HashSet<PathBuf>,
+    known: &mut HashSet<PathBuf>,
+    report: &mut ScanReport,
+) -> Result<()> {
+    let dir = root.join(relative);
+    if relative.as_os_str().is_empty() {
+        let metadata =
+            fs::metadata(&dir).map_err(|error| scan_error("stat directory", &dir, error))?;
+        if !metadata.is_dir() {
+            return Err(Error::WorkspaceChanged { path: dir });
+        }
+    } else {
+        ensure_real_directory(&dir)?;
+        #[cfg(test)]
+        run_before_read_dir_hook(relative);
+        ensure_real_directory(&dir)?;
+    }
+    let read_dir = fs::read_dir(&dir).map_err(|error| scan_error("read directory", &dir, error))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|error| scan_error("read directory entry", &dir, error))?;
+        let name = entry.file_name();
+        let child_relative = relative.join(&name);
+        if known.contains(&child_relative) {
+            continue;
+        }
+        let absolute = root.join(&child_relative);
+        let metadata = fs::symlink_metadata(&absolute)
+            .map_err(|error| scan_error("stat", &absolute, error))?;
+        let inside = inside_skipped_directory(&child_relative, policy);
+        if metadata.file_type().is_dir() {
+            if inside && !tracked.has_under(&child_relative) {
+                continue;
+            }
+            let current = entry_from_metadata(root, &child_relative, &metadata)?;
+            known.insert(child_relative.clone());
+            report.entries.push(current);
+            if !before_paths.contains(&child_relative) {
+                let start = report.entries.len();
+                scan_dir(root, &child_relative, policy, tracked, report, inside)?;
+                for entry in &report.entries[start..] {
+                    known.insert(entry.relative_path().to_path_buf());
+                }
+            }
+            continue;
+        }
+        if inside && !tracked.contains(&child_relative) {
+            continue;
+        }
+        if metadata.file_type().is_file() {
+            if policy.skip_git_locks && is_git_lock(&child_relative) {
+                continue;
+            }
+            if policy
+                .max_file_bytes
+                .is_some_and(|limit| metadata.len() > limit)
+            {
+                report.skipped_large_files.push(child_relative);
+                continue;
+            }
+        }
+        let current = entry_from_metadata(root, &child_relative, &metadata)?;
+        known.insert(child_relative);
+        report.entries.push(current);
+    }
+    Ok(())
+}
+
+fn entry_from_metadata(
+    root: &Path,
+    relative: &Path,
+    metadata: &fs::Metadata,
+) -> Result<ScannedEntry> {
+    let absolute = root.join(relative);
+    let fingerprint = FileFingerprint::from_metadata(metadata);
+    if metadata.file_type().is_dir() {
+        return Ok(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind: EntryKind::Directory,
+            mode: metadata_mode(metadata, EntryKind::Directory),
+            fingerprint,
+            symlink_target: None,
+        });
+    }
+    if metadata.file_type().is_file() {
+        let kind = if is_executable(metadata) {
+            EntryKind::ExecutableFile
+        } else {
+            EntryKind::File
+        };
+        return Ok(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind,
+            mode: metadata_mode(metadata, kind),
+            fingerprint,
+            symlink_target: None,
+        });
+    }
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(&absolute)
+            .map_err(|error| scan_error("read symlink", &absolute, error))?;
+        return Ok(ScannedEntry {
+            relative_path: relative.to_path_buf(),
+            absolute_path: absolute,
+            kind: EntryKind::Symlink,
+            mode: metadata_mode(metadata, EntryKind::Symlink),
+            fingerprint,
+            symlink_target: Some(target),
+        });
+    }
+    Err(Error::UnsupportedFileType {
+        path: absolute,
+        kind: file_type_name(metadata),
+    })
+}
+
 /// Scan only the requested root-relative paths and their descendants.
 ///
 /// This is used by the watcher to reconcile event paths. It intentionally does
@@ -130,6 +348,28 @@ pub fn scan_paths_report(
     root: &Path,
     paths: &[PathBuf],
     policy: &ScanPolicy,
+) -> Result<ScanReport> {
+    scan_requested(root, paths, policy, true)
+}
+
+/// Stat only the requested root-relative paths, without descending.
+///
+/// A directory yields just its own entry. The watcher uses this for the parents
+/// of event paths, whose entry and mode must stay current while their other
+/// children are left alone.
+pub fn scan_entries_report(
+    root: &Path,
+    paths: &[PathBuf],
+    policy: &ScanPolicy,
+) -> Result<ScanReport> {
+    scan_requested(root, paths, policy, false)
+}
+
+fn scan_requested(
+    root: &Path,
+    paths: &[PathBuf],
+    policy: &ScanPolicy,
+    descend: bool,
 ) -> Result<ScanReport> {
     let tracked = TrackedIndex::new(&policy.tracked_files);
     let mut report = ScanReport::default();
@@ -143,12 +383,20 @@ pub fn scan_paths_report(
         let absolute = root.join(path);
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // A path below a file that replaced its directory is gone too.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(scan_error("stat", &absolute, error)),
         };
         let inside = inside_skipped_directory(path, policy);
         scan_relative_entry(root, path, &metadata, policy, &tracked, &mut report, inside)?;
-        if metadata.file_type().is_dir() {
+        if descend && metadata.file_type().is_dir() {
             scan_dir(root, path, policy, &tracked, &mut report, inside)?;
         }
     }

@@ -115,6 +115,11 @@ pub enum Error {
     WorkspaceChanged { path: PathBuf },
 
     #[error(
+        "{path} changed after the pre-restore snapshot was taken, so the restore stopped before overwriting or deleting it; retry once the edits stop"
+    )]
+    ChangedBeforeRestore { path: PathBuf },
+
+    #[error(
         "restore failed after pre-restore snapshot {pre_restore_snapshot}: {reason}; the workspace may be partially modified; recover with `flash restore {pre_restore_snapshot} --yes`"
     )]
     RestoreFailed {

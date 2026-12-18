@@ -5,34 +5,59 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher, recommended_watcher};
+use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::checkpoint::{build_tree_report, commit_snapshot};
 use crate::error::{Error, Result};
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
-use crate::vault::Vault;
+use crate::vault::{Vault, shared_cache};
 use crate::workspace::ScanPolicy;
 
+#[cfg(test)]
+mod burst_tests;
 mod config;
 mod events;
 mod incremental;
+#[cfg(test)]
+mod incremental_tests;
+mod node;
+#[cfg(test)]
+mod reconcile_tests;
 mod status;
+mod targets;
+#[cfg(test)]
+mod tree_save_tests;
 pub use config::WatchConfig;
 pub use status::WatcherStatus;
 
 const EVENT_QUEUE_CAPACITY: usize = 256;
 const RETRY_BASE_MS: u64 = 200;
 const RETRY_MAX_MS: u64 = 10_000;
+/// Event paths kept for an incremental save. Past this many, a full scan is
+/// cheaper than planning the paths and cannot miss one.
+const MAX_PENDING_PATHS: usize = 1_000;
+
+type TrackedFiles = std::result::Result<Vec<PathBuf>, String>;
+
+/// Requests from the handle that must survive a full event queue. The queue
+/// only wakes the loop; what was asked for is kept here until the loop takes it.
+#[derive(Default)]
+struct Control {
+    rescan: AtomicBool,
+    /// The newest tracked-file list. Older lists are superseded, so keeping
+    /// only the last one loses nothing.
+    tracked_files: Mutex<Option<TrackedFiles>>,
+}
 
 /// Running watcher handle.
 pub struct WatcherHandle {
     stop: Arc<AtomicBool>,
     rescan_tx: SyncSender<Message>,
-    overflow: Arc<AtomicBool>,
+    control: Arc<Control>,
     join: Option<JoinHandle<()>>,
     last_error: Arc<Mutex<Option<String>>>,
     watch_error: Arc<Mutex<Option<String>>>,
@@ -42,10 +67,12 @@ struct WatcherContext {
     vault: Vault,
     workspace: PathBuf,
     config: WatchConfig,
+    filter_config: Arc<Mutex<WatchConfig>>,
     last_error: Arc<Mutex<Option<String>>>,
     watch_error_shared: Arc<Mutex<Option<String>>>,
     sender: SyncSender<Message>,
     overflow: Arc<AtomicBool>,
+    control: Arc<Control>,
     event_seq: Arc<AtomicU64>,
     watcher: Option<RecommendedWatcher>,
     scan_only: bool,
@@ -55,7 +82,9 @@ struct WatcherContext {
 enum Message {
     Event(notify::Result<Event>),
     Rescan,
-    TrackedFiles(std::result::Result<Vec<PathBuf>, String>),
+    TrackedFiles(TrackedFiles),
+    /// Nothing to handle: only wakes the loop to look at its flags.
+    Wake,
 }
 
 struct SaveOutcome {
@@ -69,11 +98,14 @@ impl WatcherHandle {
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let overflow = Arc::new(AtomicBool::new(false));
         let event_seq = Arc::new(AtomicU64::new(0));
+        let control = Arc::new(Control::default());
+        let filter_config = Arc::new(Mutex::new(config.clone()));
         let (watcher, watch_error) = create_watcher(
             workspace,
             tx.clone(),
             Arc::clone(&overflow),
             Arc::clone(&event_seq),
+            Arc::clone(&filter_config),
         );
         let scan_only = watcher.is_none();
 
@@ -84,10 +116,12 @@ impl WatcherHandle {
             vault: vault.clone(),
             workspace: workspace.to_path_buf(),
             config,
+            filter_config,
             last_error: Arc::clone(&last_error),
             watch_error_shared: Arc::clone(&watch_error_shared),
             sender: tx.clone(),
             overflow: Arc::clone(&overflow),
+            control: Arc::clone(&control),
             event_seq,
             watcher,
             scan_only,
@@ -101,7 +135,7 @@ impl WatcherHandle {
         Ok(Self {
             stop,
             rescan_tx: tx,
-            overflow,
+            control,
             join: Some(join),
             last_error,
             watch_error: watch_error_shared,
@@ -110,27 +144,25 @@ impl WatcherHandle {
 
     /// Ask the watcher to perform a full rescan now.
     pub fn request_rescan(&self) -> Result<()> {
-        match self.rescan_tx.try_send(Message::Rescan) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.overflow.store(true, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(TrySendError::Disconnected(_)) => Err(Error::WatcherStopped),
-        }
+        self.control.rescan.store(true, Ordering::Relaxed);
+        self.wake()
     }
 
     /// Replace the tracked-file list, or report why it could not be read.
-    pub fn update_tracked_files(
-        &self,
-        result: std::result::Result<Vec<PathBuf>, String>,
-    ) -> Result<()> {
-        match self.rescan_tx.try_send(Message::TrackedFiles(result)) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.overflow.store(true, Ordering::Relaxed);
-                Ok(())
-            }
+    pub fn update_tracked_files(&self, result: TrackedFiles) -> Result<()> {
+        *self
+            .control
+            .tracked_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(result);
+        self.wake()
+    }
+
+    /// Nudge the loop to look at its flags. A full queue means the loop is
+    /// busy and will look as soon as it is free, so that is not a failure.
+    fn wake(&self) -> Result<()> {
+        match self.rescan_tx.try_send(Message::Wake) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
             Err(TrySendError::Disconnected(_)) => Err(Error::WatcherStopped),
         }
     }
@@ -157,6 +189,7 @@ impl WatcherHandle {
 
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.rescan_tx.try_send(Message::Wake);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -169,26 +202,64 @@ impl Drop for WatcherHandle {
     }
 }
 
+/// What the backend is asked to report.
+///
+/// A save reads the workspace: it lists directories and opens files. With
+/// notify's default mask those reads come back as `Access(Open)` events, which
+/// count as workspace activity, which schedules another save, which reads the
+/// workspace again, with no edit anywhere. Reads are not changes, so the
+/// backend is asked not to report them (and not a close after reading either).
+/// A close after writing is still reported. `tests/watch_idle.rs` runs the
+/// real watcher with nothing happening and fails if this loop comes back.
+fn watcher_config() -> Config {
+    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+}
+
 fn create_watcher(
     workspace: &Path,
     sender: SyncSender<Message>,
     overflow: Arc<AtomicBool>,
     event_seq: Arc<AtomicU64>,
+    filter_config: Arc<Mutex<WatchConfig>>,
 ) -> (Option<RecommendedWatcher>, Option<String>) {
-    let mut watcher =
-        match recommended_watcher(move |event| match sender.try_send(Message::Event(event)) {
-            Ok(()) => {
-                event_seq.fetch_add(1, Ordering::Relaxed);
+    let config = watcher_config();
+    let filter_workspace = workspace.to_path_buf();
+    let mut watcher = match RecommendedWatcher::new(
+        move |event: notify::Result<Event>| {
+            let deliver = match &event {
+                Ok(event) => {
+                    event.need_rescan()
+                        || event.paths.is_empty()
+                        || match filter_config.lock() {
+                            Ok(config) => event.paths.iter().any(|path| {
+                                events::path_should_react(path, &filter_workspace, &config)
+                            }),
+                            Err(_) => true,
+                        }
+                }
+                Err(_) => true,
+            };
+            if !deliver {
+                return;
             }
-            Err(TrySendError::Full(_)) => {
-                event_seq.fetch_add(1, Ordering::Relaxed);
-                overflow.store(true, Ordering::Relaxed);
+            match sender.try_send(Message::Event(event)) {
+                // The counter counts events that reached the queue, so the loop can
+                // tell whether any are still waiting. A dropped event never will
+                // be, and is announced by the overflow flag instead.
+                Ok(()) => {
+                    event_seq.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Full(_)) => {
+                    overflow.store(true, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
             }
-            Err(TrySendError::Disconnected(_)) => {}
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => return (None, Some(error.to_string())),
-        };
+        },
+        config,
+    ) {
+        Ok(watcher) => watcher,
+        Err(error) => return (None, Some(error.to_string())),
+    };
     match watcher.watch(workspace, RecursiveMode::Recursive) {
         Ok(()) => (Some(watcher), None),
         Err(error) => (None, Some(error.to_string())),
@@ -199,11 +270,16 @@ struct LoopState {
     vault: Vault,
     workspace: PathBuf,
     config: WatchConfig,
+    filter_config: Arc<Mutex<WatchConfig>>,
     last_error: Arc<Mutex<Option<String>>>,
     watch_error_shared: Arc<Mutex<Option<String>>>,
     sender: SyncSender<Message>,
     overflow: Arc<AtomicBool>,
+    control: Arc<Control>,
     event_seq: Arc<AtomicU64>,
+    /// Event messages the loop has handled. Compared with `event_seq`, it
+    /// shows whether events are still waiting in the queue.
+    seen_seq: u64,
     watcher: Option<RecommendedWatcher>,
     scan_only: bool,
     watch_error: Option<String>,
@@ -217,6 +293,9 @@ struct LoopState {
     last_skipped: Vec<PathBuf>,
     pending_paths: HashSet<PathBuf>,
     force_full_save: bool,
+    /// Whether the last failed save was caused by a workspace that kept
+    /// changing, which an incremental retry can outlast.
+    last_failure_transient: bool,
     pending: bool,
     oldest_pending_ms: Option<u64>,
     last_event_ms: Option<u64>,
@@ -224,7 +303,8 @@ struct LoopState {
     last_event: Option<Instant>,
     retry_at: Option<Instant>,
     retry_attempts: u32,
-    last_rescan: Instant,
+    /// When the last full scan was attempted. Incremental saves do not move it.
+    last_full_scan: Instant,
     last_heartbeat: Instant,
     degraded: bool,
     reconciling: bool,
@@ -255,11 +335,14 @@ impl LoopState {
             vault: context.vault,
             workspace: context.workspace,
             config: context.config,
+            filter_config: context.filter_config,
             last_error: context.last_error,
             watch_error_shared: context.watch_error_shared,
             sender: context.sender,
             overflow: context.overflow,
+            control: context.control,
             event_seq: context.event_seq,
+            seen_seq: 0,
             watcher: context.watcher,
             scan_only: context.scan_only,
             watch_error,
@@ -273,6 +356,7 @@ impl LoopState {
             last_skipped: Vec::new(),
             pending_paths: HashSet::new(),
             force_full_save: true,
+            last_failure_transient: false,
             pending: false,
             oldest_pending_ms: None,
             last_event_ms: None,
@@ -280,7 +364,7 @@ impl LoopState {
             last_event: None,
             retry_at: None,
             retry_attempts: 0,
-            last_rescan: Instant::now(),
+            last_full_scan: Instant::now(),
             last_heartbeat: Instant::now(),
             degraded,
             reconciling: true,
@@ -310,6 +394,7 @@ impl LoopState {
                 true
             }
             Err(failure) => {
+                self.last_failure_transient = is_transient_save_failure(&failure);
                 self.error = Some(failure.to_string());
                 self.pending = true;
                 self.oldest_pending_ms.get_or_insert(started_ms);
@@ -353,6 +438,7 @@ impl LoopState {
             self.sender.clone(),
             Arc::clone(&self.overflow),
             Arc::clone(&self.event_seq),
+            Arc::clone(&self.filter_config),
         );
         self.scan_only = watcher.is_none();
         self.watch_error = watch_error;
@@ -425,6 +511,7 @@ impl LoopState {
     fn handle(&mut self, message: Message) -> bool {
         match message {
             Message::Event(Ok(event)) => {
+                self.seen_seq = self.seen_seq.saturating_add(1);
                 if event.need_rescan() || event.paths.is_empty() {
                     self.force_full_save = true;
                     self.mark_pending();
@@ -446,17 +533,12 @@ impl LoopState {
                 if paths.is_empty() {
                     return true;
                 }
-                if paths.len() > 1_000 {
-                    self.force_full_save = true;
-                } else {
-                    for path in paths {
-                        self.pending_paths.insert(path);
-                    }
-                }
+                self.remember_paths(paths);
                 self.mark_pending();
                 true
             }
             Message::Event(Err(error)) => {
+                self.seen_seq = self.seen_seq.saturating_add(1);
                 self.event_error = Some(error.to_string());
                 self.force_full_save = true;
                 self.degraded = true;
@@ -473,6 +555,7 @@ impl LoopState {
                 self.attempt_save(Instant::now());
                 true
             }
+            Message::Wake => true,
             Message::TrackedFiles(result) => {
                 match result {
                     Ok(files) => {
@@ -482,6 +565,9 @@ impl LoopState {
                             return true;
                         }
                         self.config.tracked_files = files;
+                        if let Ok(mut shared) = self.filter_config.lock() {
+                            shared.tracked_files = self.config.tracked_files.clone();
+                        }
                         self.tracked_files_error = None;
                     }
                     Err(error) => {
@@ -500,20 +586,58 @@ impl LoopState {
         }
     }
 
+    /// Keep event paths for an incremental save, within a bound. A save that
+    /// is going to be full anyway has no use for them.
+    fn remember_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.force_full_save {
+            return;
+        }
+        self.pending_paths.extend(paths);
+        if self.pending_paths.len() > MAX_PENDING_PATHS {
+            self.pending_paths.clear();
+            self.force_full_save = true;
+        }
+    }
+
+    /// Whether a save would have anything to do.
+    fn has_unsaved_work(&self) -> bool {
+        self.force_full_save || !self.pending_paths.is_empty()
+    }
+
+    /// Whether events have reached the loop's queue, or been dropped from it,
+    /// without being handled yet.
+    fn events_in_flight(&self) -> bool {
+        self.event_seq.load(Ordering::Relaxed) > self.seen_seq
+            || self.overflow.load(Ordering::Relaxed)
+    }
+
+    /// A successful save covered everything the loop had handled. A fresh
+    /// pending window starts only if more events are on their way, so a burst
+    /// that overlapped the save is debounced again from now rather than
+    /// counted from its first event.
+    fn finish_covering_save(&mut self) {
+        self.pending_paths.clear();
+        self.force_full_save = false;
+        self.clear_pending();
+        if self.events_in_flight() {
+            self.mark_pending();
+        }
+    }
+
     fn attempt_save(&mut self, now: Instant) {
-        let sequence_before = self.event_seq.load(Ordering::Relaxed);
         let full = self.force_full_save || !self.coverage_ok() || self.pending_paths.is_empty();
         let paths: Vec<PathBuf> = self.pending_paths.iter().cloned().collect();
         let success = self.save_and_report(full, &paths);
-        self.last_rescan = now;
+        if full {
+            self.last_full_scan = now;
+        }
         if success {
-            self.pending_paths.clear();
-            self.force_full_save = false;
-            if self.event_seq.load(Ordering::Relaxed) == sequence_before {
-                self.clear_pending();
-            }
+            self.finish_covering_save();
         } else {
-            self.force_full_save = true;
+            // A failed full save stays full. A failed incremental save keeps its
+            // pending paths and retries incrementally when the workspace was
+            // merely changing; any other failure escalates to a full save.
+            self.force_full_save = full || !self.last_failure_transient;
         }
         self.write_status(crate::vault::cache::now_ms());
     }
@@ -543,20 +667,32 @@ impl LoopState {
 
     fn maybe_save(&mut self, now: Instant) {
         if self.overflow.swap(false, Ordering::Relaxed) {
+            // Events were dropped, so the paths collected are not the whole
+            // story. Only a full scan is sure to find what they described.
+            self.force_full_save = true;
             self.mark_pending_at(crate::vault::cache::now_ms(), now);
         }
         if !self.pending {
             return;
         }
+        let quiet = self
+            .last_event
+            .is_some_and(|last| now.duration_since(last) >= self.config.debounce);
+        let continuous = self
+            .first_event
+            .is_some_and(|first| now.duration_since(first) >= self.config.max_delay);
+        if self.retry_at.is_none() && !self.has_unsaved_work() {
+            // Nothing waits to be saved: every event seen so far was for a path
+            // the watcher ignores. Settle once the events still on their way
+            // have been looked at, or if they never come.
+            if !self.events_in_flight() || quiet || continuous {
+                self.clear_pending();
+            }
+            return;
+        }
         let due = match self.retry_at {
             Some(retry_at) => now >= retry_at,
             None => {
-                let quiet = self
-                    .last_event
-                    .is_some_and(|last| now.duration_since(last) >= self.config.debounce);
-                let continuous = self
-                    .first_event
-                    .is_some_and(|first| now.duration_since(first) >= self.config.max_delay);
                 quiet || continuous || (self.first_event.is_none() && self.last_event.is_none())
             }
         };
@@ -565,14 +701,63 @@ impl LoopState {
         }
     }
 
+    /// Act on what the handle asked for through its flags. The tracked-file
+    /// list goes first so a rescan asked for with it already uses it.
+    fn take_control(&mut self) {
+        let tracked = self
+            .control
+            .tracked_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(result) = tracked {
+            self.handle(Message::TrackedFiles(result));
+        }
+        if self.control.rescan.swap(false, Ordering::Relaxed) {
+            self.handle(Message::Rescan);
+        }
+    }
+
+    /// How long the loop may sleep before something needs doing: the nearest
+    /// of the heartbeat, the periodic rescan, a due save, and the cache flush.
+    /// A message, or a wake from the handle, ends the wait sooner.
+    fn next_wait(&self, now: Instant) -> Duration {
+        let until = |deadline: Instant| deadline.saturating_duration_since(now);
+        let retry_wait = self.retry_at.map(until);
+        let mut wait = shared_cache::FLUSH_INTERVAL
+            .min(until(self.last_heartbeat + self.config.heartbeat_interval));
+
+        let mut rescan_wait = until(self.last_full_scan + self.rescan_interval());
+        if rescan_wait.is_zero() {
+            // A rescan that is due but held back by a retry must not spin.
+            rescan_wait = retry_wait.unwrap_or(Duration::ZERO);
+        }
+        wait = wait.min(rescan_wait);
+
+        if self.pending {
+            let save_wait = match (retry_wait, self.first_event, self.last_event) {
+                (Some(retry), _, _) => retry,
+                (None, Some(first), Some(last)) => {
+                    until((last + self.config.debounce).min(first + self.config.max_delay))
+                }
+                _ => Duration::ZERO,
+            };
+            wait = wait.min(save_wait);
+        }
+        wait.max(Duration::from_millis(1))
+    }
+
     fn maybe_rescan(&mut self, now: Instant, interval: Duration) {
-        if now.duration_since(self.last_rescan) >= interval {
+        if now.duration_since(self.last_full_scan) >= interval {
             if self.retry_at.is_some_and(|retry_at| now < retry_at) {
                 return;
             }
             if self.scan_only && self.watch_error.is_some() {
                 self.repair_watch_coverage();
             }
+            // Events are only hints: the periodic rescan must look at everything
+            // even when event paths are waiting.
+            self.force_full_save = true;
             self.attempt_save(now);
         }
     }
@@ -582,6 +767,14 @@ impl LoopState {
             let _ = self.write_status(crate::vault::cache::now_ms());
             self.last_heartbeat = now;
         }
+    }
+
+    /// Write the held stat cache and the verified-object record once they are
+    /// due. Both are rebuildable, so a failed write is simply tried again at the
+    /// next interval.
+    fn maybe_flush_cache(&self, now: Instant) {
+        let _ = shared_cache::flush(&self.vault.root().join("cache"), now, false);
+        let _ = self.vault.flush_verified_cache(now, false);
     }
 
     fn rescan_interval(&self) -> Duration {
@@ -596,18 +789,14 @@ impl LoopState {
 fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicBool>) {
     let mut state = LoopState::new(context);
     let _ = state.write_status(crate::vault::cache::now_ms());
-    let initial_sequence = state.event_seq.load(Ordering::Relaxed);
     let initial_success = state.save_and_report(true, &[]);
-    state.last_rescan = Instant::now();
+    state.last_full_scan = Instant::now();
     if initial_success {
-        state.force_full_save = false;
-        if state.event_seq.load(Ordering::Relaxed) == initial_sequence {
-            state.clear_pending();
-        }
+        state.finish_covering_save();
     }
     let _ = state.write_status(crate::vault::cache::now_ms());
     while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        match rx.recv_timeout(state.next_wait(Instant::now())) {
             Ok(message) => {
                 if !state.handle(message) {
                     break;
@@ -616,11 +805,25 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        state.take_control();
         let now = Instant::now();
         state.maybe_save(now);
         state.maybe_rescan(now, state.rescan_interval());
         state.maybe_heartbeat(now);
+        state.maybe_flush_cache(now);
     }
+    // Leaving the loop: write what is still held so a restart starts warm.
+    let _ = shared_cache::flush(&state.vault.root().join("cache"), Instant::now(), true);
+    let _ = state.vault.flush_verified_cache(Instant::now(), true);
+}
+
+/// Failures that come from files changing during the save, not from the vault
+/// or the previous tree. Retrying the same incremental save can succeed.
+fn is_transient_save_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::WorkspaceChanged { .. } | Error::UnstableFile { .. }
+    )
 }
 
 fn tracked_files_equal(current: &[PathBuf], next: &[PathBuf]) -> bool {
@@ -665,6 +868,10 @@ fn save_if_changed_events(
 }
 
 fn save_full_tree(vault: &Vault, workspace: &Path, policy: &ScanPolicy) -> Result<SaveOutcome> {
+    // A full scan reads the cache file and replaces it. Write what is held
+    // first so the scan starts from it; if that fails the entries are only
+    // rehashed.
+    let _ = shared_cache::flush(&vault.root().join("cache"), Instant::now(), true);
     let report = build_tree_report(vault, workspace, policy)?;
     let previous_root = match vault.read_head()? {
         Some(id) => Some(vault.read_snapshot(id)?.root),
@@ -724,21 +931,25 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(16);
         let overflow = Arc::new(AtomicBool::new(false));
         let event_seq = Arc::new(AtomicU64::new(0));
+        let filter_config = Arc::new(Mutex::new(fast_config()));
         let (watcher, watch_error) = create_watcher(
             workspace,
             tx.clone(),
             Arc::clone(&overflow),
             Arc::clone(&event_seq),
+            Arc::clone(&filter_config),
         );
         let scan_only = watcher.is_none();
         LoopState::new(WatcherContext {
             vault: vault.clone(),
             workspace: workspace.to_path_buf(),
             config: fast_config(),
+            filter_config,
             last_error: Arc::new(Mutex::new(None)),
             watch_error_shared: Arc::new(Mutex::new(watch_error.clone())),
             sender: tx,
             overflow,
+            control: Arc::default(),
             event_seq,
             watcher,
             scan_only,
@@ -963,6 +1174,75 @@ mod tests {
         );
     }
 
+    /// Start a bare watcher on `workspace` and hand back its event counter.
+    fn bare_watcher(
+        workspace: &Path,
+    ) -> (
+        Option<RecommendedWatcher>,
+        Arc<AtomicU64>,
+        Receiver<Message>,
+    ) {
+        let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+        let event_seq = Arc::new(AtomicU64::new(0));
+        let (watcher, error) = create_watcher(
+            workspace,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&event_seq),
+            Arc::new(Mutex::new(WatchConfig::default())),
+        );
+        assert_eq!(error, None, "watcher failed to start");
+        (watcher, event_seq, rx)
+    }
+
+    #[test]
+    fn reading_the_workspace_raises_no_events() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(workspace.join("nested")).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"content").expect("write file");
+        fs::write(workspace.join("nested/inner.txt"), b"content").expect("write inner");
+        let (watcher, event_seq, rx) = bare_watcher(&workspace);
+        assert!(watcher.is_some());
+
+        // Everything a save does to the workspace: list directories, read files.
+        for dir in [workspace.clone(), workspace.join("nested")] {
+            for entry in fs::read_dir(&dir).expect("list directory") {
+                let path = entry.expect("entry").path();
+                if path.is_file() {
+                    fs::read(&path).expect("read file");
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+
+        assert_eq!(
+            event_seq.load(Ordering::Relaxed),
+            0,
+            "reads must not look like workspace changes"
+        );
+        assert!(rx.try_recv().is_err(), "no event should be queued");
+    }
+
+    #[test]
+    fn writing_a_file_still_raises_events() {
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let (watcher, event_seq, _rx) = bare_watcher(&workspace);
+        assert!(watcher.is_some());
+
+        fs::write(workspace.join("file.txt"), b"content").expect("write file");
+        let start = Instant::now();
+        while event_seq.load(Ordering::Relaxed) == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "a write produced no event"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn relevant_event_paths_are_retained_for_incremental_save() {
         let temp = tempdir().expect("temp dir");
@@ -1119,6 +1399,23 @@ mod tests {
     }
 
     #[test]
+    fn watcher_does_not_ask_to_be_told_about_reads() {
+        let kinds = watcher_config().event_kinds();
+        assert!(
+            !kinds.intersects(EventKindMask::ACCESS_OPEN),
+            "a save opens files; reporting opens makes every save schedule the next"
+        );
+        assert!(
+            !kinds.intersects(EventKindMask::ACCESS_CLOSE_NOWRITE),
+            "a save closes files it only read; reporting that has the same effect"
+        );
+        assert!(
+            kinds.contains(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
+            "creates, changes, removes and a close after writing must still be reported"
+        );
+    }
+
+    #[test]
     fn watcher_handle_exposes_live_watch_error() {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, _rx) = mpsc::sync_channel(1);
@@ -1126,7 +1423,7 @@ mod tests {
         let handle = WatcherHandle {
             stop,
             rescan_tx: tx,
-            overflow: Arc::new(AtomicBool::new(false)),
+            control: Arc::default(),
             join: None,
             last_error: Arc::new(Mutex::new(None)),
             watch_error: Arc::clone(&shared),
@@ -1140,5 +1437,73 @@ mod tests {
 
     fn assert_eq_optional<T: PartialEq + std::fmt::Debug>(left: Option<T>, right: Option<T>) {
         assert_eq!(left, right);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_tick_writes_a_due_stat_cache() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"old").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        save_if_changed(&vault, &workspace, &fast_config()).expect("baseline");
+        let cache_file = vault.root().join("cache");
+        let baseline = fs::metadata(&cache_file).expect("cache exists").ino();
+        fs::write(workspace.join("file.txt"), b"new").expect("modify");
+        save_if_changed_events(
+            &vault,
+            &workspace,
+            &fast_config(),
+            false,
+            &[PathBuf::from("file.txt")],
+        )
+        .expect("incremental save");
+        let state = test_state(&workspace, &vault);
+
+        state.maybe_flush_cache(Instant::now());
+        let early = fs::metadata(&cache_file).expect("cache exists").ino();
+        assert_eq!(baseline, early, "written before the interval passed");
+
+        state.maybe_flush_cache(Instant::now() + crate::vault::shared_cache::FLUSH_INTERVAL);
+        let cache = crate::vault::StatCache::load(&cache_file).expect("load cache");
+        assert!(
+            cache.contains(&workspace.join("file.txt")),
+            "entry never written"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_tick_writes_a_due_verified_record() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"old").expect("write file");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        save_if_changed(&vault, &workspace, &fast_config()).expect("baseline");
+        let record = vault.root().join("VERIFIED");
+        let baseline = fs::metadata(&record).expect("saved by the full save").ino();
+        fs::write(workspace.join("file.txt"), b"newer").expect("modify");
+        save_if_changed_events(
+            &vault,
+            &workspace,
+            &fast_config(),
+            false,
+            &[PathBuf::from("file.txt")],
+        )
+        .expect("incremental save");
+        let state = test_state(&workspace, &vault);
+
+        state.maybe_flush_cache(Instant::now());
+        let early = fs::metadata(&record).expect("record exists").ino();
+        assert_eq!(baseline, early, "written before the interval passed");
+
+        state.maybe_flush_cache(Instant::now() + crate::vault::shared_cache::FLUSH_INTERVAL);
+        let text = fs::read_to_string(&record).expect("verified record");
+        let new_blob = crate::types::ObjectId::from_content(b"newer");
+        assert!(text.contains(&new_blob.to_hex()), "entry never written");
     }
 }

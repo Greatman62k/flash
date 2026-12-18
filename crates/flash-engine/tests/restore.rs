@@ -938,3 +938,53 @@ fn restore_dir_to_file_does_not_apply_old_directory_mode_to_the_file() {
     assert_eq!(fs::read(workspace.join("x")).expect("read x"), b"file");
     assert_eq!(mode(&workspace.join("x")), 0o644);
 }
+
+fn blob_id_of(vault: &Vault, snapshot_id: ObjectId, name: &[u8]) -> ObjectId {
+    let snapshot = vault.read_snapshot(snapshot_id).expect("read snapshot");
+    let mut files = HashMap::new();
+    snapshot_files(vault, snapshot.root, b"", &mut files);
+    files.get(name).expect("entry").1
+}
+
+#[test]
+fn restore_verifies_the_blobs_it_will_write_before_changing_anything() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a").expect("write a");
+    fs::write(workspace.join("b.txt"), b"b").expect("write b");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first");
+
+    let b_id = blob_id_of(&vault, first, b"b.txt");
+    fs::write(vault.object_path(ObjectKind::Blob, b_id), b"corrupt").expect("corrupt b");
+    fs::write(workspace.join("a.txt"), b"edited").expect("edit a");
+    fs::write(workspace.join("c.txt"), b"extra").expect("add c");
+
+    let result = restore_in_place(&vault, first, &workspace, true);
+    assert!(matches!(result, Err(Error::CorruptObject { .. })));
+    // Nothing was deleted or rewritten, not even the extra file or `a.txt`.
+    assert_eq!(
+        fs::read(workspace.join("a.txt")).expect("read a"),
+        b"edited"
+    );
+    assert_eq!(fs::read(workspace.join("c.txt")).expect("read c"), b"extra");
+}
+
+#[test]
+fn a_preview_does_not_hash_blobs_and_says_so() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("a.txt"), b"a").expect("write a");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let first = checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("first");
+    let a_id = blob_id_of(&vault, first, b"a.txt");
+    fs::write(vault.object_path(ObjectKind::Blob, a_id), b"corrupt").expect("corrupt a");
+    fs::write(workspace.join("a.txt"), b"edited").expect("edit a");
+
+    let preview = preview_restore(&vault, first, &workspace, false).expect("preview");
+    assert!(!preview.blobs_verified);
+    assert_eq!(preview.changes.len(), 1);
+    assert!(restore_in_place(&vault, first, &workspace, false).is_err());
+}

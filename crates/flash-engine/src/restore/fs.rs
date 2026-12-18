@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -151,13 +152,7 @@ pub(super) fn apply_directory_modes(root: &Path, entries: &[&SnapshotFile]) -> R
         .copied()
         .filter(|entry| entry.kind == EntryKind::Directory)
         .collect();
-    directories.sort_by(|left, right| {
-        right
-            .path
-            .components()
-            .count()
-            .cmp(&left.path.components().count())
-    });
+    directories.sort_by_cached_key(|entry| Reverse(entry.path.components().count()));
     for directory in directories {
         set_mode(root, &directory.path, directory.mode)?;
     }
@@ -188,13 +183,7 @@ pub(super) fn apply_final_directory_modes(
         }
     }
     let mut ordered: Vec<(PathBuf, u32)> = targets.into_iter().collect();
-    ordered.sort_by(|left, right| {
-        right
-            .0
-            .components()
-            .count()
-            .cmp(&left.0.components().count())
-    });
+    ordered.sort_by_cached_key(|(path, _)| Reverse(path.components().count()));
     for (relative, mode) in ordered {
         if !relative.as_os_str().is_empty() && !snapshot_kinds.contains_key(&relative) {
             let path = root.join(&relative);

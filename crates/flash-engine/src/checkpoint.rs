@@ -1,21 +1,27 @@
 //! Checkpoint construction and commit.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
+use crate::vault::objects::CapturedBlob;
 use crate::vault::{EntryKind, Tree, TreeEntry, Vault};
 use crate::workspace::capture::{
     capture_file_for_checkpoint, capture_symlink_for_checkpoint, hash_file_nofollow,
 };
-use crate::workspace::{ScanPolicy, ScanReport, scan_workspace_report};
+use crate::workspace::{
+    ScanPolicy, ScanReport, ScannedEntry, scan_workspace_consistency, scan_workspace_report,
+};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 const SNAPSHOT_RETRY_BASE_MS: u64 = 200;
+const CAPTURE_THREADS: usize = 16;
 
 /// A snapshot built and stored but not yet made HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,10 +145,7 @@ fn build_snapshot_report_with_modes(
 ) -> Result<SnapshotBuildReport> {
     ensure_free_space(vault.root())?;
     let cache_path = vault.root().join("cache");
-    let mut cache = match StatCache::load(&cache_path) {
-        Ok(cache) => cache,
-        Err(_) => StatCache::new(),
-    };
+    let mut cache = StatCache::load_or_new(&cache_path);
 
     let mut last_error = None;
     for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
@@ -156,7 +159,7 @@ fn build_snapshot_report_with_modes(
             mode_overrides,
         ) {
             Ok(report) => {
-                cache.save(&cache_path)?;
+                cache.save_if_dirty(&cache_path)?;
                 vault.save_verified_cache()?;
                 return Ok(report);
             }
@@ -213,15 +216,12 @@ fn build_tree_report_with_modes(
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<TreeBuildReport> {
     let cache_path = vault.root().join("cache");
-    let mut cache = match StatCache::load(&cache_path) {
-        Ok(cache) => cache,
-        Err(_) => StatCache::new(),
-    };
+    let mut cache = StatCache::load_or_new(&cache_path);
     let mut last_error = None;
     for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
         match build_tree_parts(vault, workspace, policy, &mut cache, mode_overrides) {
             Ok((root_tree, skipped_files)) => {
-                cache.save(&cache_path)?;
+                cache.save_if_dirty(&cache_path)?;
                 vault.save_verified_cache()?;
                 return Ok(TreeBuildReport {
                     root_tree,
@@ -259,11 +259,19 @@ fn build_tree_parts(
         mode: 0o755,
     };
     let mut captured: HashMap<PathBuf, ObjectId> = HashMap::new();
+    let mut prefetched = prefetch_blobs(vault, &scan, cache);
     for entry in &scan.entries {
         let (kind, id) = match entry.kind() {
             EntryKind::Directory => (EntryKind::Directory, ObjectId::from_bytes([0; 32])),
             EntryKind::File | EntryKind::ExecutableFile => {
-                let id = capture_file_for_checkpoint(vault, entry.absolute_path(), cache)?;
+                let id = match prefetched.remove(entry.absolute_path()) {
+                    Some(blob) => {
+                        let path = entry.absolute_path().to_path_buf();
+                        cache.insert_verified(path, blob.fingerprint, blob.id);
+                        blob.id
+                    }
+                    None => capture_file_for_checkpoint(vault, entry.absolute_path(), cache)?,
+                };
                 captured.insert(entry.relative_path().to_path_buf(), id);
                 (entry.kind(), id)
             }
@@ -286,11 +294,66 @@ fn build_tree_parts(
         )?;
     }
 
-    let after = scan_workspace_report(workspace, policy)?;
+    let after = scan_workspace_consistency(workspace, &scan, policy)?;
     ensure_unchanged(&scan, &after, &captured)?;
+    forget_vanished_files(cache, workspace, &scan);
 
+    vault.sync_blob_dir()?;
     let root_tree = write_tree(vault, &root)?;
     Ok((root_tree, scan.skipped_large_files))
+}
+
+/// Drop cache entries below the workspace that the scan no longer finds, so
+/// deleted files do not accumulate in the cache forever.
+fn forget_vanished_files(cache: &mut StatCache, workspace: &Path, scan: &ScanReport) {
+    let present: HashSet<&Path> = scan
+        .entries
+        .iter()
+        .map(ScannedEntry::absolute_path)
+        .collect();
+    cache.retain(|path| !path.starts_with(workspace) || present.contains(path));
+}
+
+/// Capture uncached files concurrently so the filesystem can group their syncs.
+///
+/// A file counts as cached when the cache knows the fingerprint the scan
+/// already recorded for it, so this pass stats nothing itself. The answer can
+/// be stale if the file changed after the scan. That is harmless: the
+/// sequential pass looks the file up again with fresh metadata and captures
+/// anything missed, and the consistency check rejects a workspace that moved.
+/// Failures are left out: the sequential pass retries them and reports the error.
+fn prefetch_blobs(
+    vault: &Vault,
+    scan: &ScanReport,
+    cache: &StatCache,
+) -> HashMap<PathBuf, CapturedBlob> {
+    let misses: Vec<&Path> = scan
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile))
+        .filter(|entry| {
+            cache
+                .lookup_fingerprint(entry.absolute_path(), entry.fingerprint())
+                .is_none()
+        })
+        .map(ScannedEntry::absolute_path)
+        .collect();
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(HashMap::with_capacity(misses.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..CAPTURE_THREADS.min(misses.len()) {
+            scope.spawn(|| {
+                while let Some(path) = misses.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Ok(blob) = vault.put_blob_from_file_deferred(path)
+                        && let Ok(mut done) = done.lock()
+                    {
+                        done.insert(path.to_path_buf(), blob);
+                    }
+                }
+            });
+        }
+    });
+    done.into_inner().unwrap_or_default()
 }
 
 fn retry_delay(attempt: usize) -> Duration {
@@ -409,6 +472,16 @@ fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
     vault.put_tree(&tree)
 }
 
+/// Check that nothing the snapshot captured moved while it was built.
+///
+/// Entries are compared by path, kind and mode. Files and symlinks are also
+/// compared by their metadata, files by their bytes inside the racy window,
+/// and symlinks by target. A directory is compared by path and mode only. Its timestamps move whenever
+/// anything inside it is made or removed, so a swap file or temp file that
+/// appears and goes again would fail a save whose entries are all unchanged,
+/// and what the directory holds is already compared entry by entry: an entry
+/// added or removed shows up in the list, and one replaced or rewritten shows
+/// up in its own metadata.
 fn ensure_unchanged(
     before: &ScanReport,
     after: &ScanReport,
@@ -426,7 +499,6 @@ fn ensure_unchanged(
         if left.relative_path() != right.relative_path()
             || left.kind() != right.kind()
             || left.mode() != right.mode()
-            || left.fingerprint() != right.fingerprint()
         {
             return Err(Error::WorkspaceChanged {
                 path: left.relative_path().to_path_buf(),
@@ -434,13 +506,20 @@ fn ensure_unchanged(
         }
         match left.kind() {
             EntryKind::Symlink => {
-                if left.symlink_target() != right.symlink_target() {
+                if left.fingerprint() != right.fingerprint()
+                    || left.symlink_target() != right.symlink_target()
+                {
                     return Err(Error::WorkspaceChanged {
                         path: left.relative_path().to_path_buf(),
                     });
                 }
             }
             EntryKind::File | EntryKind::ExecutableFile => {
+                if left.fingerprint() != right.fingerprint() {
+                    return Err(Error::WorkspaceChanged {
+                        path: left.relative_path().to_path_buf(),
+                    });
+                }
                 // Metadata alone is not enough when the timestamps are inside
                 // the filesystem clock tick. Verify the captured bytes match.
                 if left.fingerprint().is_racy(now) || right.fingerprint().is_racy(now) {
@@ -528,6 +607,12 @@ fn ensure_free_space(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod consistency_tests;
+
+#[cfg(test)]
+mod prefetch_tests;
 
 #[cfg(test)]
 mod tests {

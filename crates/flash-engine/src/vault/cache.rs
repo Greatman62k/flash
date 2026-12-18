@@ -6,15 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::types::ObjectId;
-use crate::vault::fs::write_atomic_path;
+use crate::vault::fs::write_atomic_path_unsynced;
 
-const CACHE_HEADER: &str = "flash-cache 2";
+const CACHE_HEADER: &str = "flash-cache 3";
+const CHECKSUM_PREFIX: &str = "checksum ";
 const RACY_WINDOW_MS: i128 = 1_000;
 
 /// A rebuildable path-to-blob stat cache.
 #[derive(Debug, Default)]
 pub struct StatCache {
     entries: HashMap<PathBuf, CacheEntry>,
+    /// Set when the in-memory entries differ from what is on disk.
+    dirty: bool,
 }
 
 #[derive(Debug)]
@@ -91,8 +94,16 @@ impl StatCache {
 
     /// Return a cached blob only when the stat matches and is not racy.
     pub fn lookup(&self, path: &Path, metadata: &fs::Metadata) -> Option<ObjectId> {
+        self.lookup_fingerprint(path, FileFingerprint::from_metadata(metadata))
+    }
+
+    /// Like `lookup`, for a caller that already holds the file's fingerprint.
+    pub(crate) fn lookup_fingerprint(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+    ) -> Option<ObjectId> {
         let entry = self.entries.get(path)?;
-        let fingerprint = FileFingerprint::from_metadata(metadata);
         if entry.fingerprint != fingerprint {
             return None;
         }
@@ -116,6 +127,7 @@ impl StatCache {
         blob: ObjectId,
         hashed_at_ms: u64,
     ) {
+        self.dirty = true;
         self.entries.insert(
             path,
             CacheEntry {
@@ -133,6 +145,7 @@ impl StatCache {
         fingerprint: FileFingerprint,
         blob: ObjectId,
     ) {
+        self.dirty = true;
         self.entries.insert(
             path,
             CacheEntry {
@@ -143,9 +156,47 @@ impl StatCache {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    /// Keep only the entries whose path `keep` accepts, so deleted files do
+    /// not pile up in the cache.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(|path, _| keep(path));
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
+
     /// Save the cache atomically.
+    ///
+    /// The cache is rebuildable, so the write is not synced. The trailing
+    /// checksum lets `load` reject a file a crash left torn.
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_atomic_path(path, self.encode().as_bytes())
+        write_atomic_path_unsynced(path, self.encode().as_bytes())
+    }
+
+    /// Save only when entries changed since the load or the last save.
+    /// Returns whether a file was written.
+    pub(crate) fn save_if_dirty(&mut self, path: &Path) -> Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.save(path)?;
+        self.dirty = false;
+        Ok(true)
+    }
+
+    /// Load a cache, or start empty when it is unreadable. An unreadable cache
+    /// counts as changed, so the next save replaces the bad file.
+    pub(crate) fn load_or_new(path: &Path) -> Self {
+        Self::load(path).unwrap_or_else(|_| Self {
+            dirty: true,
+            ..Self::new()
+        })
     }
 
     /// Load a cache; a missing cache is empty.
@@ -162,7 +213,8 @@ impl StatCache {
             }
         };
 
-        let mut lines = contents.lines();
+        let body = verified_body(path, &contents)?;
+        let mut lines = body.lines();
         if lines.next() != Some(CACHE_HEADER) {
             return Err(invalid_cache(path, "missing or unsupported header"));
         }
@@ -175,7 +227,10 @@ impl StatCache {
             let (entry_path, entry) = parse_line(path, line)?;
             entries.insert(entry_path, entry);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            dirty: false,
+        })
     }
 
     fn encode(&self) -> String {
@@ -198,8 +253,27 @@ impl StatCache {
                 entry.hashed_at_ms
             );
         }
+        let checksum = blake3::hash(out.as_bytes()).to_hex();
+        let _ = writeln!(&mut out, "{CHECKSUM_PREFIX}{checksum}");
         out
     }
+}
+
+/// Split off the checksum line and return the body it covers.
+fn verified_body<'a>(path: &Path, contents: &'a str) -> Result<&'a str> {
+    let without_newline = contents
+        .strip_suffix('\n')
+        .ok_or_else(|| invalid_cache(path, "missing checksum"))?;
+    let start = without_newline.rfind('\n').map_or(0, |index| index + 1);
+    let (body, last) = contents.split_at(start);
+    let expected = last
+        .trim_end()
+        .strip_prefix(CHECKSUM_PREFIX)
+        .ok_or_else(|| invalid_cache(path, "missing checksum"))?;
+    if blake3::hash(body.as_bytes()).to_hex().as_str() != expected {
+        return Err(invalid_cache(path, "checksum mismatch"));
+    }
+    Ok(body)
 }
 
 fn parse_line(cache_path: &Path, line: &str) -> Result<(PathBuf, CacheEntry)> {
