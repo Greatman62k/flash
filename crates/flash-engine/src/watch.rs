@@ -214,7 +214,9 @@ impl Drop for WatcherHandle {
 /// A close after writing is still reported. `tests/watch_idle.rs` runs the
 /// real watcher with nothing happening and fails if this loop comes back.
 fn watcher_config() -> Config {
-    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+    Config::default()
+        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+        .with_fsevent_latency(Duration::from_millis(200))
 }
 
 fn create_watcher(
@@ -1376,6 +1378,11 @@ mod tests {
         assert!(
             kinds.contains(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE),
             "creates, changes, removes and a close after writing must still be reported"
+        );
+        assert_eq!(
+            watcher_config().fsevent_latency(),
+            Duration::from_millis(200),
+            "FSEvents must coalesce a burst before it overflows into rescans"
         );
     }
 
