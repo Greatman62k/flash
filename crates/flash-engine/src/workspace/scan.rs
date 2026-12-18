@@ -184,9 +184,9 @@ pub(crate) fn scan_workspace_consistency(
             Err(error) => return Err(scan_error("stat", &absolute, error)),
         };
         if !metadata.file_type().is_file()
-            || !policy
+            || policy
                 .max_file_bytes
-                .is_some_and(|limit| metadata.len() > limit)
+                .is_none_or(|limit| metadata.len() <= limit)
         {
             return Err(Error::WorkspaceChanged { path: path.clone() });
         }
