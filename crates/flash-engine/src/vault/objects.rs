@@ -142,6 +142,7 @@ impl BlobBatch {
     }
 }
 
+#[cfg(target_os = "linux")]
 const SYNC_BATCH_MIN: usize = 64;
 
 fn sync_pending(vault: &Vault, pending: &[PendingBlob]) -> Result<()> {
