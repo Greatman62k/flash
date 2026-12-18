@@ -1,0 +1,172 @@
+# Agent compatibility plan
+
+Date: 2026-12-18
+
+This document records the gaps found when using Flash with coding agents and the
+fixes we implement for them. Each item is implemented with failing tests first,
+verified on Linux, and checked by CI on Linux and macOS.
+
+## 1. Shell and agent coverage
+
+### 1a. `env.sh` must not stack `PATH`
+
+`render_env_file` currently prepends the wrapper directory unconditionally, so
+nested shells and repeated sourcing add another copy each time. Change it to a
+quoted, idempotent guard:
+
+```sh
+export FLASH_HOME='...'
+_flash_bin='...'
+case ":${PATH:-}:" in
+  *":${_flash_bin}:"*) ;;
+  *) export PATH="${_flash_bin}${PATH:+:${PATH}}" ;;
+esac
+unset _flash_bin
+```
+
+The expansion in the case pattern is quoted so glob characters in the path are
+literal. Tests cover repeated sourcing, nested `bash -c`, `bash -lc`, and a
+wrapper path containing glob characters.
+
+### 1b. zsh login shells
+
+On some systems `/etc/zsh/zprofile` resets `PATH` after `.zshenv`, so `zsh -lc`
+falls back to the real Git even when `.zshenv` sourced `env.sh`. Add `.zprofile`
+to `shell_files_for` so the hook runs after the system profile.
+
+### 1c. Doctor probes
+
+Replace the single "Git on PATH" verdict with separate checks. Each probe runs
+under a sanitized environment (`env_clear`, real `HOME`, the current `PATH` with
+the user's Flash wrapper directory removed, no inherited `BASH_ENV` or
+`FLASH_HOME`), with stdin null, stderr discarded and a 2 second timeout:
+
+- `bash -c`
+- `bash -lc`
+- `bash -ic`
+- `sh -c`
+- `zsh -c`
+- `zsh -lc`
+- current environment: is `BASH_ENV` set and pointing at this `env.sh`?
+
+Missing shells are reported as skipped, not failed. The resolved `git` path is
+canonicalized so a system wrapper symlinked to the Flash binary counts as the
+wrapper. Doctor checks gain states `Ok`, `Warn`, `Fail`, and `Skip`, rendered as
+`✓`, `!`, `✗`, and `–`.
+
+Fresh `bash -c` and `sh -c` fail unless a system wrapper is installed. Doctor
+must not report "no problems" while they fail. Uncovered invocation modes are
+reported as problems (non-zero exit) with the remediation: use
+`flash run -- <agent>` or install `sudo flash setup --system`. A missing
+`BASH_ENV` in the current environment is a warning.
+
+### 1d. `flash run -- <command...>`
+
+Add a launcher that makes the environment correct regardless of where the agent
+started:
+
+- Verify `flash setup` has run.
+- Prepend the wrapper bin directory to `PATH` (deduped), set `BASH_ENV` and
+  `ENV` to `env.sh`, and set `FLASH_HOME`.
+- On Unix use `exec` so signals, TTY and exit codes behave like the child.
+- Return 127 or 126 with a clear message when the command cannot be executed.
+
+Tests run under a cleared environment and assert `bash -c`, `sh -c` and
+`zsh -c` resolve to the wrapper, exit code propagation, arguments with spaces,
+and a missing command.
+
+### 1e. `flash setup --system` (opt-in)
+
+Install `/usr/local/bin/git` as a symlink to the canonical Flash binary. This
+covers `env -i`, cron, GUI/IDE launches and `sh -c` where `/usr/local/bin`
+precedes real Git.
+
+- Refuse to overwrite a non-Flash `/usr/local/bin/git`; idempotent if already
+  pointing at this binary.
+- If not writable, fail with the exact `sudo` command to run. Do not run
+  per-user setup as root.
+- `find_real_git` already rejects a candidate whose canonical path equals the
+  current executable, so it skips this wrapper. Doctor's fresh-environment probes
+  catch PATH-order cases where `/usr/local/bin` loses to another Git.
+- The install function is parameterized by target directory so tests use a temp
+  directory and never write `/usr/local/bin`.
+
+### 1f. Agent pre-command hooks
+
+Not implemented as the primary fix. Agent hook formats differ, hooks receive
+shell text that requires a shell parser to classify, and they cannot see
+absolute `/usr/bin/git` or library calls. `flash run` plus the optional system
+wrapper is the sturdier interception point.
+
+## 2. `rm` and scripts losing transient changes
+
+There is no portable way to guarantee a file created and deleted between
+watcher passes. Only a filesystem snapshot or a kernel pre-delete hook could do
+that.
+
+Bounded fix: `flash run` prepends a shim directory containing `rm` and `mv`
+wrappers. Inside a protected workspace the shim takes a checkpoint before
+executing the real command; outside a protected workspace it passes straight
+through. Absolute paths (`/bin/rm`) and non-shell APIs still bypass it, and the
+README keeps that limit.
+
+## 3. Performance
+
+Profile first with a phase breakdown (scan, capture/copy, hash, fsync, tree
+build, metadata, cache write, verification), then:
+
+- **Cold snapshot on ext4:** dominated by one `sync_file` per blob. Batch
+  durability for a checkpoint (for example `syncfs` on Linux or a pack file with
+  one sync) while keeping temp write, hash, rename and final sync ordering.
+- **50k checkpoint on tmpfs:** reduce full-scan, tree-build, cache and
+  verification overhead found by profiling.
+- **Change saved within 1 s:** measure the debounce + save split before changing
+  the 500 ms debounce.
+- Re-run the controlled 50k tmpfs benchmark and the QEMU ext4 10k benchmark
+  before and after, and record real numbers. Do not promise the 500 ms target
+  until measured.
+
+## 4. Security boundary
+
+Cannot be fixed. `/usr/bin/git`, libgit2, `flash off` and a hostile process can
+always bypass Flash. Keep the README statement; `flash run` and
+`setup --system` raise the bar for accidents only.
+
+## 5. Agent snippet
+
+Add `flash agent-instructions`, which prints a short Markdown block (no ANSI,
+broken-pipe safe) and paste the same block into the README. It tells agents to
+run `flash undo --yes` after accidental destruction, use `flash log` /
+`flash restore` for older state, launch with `flash run -- <command>`, and not
+run `flash off`. Flash is accident protection, not a security boundary.
+
+## 6. Machine-readable output
+
+Add `--json` to `status`, `log`, `restore`, `undo`, and `doctor`:
+
+- `status --json`: one object with `version`, `ok`, `protected`, `reason`,
+  `workspace`, status fields, disk fields and `skipped_files`.
+- `log --json`: JSON Lines, one object per snapshot or per file version, so
+  large histories stream and broken pipes stop quietly.
+- `restore --json` and `undo --json`: one result object with snapshot and
+  restored/removed paths. In-place restore requires `--yes` with `--json`.
+- `doctor --json`: one object with problems, warnings and the per-check states.
+- `--json` bypasses the interactive UI, emits no ANSI, and writes a single
+  `{"version":1,"ok":false,"error":"..."}` object on failure with a non-zero
+  exit code.
+- Paths are bytes. A valid UTF-8 path is a JSON string; a non-UTF-8 path is
+  `{"lossy":"...","hex":"..."}`.
+- Add `serde_json` (and `serde` derive) to `flash-cli`; record the one-line
+  reason in `docs/DECISIONS.md`.
+
+## Implementation order
+
+1. `env.sh` idempotence and `.zprofile`.
+2. Doctor probes and check states.
+3. `flash run`.
+4. `flash setup --system`.
+5. `flash agent-instructions` and README snippet.
+6. `--json`.
+7. Profile and fix cold-snapshot fsync batching, then 50k checkpoint overhead.
+8. `rm`/`mv` shim under `flash run`, with the remaining transient-file limit
+   documented.
