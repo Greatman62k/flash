@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use flash_engine::watch::WatcherStatus;
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::output;
+use crate::output::{Tone, Ui};
 use crate::project;
 
 const DEFAULT_READY_WAIT_MS: u64 = 10_000;
@@ -26,6 +26,7 @@ pub fn run() -> u8 {
 }
 
 fn run_on() -> Result<bool> {
+    let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = project::flash_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
@@ -35,27 +36,34 @@ fn run_on() -> Result<bool> {
         // Do not let the daemon discover a half-enrolled vault before its
         // baseline exists; remove any stale marker first.
         project::clear_workspace(&vault_root)?;
-        checkpoint(
-            &vault,
-            &workspace,
-            SnapshotKind::Baseline,
-            Some("on".to_string()),
-        )?;
+        ui.step("Saving baseline snapshot", || {
+            Ok(checkpoint(
+                &vault,
+                &workspace,
+                SnapshotKind::Baseline,
+                Some("on".to_string()),
+            )?)
+        })?;
     }
     // Enroll only after the baseline exists so the daemon cannot race us with
     // a second first snapshot.
-    project::write_workspace(&vault_root, &workspace)?;
-    project::enable(&vault_root)?;
+    ui.step("Enrolling project", || {
+        project::write_workspace(&vault_root, &workspace)?;
+        project::enable(&vault_root)
+    })?;
 
     let request_ms = current_ms();
     if !project::daemon_is_fresh(&home, request_ms, DAEMON_FRESH_MS) {
         let _ = project::clear_activation(&vault_root);
-        let _ = output::line(format_args!("flash: baseline saved; watcher not active"))?;
+        let _ = ui.styled_line(
+            Tone::Fail,
+            format_args!("flash: baseline saved; watcher not active"),
+        )?;
         return Ok(false);
     }
 
     project::write_activation(&vault_root, request_ms)?;
-    let ready = wait_for_watcher(&vault_root, request_ms, ready_wait_ms());
+    let ready = wait_for_watcher(&vault_root, request_ms, ready_wait_ms(), &mut ui);
     let _ = project::clear_activation(&vault_root);
     let Some(status) = ready else {
         let started = WatcherStatus::read(&vault_root)
@@ -63,19 +71,26 @@ fn run_on() -> Result<bool> {
             .flatten()
             .filter(|status| watcher_started_after(status, request_ms));
         if started.is_some() {
-            let _ = output::line(format_args!(
-                "flash: baseline saved; watcher started, initial reconciliation not finished"
-            ))?;
+            let _ = ui.styled_line(
+                Tone::Warn,
+                format_args!(
+                    "flash: baseline saved; watcher started, initial reconciliation not finished"
+                ),
+            )?;
         } else {
-            let _ = output::line(format_args!("flash: baseline saved; watcher not active"))?;
+            let _ = ui.styled_line(
+                Tone::Fail,
+                format_args!("flash: baseline saved; watcher not active"),
+            )?;
         }
         return Ok(false);
     };
 
     if let Some(error) = &status.watch_error {
-        let _ = output::line(format_args!(
-            "flash: baseline saved; watcher is in scan-only mode: {error}"
-        ))?;
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!("flash: baseline saved; watcher is in scan-only mode: {error}"),
+        )?;
         return Ok(false);
     }
     if let Some(error) = status
@@ -85,21 +100,38 @@ fn run_on() -> Result<bool> {
         .or(status.tracked_files_error.as_deref())
         .or(status.status_error.as_deref())
     {
-        let _ = output::line(format_args!(
-            "flash: baseline saved; watcher not ready: {error}"
-        ))?;
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!("flash: baseline saved; watcher not ready: {error}"),
+        )?;
         return Ok(false);
     }
     if status.degraded || status.reconciling {
-        let _ = output::line(format_args!("flash: baseline saved; watcher not ready"))?;
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!("flash: baseline saved; watcher not ready"),
+        )?;
         return Ok(false);
     }
-    let _ = output::line(format_args!("flash: protecting {}", workspace.display()))?;
+    let _ = ui.styled_line(
+        Tone::Ok,
+        format_args!("flash: protecting {}", workspace.display()),
+    )?;
     Ok(true)
 }
 
-fn wait_for_watcher(vault_root: &Path, request_ms: u64, timeout_ms: u64) -> Option<WatcherStatus> {
-    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))?;
+fn wait_for_watcher(
+    vault_root: &Path,
+    request_ms: u64,
+    timeout_ms: u64,
+    ui: &mut Ui,
+) -> Option<WatcherStatus> {
+    let Some(deadline) = Instant::now().checked_add(Duration::from_millis(timeout_ms)) else {
+        let _ = ui.failed("Waiting for watcher");
+        return None;
+    };
+    let started = Instant::now();
+    let _ = ui.running("Waiting for watcher");
     loop {
         if let Ok(Some(status)) = WatcherStatus::read(vault_root)
             && watcher_started_after(&status, request_ms)
@@ -111,11 +143,14 @@ fn wait_for_watcher(vault_root: &Path, request_ms: u64, timeout_ms: u64) -> Opti
                 .last_reconcile_ms
                 .is_some_and(|completed| completed >= request_ms)
         {
+            let _ = ui.done("Waiting for watcher");
             return Some(status);
         }
         if Instant::now() >= deadline {
+            let _ = ui.failed("Waiting for watcher");
             return None;
         }
+        let _ = ui.progress("Waiting for watcher", started.elapsed());
         thread::sleep(Duration::from_millis(50));
     }
 }

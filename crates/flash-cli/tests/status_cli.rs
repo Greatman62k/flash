@@ -98,6 +98,10 @@ fn status_lists_skipped_timeline_files() {
     assert!(stdout.contains("last check age:"), "{stdout}");
     assert!(stdout.contains("skipped files: 1"), "{stdout}");
     assert!(stdout.contains("big.bin"), "{stdout}");
+    assert!(
+        !stdout.contains('\x1b'),
+        "piped output must stay plain: {stdout}"
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::output;
+use crate::output::{Tone, Ui};
 use crate::project;
 
 pub fn run() -> u8 {
@@ -15,6 +15,7 @@ pub fn run() -> u8 {
 }
 
 fn run_checkpoint() -> Result<()> {
+    let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = project::flash_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
@@ -25,12 +26,14 @@ fn run_checkpoint() -> Result<()> {
             workspace.display()
         )
     })?;
-    let id = checkpoint(
-        &vault,
-        &workspace,
-        SnapshotKind::Manual,
-        Some("manual".to_string()),
-    )?;
-    let _ = output::line(format_args!("flash: checkpoint {id}"))?;
+    let id = ui.step("Saving checkpoint", || {
+        Ok(checkpoint(
+            &vault,
+            &workspace,
+            SnapshotKind::Manual,
+            Some("manual".to_string()),
+        )?)
+    })?;
+    let _ = ui.styled_line(Tone::Ok, format_args!("flash: checkpoint {id}"))?;
     Ok(())
 }

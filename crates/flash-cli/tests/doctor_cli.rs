@@ -151,6 +151,15 @@ fn doctor_passes_when_protected_and_reports_watcher_degradation() {
         String::from_utf8_lossy(&healthy.stdout),
         String::from_utf8_lossy(&healthy.stderr)
     );
+    let stdout = String::from_utf8_lossy(&healthy.stdout);
+    assert!(
+        stdout.contains("flash: doctor found no problems"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains('\x1b'),
+        "piped output must stay plain: {stdout}"
+    );
 
     write_status(&vault_root, true);
     project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");

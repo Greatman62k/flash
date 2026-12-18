@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use flash_engine::{Vault, project_status};
 
-use crate::output::{Printer, error_line};
+use crate::output::{Tone, Ui};
 use crate::project;
 use crate::setup::{
     SetupPaths, doctor_machine, find_block, home_dir, is_executable_file, managed_block,
@@ -16,18 +16,25 @@ use std::path::{Path, PathBuf};
 pub fn run() -> u8 {
     match run_doctor() {
         Ok(problems) if problems.is_empty() => {
-            let mut printer = Printer::new();
-            match printer.line(format_args!("flash: doctor found no problems")) {
+            let mut ui = Ui::detect();
+            match ui.styled_line(Tone::Ok, format_args!("flash: doctor found no problems")) {
                 Ok(_) => 0,
                 Err(error) => {
-                    let _ = error_line(format_args!("flash: {error}"));
+                    let _ = ui.error_line(Tone::Fail, format_args!("flash: {error}"));
                     1
                 }
             }
         }
         Ok(problems) => {
+            let mut ui = Ui::detect();
+            if ui.is_interactive() {
+                let _ = ui.styled_line(
+                    Tone::Fail,
+                    format_args!("flash: doctor found {} problem(s)", problems.len()),
+                );
+            }
             for problem in problems {
-                match error_line(format_args!("problem: {problem}")) {
+                match ui.error_line(Tone::Fail, format_args!("problem: {problem}")) {
                     Ok(true) => {}
                     Ok(false) => return 0,
                     Err(_) => return 1,
@@ -36,7 +43,8 @@ pub fn run() -> u8 {
             1
         }
         Err(error) => {
-            let _ = error_line(format_args!("flash: {error}"));
+            let ui = Ui::detect();
+            let _ = ui.error_line(Tone::Fail, format_args!("flash: {error}"));
             1
         }
     }

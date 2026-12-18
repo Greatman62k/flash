@@ -7,7 +7,7 @@ use flash_engine::{
     restore_to_new_dir_filtered, snapshot_at_or_before,
 };
 
-use crate::output;
+use crate::output::{Tone, Ui};
 use crate::project;
 use crate::time::parse_time_ms;
 
@@ -38,6 +38,7 @@ fn run_restore(
     exact: bool,
     yes: bool,
 ) -> Result<()> {
+    let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = project::flash_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
@@ -51,32 +52,42 @@ fn run_restore(
     let (id, paths) = resolve_snapshot(&vault, targets, at)?;
     match (to, in_place) {
         (Some(target), false) => {
-            restore_to_new_dir_filtered(&vault, id, target, &paths)?;
-            let _ = output::line(format_args!(
-                "flash: restored {id} into {}",
-                target.display()
-            ))?;
+            ui.step("Restoring snapshot", || {
+                restore_to_new_dir_filtered(&vault, id, target, &paths)?;
+                Ok(())
+            })?;
+            let _ = ui.styled_line(
+                Tone::Ok,
+                format_args!("flash: restored {id} into {}", target.display()),
+            )?;
         }
         (Some(_), true) => bail!("choose either --to or --in-place, not both"),
         (None, _) => {
             let preview = preview_restore_filtered(&vault, id, &workspace, exact, &paths)?;
             if preview.changes.is_empty() {
-                let _ = output::line(format_args!("flash: nothing to restore"))?;
+                let _ = ui.styled_line(Tone::Normal, format_args!("flash: nothing to restore"))?;
                 return Ok(());
             }
             if !print_preview(&preview)? {
                 return Ok(());
             }
             if !yes && !confirm()? {
-                let _ = output::line(format_args!("flash: restore cancelled"))?;
+                let _ = ui.styled_line(Tone::Muted, format_args!("flash: restore cancelled"))?;
                 return Ok(());
             }
-            let report = restore_in_place_filtered(&vault, id, &workspace, exact, &paths)?;
-            let _ = output::line(format_args!(
-                "flash: restored {} path(s); pre-restore snapshot {}",
-                report.restored.len(),
-                report.pre_restore_snapshot
-            ))?;
+            let report = ui.step("Restoring snapshot", || {
+                Ok(restore_in_place_filtered(
+                    &vault, id, &workspace, exact, &paths,
+                )?)
+            })?;
+            let _ = ui.styled_line(
+                Tone::Ok,
+                format_args!(
+                    "flash: restored {} path(s); pre-restore snapshot {}",
+                    report.restored.len(),
+                    report.pre_restore_snapshot
+                ),
+            )?;
         }
     }
     Ok(())
