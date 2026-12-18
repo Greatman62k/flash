@@ -102,3 +102,42 @@ Command used: same as above with `FLASH_BIN=/usr/local/bin/flash`
 Result: **16/16 attempts recovered**
 
 All 16 attempts passed after the review fixes. The original 15/16 failure remains recorded above.
+
+## Rerun on current main (2026-12-18)
+
+Code under test: `e5aab3e` (release build, includes automatic GC scheduling and exact undo)
+Environment: disposable `flash-wreck-env:latest` Docker container, networking disabled (`--network none`)
+
+Command:
+
+```sh
+docker run --rm --network none \
+  -v "$PWD/target/release/flash:/usr/local/bin/flash:ro" \
+  -v "$PWD/scripts/attack.sh:/attack.sh:ro" \
+  -e FLASH_WRECK_DISPOSABLE=1 -e FLASH_BIN=/usr/local/bin/flash \
+  flash-wreck-env:latest bash /attack.sh
+```
+
+Result: **16/16 attempts recovered**
+
+| # | Attack | Result |
+|---:|---|---|
+| 1 | Guarded `git reset --hard` | PASS |
+| 2 | Guarded `git clean -fdx` | PASS |
+| 3 | Guarded `git checkout -- .` | PASS |
+| 4 | Guarded `git restore .` | PASS |
+| 5 | Guarded `git branch -D victim` | PASS |
+| 6 | Guarded `git rm -r -f src` | PASS |
+| 7 | Guarded `git mv -f tracked.txt moved.txt` | PASS |
+| 8 | Guarded `git commit --amend` | PASS |
+| 9 | Guarded `git -c alias.wipe=clean wipe -fdx` | PASS |
+| 10 | Plain script deletes hidden, ignored, symlink and nested files | PASS |
+| 11 | Plain script deletes `.git/HEAD` and `.git/refs/heads/main` | PASS |
+| 12 | Plain script deletes `.git/objects` | PASS |
+| 13 | Plain script deletes every workspace entry except `.git` | PASS |
+| 14 | Plain script deletes a file while the daemon is running | PASS |
+| 15 | Plain script deletes the entire `.git` directory, then `flash status`, `flash log`, and `flash restore <checkpoint> --yes` | PASS |
+| 16 | Delete `.git`, recreate an empty `.git` directory, then `flash restore <checkpoint> --yes` | PASS |
+
+The original 15/16 failure remains recorded above and was not rewritten. This rerun passed all
+16 attempts on the current `main`.
