@@ -28,7 +28,7 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     if !bin_dir.join("git").exists() || !env_path.is_file() {
         bail!("Flash is not set up; run `flash setup` first");
     }
-    let path_env = child_path(&bin_dir)?;
+    let path_env = child_path(&flash_home.join("run-bin"), &bin_dir)?;
     let mut child = Command::new(program);
     child
         .args(&command[1..])
@@ -64,12 +64,18 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     }
 }
 
-fn child_path(bin_dir: &Path) -> Result<OsString> {
+fn child_path(run_bin: &Path, bin_dir: &Path) -> Result<OsString> {
+    let run_canonical = fs::canonicalize(run_bin).ok();
     let bin_canonical = fs::canonicalize(bin_dir).ok();
     let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = vec![bin_dir.to_path_buf()];
+    let mut dirs: Vec<PathBuf> = vec![run_bin.to_path_buf(), bin_dir.to_path_buf()];
     for dir in std::env::split_paths(&current) {
-        if dir.as_os_str().is_empty() || dir == bin_dir {
+        if dir.as_os_str().is_empty() || dir == run_bin || dir == bin_dir {
+            continue;
+        }
+        if let Some(canonical) = &run_canonical
+            && fs::canonicalize(&dir).ok().as_ref() == Some(canonical)
+        {
             continue;
         }
         if let Some(canonical) = &bin_canonical

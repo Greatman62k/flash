@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use flash_cli::project::{self, vault_path};
 use flash_cli::setup::{SetupPaths, setup_machine, shell_files_for};
+use flash_engine::Vault;
 use tempfile::tempdir;
 
 fn find_git() -> PathBuf {
@@ -156,4 +158,159 @@ fn run_requires_setup() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("flash setup"), "{stderr}");
+}
+
+fn flash_run_in(
+    workdir: &Path,
+    home: &Path,
+    flash_home: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(workdir)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("FLASH_HOME", flash_home)
+        .arg("run")
+        .arg("--")
+        .args(args)
+        .output()
+        .expect("run flash run")
+}
+
+#[test]
+fn run_exposes_rm_and_mv_shims() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, _work) = setup_for(&temp);
+    for tool in ["rm", "mv"] {
+        let shim = flash_home.join("run-bin").join(tool);
+        assert!(
+            fs::symlink_metadata(&shim)
+                .expect("shim metadata")
+                .file_type()
+                .is_symlink(),
+            "{} must be a symlink",
+            shim.display()
+        );
+        assert_eq!(
+            fs::canonicalize(&shim).expect("canonical shim"),
+            fs::canonicalize(env!("CARGO_BIN_EXE_flash")).expect("canonical flash")
+        );
+    }
+    let output = flash_run(
+        &home,
+        &flash_home,
+        &["sh", "-c", "command -v rm; command -v mv"],
+    );
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(
+        lines[0],
+        flash_home.join("run-bin/rm").display().to_string()
+    );
+    assert_eq!(
+        lines[1],
+        flash_home.join("run-bin/mv").display().to_string()
+    );
+}
+
+fn enrolled_workspace(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let (home, flash_home, _work) = setup_for(temp);
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    Vault::create(&vault_root).expect("create vault");
+    project::write_workspace(&vault_root, &workspace).expect("write workspace");
+    (home, flash_home, workspace)
+}
+
+#[test]
+fn run_shim_checkpoints_rm_and_mv_for_undo() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let file = workspace.join("keep.txt");
+    fs::write(&file, b"keep").expect("write file");
+    let rm = flash_run_in(&workspace, &home, &flash_home, &["rm", "keep.txt"]);
+    assert!(
+        rm.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    assert!(!file.exists());
+    let undo = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &flash_home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run undo");
+    assert!(
+        undo.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&undo.stdout),
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(fs::read(&file).expect("read restored"), b"keep");
+
+    fs::write(&file, b"move me").expect("write file");
+    let mv = flash_run_in(
+        &workspace,
+        &home,
+        &flash_home,
+        &["mv", "keep.txt", "moved.txt"],
+    );
+    assert!(
+        mv.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&mv.stderr)
+    );
+    assert!(!file.exists());
+    assert!(workspace.join("moved.txt").exists());
+    let undo = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &flash_home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run undo");
+    assert!(undo.status.success());
+    assert_eq!(fs::read(&file).expect("read restored"), b"move me");
+    assert!(!workspace.join("moved.txt").exists());
+}
+
+#[test]
+fn run_shim_passes_through_outside_a_protected_workspace() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, work) = setup_for(&temp);
+    fs::create_dir_all(&work).expect("create work");
+    let file = work.join("outside.txt");
+    fs::write(&file, b"outside").expect("write file");
+    let output = flash_run_in(&work, &home, &flash_home, &["rm", "outside.txt"]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!file.exists());
+    assert!(!flash_home.join("projects").exists());
+}
+
+#[test]
+fn run_shim_blocks_when_the_checkpoint_fails() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let file = workspace.join("keep.txt");
+    fs::write(&file, b"keep").expect("write file");
+    let fifo = workspace.join("pipe");
+    let status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+    let output = flash_run_in(&workspace, &home, &flash_home, &["rm", "keep.txt"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("BLOCKED"), "{stderr}");
+    assert!(file.exists(), "rm must not run after a failed checkpoint");
 }

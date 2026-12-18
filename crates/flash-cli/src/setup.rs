@@ -121,7 +121,8 @@ pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
 pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
     setup_wrapper(paths)?;
     setup_env(paths)?;
-    setup_shell_hooks(paths)
+    setup_shell_hooks(paths)?;
+    setup_run_shims(paths)
 }
 
 fn ensure_layout(paths: &SetupPaths) -> Result<PathBuf> {
@@ -138,6 +139,17 @@ pub(crate) fn setup_wrapper(paths: &SetupPaths) -> Result<()> {
     let real_git_file = paths.flash_home.join("real-git");
     write_private(&real_git_file, &path_bytes(&paths.real_git)?)?;
     install_wrapper(&bin_dir.join("git"), &paths.current_exe)
+}
+
+/// Install the `rm` and `mv` shims used only by `flash run`.
+pub(crate) fn setup_run_shims(paths: &SetupPaths) -> Result<()> {
+    let run_bin = paths.flash_home.join("run-bin");
+    platform::create_private_dir_all(&run_bin)
+        .with_context(|| format!("create {}", run_bin.display()))?;
+    for tool in ["rm", "mv"] {
+        install_wrapper(&run_bin.join(tool), &paths.current_exe)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn setup_env(paths: &SetupPaths) -> Result<()> {
@@ -217,8 +229,8 @@ pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u
     out.extend_from_slice(b"_flash_bin=");
     out.extend_from_slice(&shell_quote(bin_dir)?);
     out.push(b'\n');
-    out.extend_from_slice(b"case \":${PATH:-}:\" in\n");
-    out.extend_from_slice(b"  *\":${_flash_bin}:\"*) ;;\n");
+    out.extend_from_slice(b"case \"${PATH:-}\" in\n");
+    out.extend_from_slice(b"  \"${_flash_bin}\"|\"${_flash_bin}:\"*) ;;\n");
     out.extend_from_slice(b"  *) export PATH=\"${_flash_bin}${PATH:+:${PATH}}\" ;;\n");
     out.extend_from_slice(b"esac\n");
     out.extend_from_slice(b"unset _flash_bin\n");

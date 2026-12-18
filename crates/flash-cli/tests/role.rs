@@ -10,6 +10,9 @@ fn recognizes_git_by_file_stem() {
     assert_eq!(role_from_argv0(OsStr::new("/usr/bin/git")), Role::Guard);
     assert_eq!(role_from_argv0(OsStr::new("flash")), Role::Cli);
     assert_eq!(role_from_argv0(OsStr::new("/usr/bin/flash")), Role::Cli);
+    assert_eq!(role_from_argv0(OsStr::new("rm")), Role::ShellShim);
+    assert_eq!(role_from_argv0(OsStr::new("/run-bin/rm")), Role::ShellShim);
+    assert_eq!(role_from_argv0(OsStr::new("mv")), Role::ShellShim);
 }
 
 #[cfg(unix)]

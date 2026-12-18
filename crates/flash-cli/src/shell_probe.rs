@@ -349,7 +349,7 @@ mod tests {
         };
         let wrapper = paths.flash_home.join("bin");
         let probed = probe_path(&paths, Some(wrapper.as_os_str()));
-        assert!(!std::env::split_paths(&probed).next().is_none());
+        assert!(std::env::split_paths(&probed).next().is_some());
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod project;
 pub mod service;
 pub mod setup;
 mod shell_probe;
+mod shim;
 pub mod time;
 
 /// The role the current process was launched as.
@@ -22,6 +23,8 @@ pub enum Role {
     Cli,
     /// The process was invoked through a `git` name, so it must guard Git.
     Guard,
+    /// The process was invoked through a Flash `rm`/`mv` run shim.
+    ShellShim,
 }
 
 /// Select the role from `argv[0]`.
@@ -29,8 +32,11 @@ pub enum Role {
 /// The comparison uses the file stem as an `OsStr` so non-UTF-8 paths never
 /// need to be converted to text.
 pub fn role_from_argv0(argv0: &OsStr) -> Role {
-    if Path::new(argv0).file_stem() == Some(OsStr::new("git")) {
+    let stem = Path::new(argv0).file_stem();
+    if stem == Some(OsStr::new("git")) {
         Role::Guard
+    } else if stem == Some(OsStr::new("rm")) || stem == Some(OsStr::new("mv")) {
+        Role::ShellShim
     } else {
         Role::Cli
     }
@@ -51,6 +57,7 @@ pub fn run(mut args: Vec<OsString>) -> u8 {
 
     match role_from_argv0(argv0) {
         Role::Guard => guard::run(args),
+        Role::ShellShim => shim::run(args),
         Role::Cli => commands::run(args),
     }
 }

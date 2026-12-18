@@ -54,6 +54,9 @@ fn run_setup() -> Result<()> {
     ui.step("Updating shell hooks", || {
         crate::setup::setup_shell_hooks(&paths)
     })?;
+    ui.step("Installing run shims", || {
+        crate::setup::setup_run_shims(&paths)
+    })?;
     ui.long_step("Installing background service", || {
         crate::service::install(&paths.flash_home, &paths.current_exe).map_err(|error| {
             error.context(

@@ -443,6 +443,21 @@ fn env_file_does_not_stack_path_and_handles_glob_paths() {
     let path = String::from_utf8_lossy(&output.stdout);
     assert_eq!(path.matches(&bin_text).count(), 1, "{path}");
 
+    let reordered = format!(
+        "PATH=\"/usr/bin:{}:/bin\"; . '{}'; printf '%s' \"$PATH\"",
+        bin.display(),
+        env_path.display()
+    );
+    let output = Command::new("sh")
+        .args(["-c", &reordered])
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run sh");
+    assert!(output.status.success());
+    let path = String::from_utf8_lossy(&output.stdout);
+    assert!(path.starts_with(&bin_text), "{path}");
+    assert_eq!(path.matches(&bin_text).count(), 2, "{path}");
+
     let login = Command::new("bash")
         .args(["-lc", "printf '%s' \"$PATH\""])
         .env_clear()
