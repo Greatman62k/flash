@@ -177,6 +177,17 @@ fn ignored_activity_during_a_save_does_not_trigger_another_full_scan() {
 }
 
 #[test]
+fn a_root_directory_event_schedules_a_full_save() {
+    let fx = fixture();
+    let mut state = primed(&fx);
+    // kqueue reports a change inside the root on the root path itself, whose
+    // relative path is empty.
+    deliver(&mut state, modify_event(fx.workspace.clone()));
+    assert!(state.force_full_save);
+    assert!(state.pending, "a root directory event left no pending save");
+}
+
+#[test]
 fn ignored_activity_keeps_the_status_honest_until_it_is_seen() {
     let fx = fixture();
     let mut state = primed(&fx);

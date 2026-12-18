@@ -504,6 +504,9 @@ impl LoopState {
                     }
                 }
                 if paths.is_empty() {
+                    if self.force_full_save {
+                        self.mark_pending();
+                    }
                     return true;
                 }
                 self.remember_paths(paths);
