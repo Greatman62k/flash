@@ -69,7 +69,7 @@ fn fixture() -> Fixture {
 fn state(fx: &Fixture) -> LoopState {
     let (tx, _rx) = mpsc::sync_channel(16);
     let mut context = context(fx, tx);
-    context.watcher = notify::recommended_watcher(|_result| {}).ok();
+    context.watcher = Some(super::set::WatchSet::inert());
     context.scan_only = false;
     context.watch_error = None;
     LoopState::new(context)

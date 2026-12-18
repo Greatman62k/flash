@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::{Config, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event, EventKindMask};
 
 use crate::checkpoint::{build_tree_report, commit_snapshot};
 use crate::error::{Error, Result};
@@ -27,11 +27,13 @@ mod incremental_tests;
 mod node;
 #[cfg(test)]
 mod reconcile_tests;
+mod set;
 mod status;
 mod targets;
 #[cfg(test)]
 mod tree_save_tests;
 pub use config::WatchConfig;
+use set::WatchSet;
 pub use status::WatcherStatus;
 
 const EVENT_QUEUE_CAPACITY: usize = 256;
@@ -74,7 +76,7 @@ struct WatcherContext {
     overflow: Arc<AtomicBool>,
     control: Arc<Control>,
     event_seq: Arc<AtomicU64>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<WatchSet>,
     scan_only: bool,
     watch_error: Option<String>,
 }
@@ -221,48 +223,10 @@ fn create_watcher(
     overflow: Arc<AtomicBool>,
     event_seq: Arc<AtomicU64>,
     filter_config: Arc<Mutex<WatchConfig>>,
-) -> (Option<RecommendedWatcher>, Option<String>) {
-    let config = watcher_config();
-    let filter_workspace = workspace.to_path_buf();
-    let mut watcher = match RecommendedWatcher::new(
-        move |event: notify::Result<Event>| {
-            let deliver = match &event {
-                Ok(event) => {
-                    event.need_rescan()
-                        || event.paths.is_empty()
-                        || match filter_config.lock() {
-                            Ok(config) => event.paths.iter().any(|path| {
-                                events::path_should_react(path, &filter_workspace, &config)
-                            }),
-                            Err(_) => true,
-                        }
-                }
-                Err(_) => true,
-            };
-            if !deliver {
-                return;
-            }
-            match sender.try_send(Message::Event(event)) {
-                // The counter counts events that reached the queue, so the loop can
-                // tell whether any are still waiting. A dropped event never will
-                // be, and is announced by the overflow flag instead.
-                Ok(()) => {
-                    event_seq.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(TrySendError::Full(_)) => {
-                    overflow.store(true, Ordering::Relaxed);
-                }
-                Err(TrySendError::Disconnected(_)) => {}
-            }
-        },
-        config,
-    ) {
-        Ok(watcher) => watcher,
-        Err(error) => return (None, Some(error.to_string())),
-    };
-    match watcher.watch(workspace, RecursiveMode::Recursive) {
-        Ok(()) => (Some(watcher), None),
-        Err(error) => (None, Some(error.to_string())),
+) -> (Option<WatchSet>, Option<String>) {
+    match WatchSet::start(workspace, sender, overflow, event_seq, filter_config) {
+        Ok(watcher) => (Some(watcher), None),
+        Err(error) => (None, Some(error)),
     }
 }
 
@@ -280,7 +244,7 @@ struct LoopState {
     /// Event messages the loop has handled. Compared with `event_seq`, it
     /// shows whether events are still waiting in the queue.
     seen_seq: u64,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<WatchSet>,
     scan_only: bool,
     watch_error: Option<String>,
     tracked_files_error: Option<String>,
@@ -512,6 +476,9 @@ impl LoopState {
         match message {
             Message::Event(Ok(event)) => {
                 self.seen_seq = self.seen_seq.saturating_add(1);
+                if let Some(watcher) = self.watcher.as_mut() {
+                    watcher.on_event(&event);
+                }
                 if event.need_rescan() || event.paths.is_empty() {
                     self.force_full_save = true;
                     self.mark_pending();
@@ -567,6 +534,9 @@ impl LoopState {
                         self.config.tracked_files = files;
                         if let Ok(mut shared) = self.filter_config.lock() {
                             shared.tracked_files = self.config.tracked_files.clone();
+                        }
+                        if let Some(watcher) = self.watcher.as_mut() {
+                            watcher.refresh_tracked();
                         }
                         self.tracked_files_error = None;
                     }
@@ -1175,13 +1145,7 @@ mod tests {
     }
 
     /// Start a bare watcher on `workspace` and hand back its event counter.
-    fn bare_watcher(
-        workspace: &Path,
-    ) -> (
-        Option<RecommendedWatcher>,
-        Arc<AtomicU64>,
-        Receiver<Message>,
-    ) {
+    fn bare_watcher(workspace: &Path) -> (Option<WatchSet>, Arc<AtomicU64>, Receiver<Message>) {
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let event_seq = Arc::new(AtomicU64::new(0));
         let (watcher, error) = create_watcher(

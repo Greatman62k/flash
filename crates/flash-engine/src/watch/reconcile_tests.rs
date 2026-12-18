@@ -235,7 +235,7 @@ fn stopping_the_loop_writes_the_verified_record_it_was_holding() {
     // A live watcher reports the loop's own reads (opening the workspace root
     // among them), which force full saves. One that watches nothing keeps
     // coverage intact and leaves the single event below as the only trigger.
-    context.watcher = notify::recommended_watcher(|_result| {}).ok();
+    context.watcher = Some(super::set::WatchSet::inert());
     context.scan_only = false;
     context.watch_error = None;
     // Registering the first watch already queued an event for the root.
