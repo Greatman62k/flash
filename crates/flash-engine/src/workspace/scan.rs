@@ -1020,12 +1020,13 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().join("workspace");
-        fs::create_dir_all(root.join("node_modules/.cache")).expect("create ignored dirs");
+        fs::create_dir_all(root.join("node_modules")).expect("create ignored dirs");
         fs::create_dir_all(root.join("src")).expect("create src");
-        let fifo = root.join("node_modules/.cache/worker.pipe");
+        // Short names keep the socket path under macOS's 104-byte limit.
+        let fifo = root.join("node_modules/p");
         let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
         assert!(status.success(), "mkfifo failed: {status}");
-        let socket = root.join("node_modules/.cache/language-server.sock");
+        let socket = root.join("node_modules/s");
         let listener = UnixListener::bind(&socket).expect("create socket");
         drop(listener);
 
@@ -1034,22 +1035,24 @@ mod tests {
         assert!(
             report
                 .skipped_files
-                .contains(&PathBuf::from("node_modules/.cache/worker.pipe"))
+                .contains(&PathBuf::from("node_modules/p"))
         );
         assert!(
             report
                 .skipped_files
-                .contains(&PathBuf::from("node_modules/.cache/language-server.sock"))
+                .contains(&PathBuf::from("node_modules/s"))
         );
         assert!(
             !report
                 .entries
                 .iter()
-                .any(|entry| entry.relative_path() == Path::new("node_modules/.cache/worker.pipe"))
+                .any(|entry| entry.relative_path() == Path::new("node_modules/p"))
         );
         assert!(
-            !report.entries.iter().any(|entry| entry.relative_path()
-                == Path::new("node_modules/.cache/language-server.sock"))
+            !report
+                .entries
+                .iter()
+                .any(|entry| entry.relative_path() == Path::new("node_modules/s"))
         );
     }
 

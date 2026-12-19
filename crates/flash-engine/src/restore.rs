@@ -1239,17 +1239,18 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("temp dir");
         let workspace = temp.path().join("workspace");
-        let ignored = workspace.join("node_modules/.cache");
+        let ignored = workspace.join("node_modules");
         std::fs::create_dir_all(&ignored).expect("create ignored directory");
         std::fs::write(ignored.join("managed.txt"), b"before").expect("write managed");
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let snapshot =
             checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
 
-        let fifo = ignored.join("worker.pipe");
+        // Short names keep the socket path under macOS's 104-byte limit.
+        let fifo = ignored.join("p");
         let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
         assert!(status.success(), "mkfifo failed: {status}");
-        let socket = ignored.join("language-server.sock");
+        let socket = ignored.join("s");
         let listener = UnixListener::bind(&socket).expect("create socket");
         drop(listener);
 
@@ -1282,13 +1283,13 @@ mod tests {
             !report
                 .removed
                 .iter()
-                .any(|path| path == Path::new("node_modules/.cache/worker.pipe"))
+                .any(|path| path == Path::new("node_modules/p"))
         );
         assert!(
             !report
                 .removed
                 .iter()
-                .any(|path| path == Path::new("node_modules/.cache/language-server.sock"))
+                .any(|path| path == Path::new("node_modules/s"))
         );
     }
 
