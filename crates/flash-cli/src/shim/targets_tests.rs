@@ -220,8 +220,9 @@ fn non_utf8_dash_filename_after_separator_is_treated_as_a_path() {
     let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
+    // No file is created: macOS refuses non-UTF-8 file names, and resolving
+    // an operand does not require it to exist.
     let filename = OsString::from_vec(vec![b'-', 0xff]);
-    fs::write(outside.join(&filename), b"outside dash file").expect("write file");
 
     let targets = target_paths("rm", &outside, &[OsString::from("--"), filename]);
     assert!(!targets_affect_workspace(&targets, &workspace));
