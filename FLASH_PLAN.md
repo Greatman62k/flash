@@ -74,6 +74,7 @@ Why someone picks it over other tools:
 | `flash restore <id or --at time> [paths] [--to DIR]` | Recover any earlier state |
 | `flash allow-once` | Let the next blocked command run (interactive terminal only) |
 | `flash doctor` | Diagnose wrapper, shell coverage, service, home registration, watch limits, disk, project protection |
+| `flash uninstall [--purge] [--system] [--system-home]` | Stop protection and remove the installed integration; `--purge` deletes snapshots after confirmation |
 
 The first Git command in a new repository starts protection, unless the root is `$HOME` or `/`,
 or disk space is too low.

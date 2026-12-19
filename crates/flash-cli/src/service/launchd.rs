@@ -61,6 +61,28 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn installed_path() -> Result<Option<PathBuf>> {
+    let path = plist_path()?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// Unload the launchd agent, then remove its plist.
+pub fn uninstall() -> Result<Option<PathBuf>> {
+    let Some(path) = installed_path()? else {
+        return Ok(None);
+    };
+    let _ = Command::new("launchctl")
+        .args(["unload", "-w"])
+        .arg(&path)
+        .output();
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    Ok(Some(path))
+}
+
 pub fn check(flash_home: &Path) -> Result<()> {
     let path = plist_path()?;
     if !path.is_file() {

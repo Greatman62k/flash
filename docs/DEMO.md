@@ -65,6 +65,10 @@ It demonstrates:
     `flash run -- sh -c 'command -v git'` resolves the Flash wrapper.
 17. `flash run -- rm` and `flash run -- mv` shims checkpoint before removing or
     overwriting a file, and `flash undo` restores it.
+18. `flash uninstall` removes the wrapper, env file, run shims, shell hooks and
+    registration while keeping snapshots and unrelated files; `flash uninstall
+    --purge --yes` removes Flash's data but not an unrelated file; `flash setup`
+    works again afterwards.
 
 `flash undo` also prints the command it is reversing, with its UTC time and age,
 before it restores (checked by the undo tests rather than by this script).

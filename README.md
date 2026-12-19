@@ -131,8 +131,28 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash allow-once` | Let one blocked command run without a checkpoint (a person must confirm at the terminal) |
 | `flash doctor` | Diagnose wrapper, shell probes, service, home registration, disk and project protection (`--json` available) |
 | `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
+| `flash uninstall` | Stop and remove the service, wrapper, shell hooks, run shims and home registration; snapshots stay in the Flash home |
+| `flash uninstall --purge` | Also delete all Flash snapshots and history (asks first; `--yes` for scripts) |
+| `flash uninstall --system` | Remove only the `/usr/local/bin/git` wrapper installed by `setup --system` (run with sudo) |
+| `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo) |
 
 `flash off` and `flash allow-once` read the answer from `/dev/tty` and refuse when there is no terminal. Each is appended to `events.log` in the Flash home before it takes effect, together with `flash on`, a vault created by a guarded command (`auto-enroll`), the use of an allow-once approval, and every `FLASH_HOME` the guard ignored. While protection is off, every guarded command prints `protection is OFF`. The background service raises a desktop notification (`notify-send` on Linux, `osascript` on macOS) when a project's `DISABLED` or `ALLOW_ONCE` marker appears, a vault is deleted, the Git wrapper or `real-git` goes missing, the home registration is missing or points elsewhere, or a redirected `FLASH_HOME` is ignored. A successful guarded Git command also warns on stderr when the daemon heartbeat is stale: that command was checkpointed, but ordinary filesystem changes are not being captured. Flash also keeps a record of each enrolled project outside its vault (`enrolled/<project-id>` in the Flash home). If a project is on record but its vault has vanished, a guarded command is **blocked** with a message naming the vault path instead of quietly starting a new vault with the earlier history gone; `flash on` creates the new vault and says the history was lost. A project Flash has never seen is still enrolled by its first guarded command, and a project enrolled by an older version gets its record on its next guarded command. `rm` and `mv` under `flash run` also consult the durable records and fail closed for affected targets when a recorded vault has vanished. A same-user process can still fake a terminal or edit those files, so this is friction and a tripwire, not a lock.
+
+## Uninstall
+
+`flash uninstall` stops and removes the background service, shell hooks, Git wrapper, run shims,
+`env.sh`, `real-git` and the home registration. Snapshots and history stay in the Flash home so you
+can still recover them; project files are not modified. Open a new shell afterwards to drop the old
+`PATH` entry.
+
+`flash uninstall --purge` also deletes Flash's own data (vaults, enrolment records and the events log)
+from the Flash home. It asks at the terminal first; pass `--yes` for a non-interactive script.
+Unrelated files in that directory are left alone, and the directory itself is removed only when it is
+empty. Purge refuses while a `flash daemon` is still running; stop it first.
+
+`sudo flash uninstall --system` removes `/usr/local/bin/git` when it is a Flash wrapper, and
+`sudo flash uninstall --system-home` removes the `/etc/flash/HOME` pin. Both refuse to remove a
+symlink or pointer that does not name this Flash home. `flash setup` can be run again afterwards.
 
 ## Containers and supervised daemons
 

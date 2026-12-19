@@ -22,6 +22,7 @@ mod shell_probe;
 mod shim;
 pub mod time;
 pub mod trust;
+pub mod uninstall;
 
 /// The role the current process was launched as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -801,9 +801,42 @@ printf 'replacement\n' > "$TMP/mv-source.txt"
 [ "$(cat "$REPO11/nested/target.txt")" = "original" ] ||
   fail "undo did not restore the file overwritten under flash run"
 
+# ---------------------------------------------------------------------------
+# Uninstall stops the daemon and removes the integration; --purge removes data.
+# ---------------------------------------------------------------------------
+say "uninstall stops the daemon and removes the integration; --purge removes Flash data"
+kill "$DAEMON_PID" 2>/dev/null || true
+wait "$DAEMON_PID" 2>/dev/null || true
+DAEMON_PID=""
+printf 'user file\n' > "$FLASH_HOME_DIR/keep-user-file"
+uninstall_out=$("$FLASH_BIN" uninstall 2>&1) || fail "flash uninstall failed: $uninstall_out"
+printf '%s\n' "$uninstall_out"
+json_has "$uninstall_out" "uninstalled" || fail "uninstall did not report completion"
+json_has "$uninstall_out" "snapshots kept" || fail "uninstall did not say snapshots were kept"
+[ ! -e "$FLASH_HOME_DIR/bin/git" ] || fail "uninstall left the Git wrapper"
+[ ! -e "$FLASH_HOME_DIR/env.sh" ] || fail "uninstall left env.sh"
+[ ! -e "$FLASH_HOME_DIR/run-bin/rm" ] || fail "uninstall left the run shims"
+[ ! -e "$FLASH_HOME_DIR/real-git" ] || fail "uninstall left real-git"
+[ ! -e "$TRUST_DIR/HOME" ] && [ ! -e "$TRUST_DIR/SETUP" ] ||
+  fail "uninstall left the home registration"
+if grep -q '# >>> flash >>>' "$DEMO_HOME/.bashrc" "$DEMO_HOME/.zshrc" "$DEMO_HOME/.zshenv" "$DEMO_HOME/.zprofile" "$DEMO_HOME/.profile" 2>/dev/null; then
+  fail "uninstall left a shell hook"
+fi
+[ -d "$FLASH_HOME_DIR/projects" ] || fail "default uninstall removed snapshots"
+
+purge_out=$("$FLASH_BIN" uninstall --purge --yes 2>&1) || fail "flash uninstall --purge failed: $purge_out"
+printf '%s\n' "$purge_out"
+json_has "$purge_out" "uninstalled and purged" || fail "purge did not report completion"
+[ ! -e "$FLASH_HOME_DIR/projects" ] || fail "purge left the vaults"
+[ ! -e "$FLASH_HOME_DIR/enrolled" ] || fail "purge left enrolment records"
+[ ! -e "$FLASH_HOME_DIR/events.log" ] || fail "purge left events.log"
+[ -f "$FLASH_HOME_DIR/keep-user-file" ] || fail "purge removed an unrelated user file"
+"$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup failed after uninstall"
+[ -L "$FLASH_HOME_DIR/bin/git" ] || fail "setup after uninstall did not recreate the wrapper"
+
 echo
 if [ -n "$SKIPPED" ]; then
   echo "demo passed, skipping:$SKIPPED"
 else
-  echo "demo passed: real setup and shell environment, daemon notifications, guarded Git undo, earlier-command hints, status and exit codes, block messages, allow-once, off/on stale-undo refusal, vanished vaults, plain-script restore, special files, partial-restore recovery, guard hardening, linked worktrees, doctor checks and flash run shims all worked"
+  echo "demo passed: real setup and shell environment, daemon notifications, guarded Git undo, earlier-command hints, status and exit codes, block messages, allow-once, off/on stale-undo refusal, vanished vaults, plain-script restore, special files, partial-restore recovery, guard hardening, linked worktrees, doctor checks, flash run shims and uninstall all worked"
 fi

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use std::path::Path;
 
 use crate::output::{Tone, Ui};
 use crate::project;
@@ -24,7 +23,7 @@ pub fn run(system: bool, no_service: bool, system_home: bool) -> u8 {
 fn run_system_setup() -> Result<()> {
     let mut ui = Ui::detect();
     let current_exe = std::env::current_exe().context("find current executable")?;
-    let path = crate::setup::install_system_wrapper(Path::new("/usr/local/bin"), &current_exe)?;
+    let path = crate::setup::install_system_wrapper(&crate::setup::system_bin_dir(), &current_exe)?;
     let _ = ui.styled_line(
         Tone::Ok,
         format_args!("flash: system Git wrapper installed at {}", path.display()),

@@ -30,6 +30,41 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     }
 }
 
+/// Path of the installed platform service file, if it exists.
+pub fn installed_path() -> Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        systemd::installed_path()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        launchd::installed_path()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(None)
+    }
+}
+
+/// Stop and remove the platform service file, if present.
+pub fn uninstall(flash_home: &Path) -> Result<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = flash_home;
+        systemd::uninstall()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = flash_home;
+        launchd::uninstall()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = flash_home;
+        Ok(None)
+    }
+}
+
 /// Check that the platform service is installed and active (or a daemon is heartbeating).
 pub fn check(flash_home: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]

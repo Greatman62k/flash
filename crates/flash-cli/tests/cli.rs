@@ -99,3 +99,26 @@ fn agent_instructions_print_markdown_without_ansi() {
         "piped output must stay plain: {stdout}"
     );
 }
+
+#[test]
+fn uninstall_command_exposes_flags_and_rejects_system_with_purge() {
+    let help = flash()
+        .args(["uninstall", "--help"])
+        .output()
+        .expect("run flash uninstall --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for flag in ["--system", "--system-home", "--purge", "--yes"] {
+        assert!(stdout.contains(flag), "{stdout}");
+    }
+    let invalid = flash()
+        .args(["uninstall", "--system", "--purge"])
+        .output()
+        .expect("run invalid flash uninstall");
+    assert_eq!(invalid.status.code(), Some(2));
+    let yes_without_purge = flash()
+        .args(["uninstall", "--yes"])
+        .output()
+        .expect("run invalid flash uninstall");
+    assert_eq!(yes_without_purge.status.code(), Some(2));
+}

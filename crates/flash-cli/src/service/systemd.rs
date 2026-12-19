@@ -26,6 +26,28 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn installed_path() -> Result<Option<PathBuf>> {
+    let path = unit_path()?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+/// Stop and disable the user unit, then remove its file. A container without a
+/// running user manager can still remove the unit file; the daemon lock check
+/// in `uninstall` decides whether a purge is safe.
+pub fn uninstall() -> Result<Option<PathBuf>> {
+    let Some(path) = installed_path()? else {
+        return Ok(None);
+    };
+    let _ = systemctl_output(&["disable", "--now", "flash.service"]);
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    let _ = systemctl_output(&["daemon-reload"]);
+    Ok(Some(path))
+}
+
 pub fn check(flash_home: &Path) -> Result<()> {
     let path = unit_path()?;
     if !path.is_file() {

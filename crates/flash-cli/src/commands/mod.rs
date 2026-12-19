@@ -21,6 +21,7 @@ pub mod status;
 mod status_headline;
 pub mod undo;
 mod undo_snapshot;
+pub mod uninstall;
 
 /// Instant undo for your whole workspace.
 #[derive(Debug, Parser)]
@@ -136,6 +137,22 @@ pub enum Command {
 
     /// Print Markdown instructions to paste into AGENTS.md or CLAUDE.md.
     AgentInstructions,
+
+    /// Stop protection and remove the wrapper, shell hooks, run shims, home registration and service.
+    Uninstall {
+        /// Remove only the system-wide /usr/local/bin/git wrapper (run with sudo).
+        #[arg(long, conflicts_with_all = ["system_home", "purge"])]
+        system: bool,
+        /// Also remove the system Flash home pin in /etc/flash/HOME (run with sudo).
+        #[arg(long, conflicts_with = "system")]
+        system_home: bool,
+        /// Also delete all Flash snapshots and history from the Flash home.
+        #[arg(long, conflicts_with = "system")]
+        purge: bool,
+        /// Confirm --purge without prompting.
+        #[arg(long, requires = "purge")]
+        yes: bool,
+    },
 }
 
 /// Parse and execute the CLI, returning a process exit code.
@@ -186,5 +203,11 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Daemon => daemon::run(),
         Command::AllowOnce => allow_once::run(),
         Command::AgentInstructions => agent_instructions::run(),
+        Command::Uninstall {
+            system,
+            system_home,
+            purge,
+            yes,
+        } => uninstall::run(system, system_home, purge, yes),
     }
 }

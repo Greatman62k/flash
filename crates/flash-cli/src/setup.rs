@@ -360,7 +360,7 @@ pub(crate) fn find_block(bytes: &[u8]) -> Result<Option<(usize, usize)>> {
     match (starts.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
         ([start], [end]) if end >= start => Ok(Some((*start, end + MARKER_END.len()))),
-        _ => bail!("managed Flash block is malformed; remove it and run `flash setup`"),
+        _ => bail!("managed Flash block is malformed; remove the block manually"),
     }
 }
 
@@ -373,6 +373,15 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(index, window)| (window == needle).then_some(index))
         .collect()
+}
+
+/// Directory used by the opt-in system-wide Git wrapper.
+pub fn system_bin_dir() -> PathBuf {
+    #[cfg(feature = "test-seams")]
+    if let Some(dir) = std::env::var_os("FLASH_SYSTEM_BIN_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    PathBuf::from("/usr/local/bin")
 }
 
 /// Install a system-wide Git wrapper symlink in `system_bin_dir`.

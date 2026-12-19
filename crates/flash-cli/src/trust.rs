@@ -195,16 +195,24 @@ pub fn register_home(trust_dir: Option<&Path>, home: &Path) -> Result<Registrati
 /// Pin the Flash home in a root-owned, world-readable system registration file.
 /// This is intended for image builds where the runtime uid has no passwd entry.
 pub(crate) fn require_system_home_privilege() -> Result<()> {
+    require_root("`flash setup --no-service --system-home` must be run as root")
+}
+
+/// Fail unless the process is root. Test builds skip the check so the
+/// system-home paths can be exercised without touching `/etc/flash`.
+pub(crate) fn require_root(message: &str) -> Result<()> {
     #[cfg(unix)]
     {
         #[cfg(not(feature = "test-seams"))]
         if !nix::unistd::Uid::effective().is_root() {
-            bail!("`flash setup --no-service --system-home` must be run as root");
+            bail!("{message}");
         }
+        let _ = message;
         Ok(())
     }
     #[cfg(not(unix))]
     {
+        let _ = message;
         bail!("a system Flash home registration is only supported on Unix");
     }
 }
@@ -291,6 +299,89 @@ fn register_system_home_at(dir: &Path, home: &Path) -> Result<()> {
         return Err(error).with_context(|| format!("replace {}", pointer.display()));
     }
     flash_engine::platform::sync_dir(dir).with_context(|| format!("sync {}", dir.display()))?;
+    Ok(())
+}
+
+/// Check that removing `home`'s registration would not remove a pointer to a
+/// different Flash home. A malformed pointer is removable: it cannot be used.
+pub fn check_unregister_home(trust_dir: Option<&Path>, home: &Path) -> Result<()> {
+    let Some(dir) = trust_dir else {
+        return Ok(());
+    };
+    check_pointer_removal(dir, home)
+}
+
+/// Remove the home registration pointer and setup marker for `home`.
+pub fn unregister_home(trust_dir: Option<&Path>, home: &Path) -> Result<Vec<PathBuf>> {
+    let Some(dir) = trust_dir else {
+        return Ok(Vec::new());
+    };
+    check_pointer_removal(dir, home)?;
+    let mut removed = Vec::new();
+    let pointer = dir.join(POINTER);
+    match fs::remove_file(&pointer) {
+        Ok(()) => removed.push(pointer),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("remove {}", pointer.display()));
+        }
+    }
+    let marker = dir.join(SETUP_MARKER);
+    match fs::remove_file(&marker) {
+        Ok(()) => removed.push(marker),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("remove {}", marker.display()));
+        }
+    }
+    Ok(removed)
+}
+
+/// The Flash home named by the root-controlled system pin, if any.
+pub fn registered_system_home() -> Result<Option<PathBuf>> {
+    registered_home(Some(&system_trust_dir()))
+}
+
+/// Check the root-controlled system pin before removing it.
+pub fn check_unregister_system_home(home: &Path) -> Result<()> {
+    check_pointer_removal(&system_trust_dir(), home)
+}
+
+/// Remove the system home pin in `/etc/flash/HOME` when it names `home`.
+pub fn unregister_system_home(home: &Path) -> Result<Vec<PathBuf>> {
+    let dir = system_trust_dir();
+    check_pointer_removal(&dir, home)?;
+    let pointer = dir.join(POINTER);
+    match fs::remove_file(&pointer) {
+        Ok(()) => Ok(vec![pointer]),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", pointer.display())),
+    }
+}
+
+fn check_pointer_removal(dir: &Path, home: &Path) -> Result<()> {
+    let pointer = dir.join(POINTER);
+    let metadata = match fs::symlink_metadata(&pointer) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("stat {}", pointer.display())),
+    };
+    if metadata.file_type().is_dir() {
+        bail!(
+            "{} is a directory, not a Flash registration pointer",
+            pointer.display()
+        );
+    }
+    let bytes = fs::read(&pointer).with_context(|| format!("read {}", pointer.display()))?;
+    let current = path_from_bytes(trim_line_ending(&bytes));
+    if current.is_absolute() && !same_directory(&current, home) {
+        bail!(
+            "the Flash home registration in {} points to {}, not {}; refusing to remove it",
+            dir.display(),
+            current.display(),
+            home.display()
+        );
+    }
     Ok(())
 }
 
