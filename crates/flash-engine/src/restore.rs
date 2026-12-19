@@ -1167,10 +1167,13 @@ mod tests {
         let result = restore_in_place(&vault, snapshot, &workspace, true);
         set_after_prepare_hook(None);
 
-        assert!(
-            matches!(result, Err(Error::RestoreFailed { .. })),
-            "{result:?}"
-        );
+        let pre_restore_snapshot = match result {
+            Err(Error::RestoreFailed {
+                pre_restore_snapshot,
+                ..
+            }) => pre_restore_snapshot,
+            other => panic!("expected RestoreFailed, got {other:?}"),
+        };
         let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
         assert_eq!(read("a.txt"), b"a", "written before the failure");
         assert_eq!(
@@ -1178,6 +1181,15 @@ mod tests {
             b"extra",
             "deleted only after every write"
         );
+
+        // The failed restore is intentionally not an implicit transaction.
+        // Its pre-restore snapshot must, however, be usable to recover the
+        // exact state that existed before the partial write.
+        restore_in_place(&vault, pre_restore_snapshot, &workspace, true)
+            .expect("recover the pre-restore state");
+        assert_eq!(read("a.txt"), b"edited a");
+        assert_eq!(read("b.txt"), b"edited b");
+        assert_eq!(read("extra.txt"), b"extra");
     }
 
     #[test]
@@ -1216,6 +1228,68 @@ mod tests {
         };
         assert!(position("x/sub/inner.txt") < position("extra.txt"));
         assert!(position("d") < position("extra.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_restore_leaves_skipped_fifo_and_socket_untouched() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        let ignored = workspace.join("node_modules/.cache");
+        std::fs::create_dir_all(&ignored).expect("create ignored directory");
+        std::fs::write(ignored.join("managed.txt"), b"before").expect("write managed");
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+
+        let fifo = ignored.join("worker.pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let socket = ignored.join("language-server.sock");
+        let listener = UnixListener::bind(&socket).expect("create socket");
+        drop(listener);
+
+        std::fs::write(ignored.join("managed.txt"), b"after").expect("edit managed");
+        std::fs::write(ignored.join("extra.txt"), b"remove me").expect("write extra");
+
+        let report = restore_in_place(&vault, snapshot, &workspace, true).expect("restore");
+
+        assert_eq!(
+            std::fs::read(ignored.join("managed.txt")).expect("read restored"),
+            b"before"
+        );
+        assert!(
+            !ignored.join("extra.txt").exists(),
+            "ordinary extra files are still removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .expect("FIFO remains")
+                .file_type()
+                .is_fifo()
+        );
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .expect("socket remains")
+                .file_type()
+                .is_socket()
+        );
+        assert!(
+            !report
+                .removed
+                .iter()
+                .any(|path| path == Path::new("node_modules/.cache/worker.pipe"))
+        );
+        assert!(
+            !report
+                .removed
+                .iter()
+                .any(|path| path == Path::new("node_modules/.cache/language-server.sock"))
+        );
     }
 
     #[test]

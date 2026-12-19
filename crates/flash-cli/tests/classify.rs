@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use flash_cli::guard::classify::{
     AliasMap, CommandSet, Decision, GitConfig, Resolution, classify, classify_with,
     command_line_aliases, command_line_aliases_with_env, effective_working_dir, resolve_invocation,
-    worktree_remove_target,
+    worktree_add_target_resolved, worktree_remove_target,
 };
 
 fn args(values: &[&str]) -> Vec<OsString> {
@@ -52,6 +52,13 @@ fn guarded_commands_are_guarded() {
         &["update-ref", "refs/heads/main", "abc"],
         &["read-tree", "HEAD"],
         &["checkout-index", "-a"],
+        &["worktree", "add", "--detach", "../wt"],
+        &["verify-commit", "HEAD"],
+        &["verify-tag", "v1"],
+        &["show", "--show-signature", "HEAD"],
+        &["push", "--signed", "origin", "main"],
+        &["log", "--show-signature", "HEAD"],
+        &["log", "--format=%G?", "HEAD"],
         &["worktree", "remove", "../wt"],
         &["worktree", "remove", "--force", "../wt"],
         &["submodule", "update"],
@@ -87,6 +94,8 @@ fn guarded_commands_are_guarded() {
         &["fetch", "-f"],
         &["fetch", "origin", "+main:backup"],
         &["fetch", "+main:backup"],
+        &["fetch", "origin", "main"],
+        &["fetch", "origin", "main:backup"],
         &["fetch", "origin", "+refs/heads/main:refs/heads/backup"],
         &["notes", "remove", "HEAD"],
         &["notes", "prune"],
@@ -99,14 +108,21 @@ fn guarded_commands_are_guarded() {
         &["merge-recursive", "HEAD", "main"],
         &["merge-ours", "HEAD"],
         &["commit", "--am"],
+        &["commit"],
+        &["commit", "--edit", "-m", "message"],
+        &["commit", "-c", "HEAD"],
         &["branch", "--del", "old"],
         &["branch", "--for", "old", "new"],
         &["tag", "--del", "v1"],
         &["tag", "--for", "v1"],
+        &["tag", "v1"],
         &["mv", "--for", "a", "b"],
         &["fetch", "--pru"],
         &["fetch", "--for"],
         &["fetch", "--prune-t"],
+        &["fetch", "--multiple", "first"],
+        &["fetch", "--verify-signatures", "origin"],
+        &["push", "--recurse-submodules=on-demand", "origin", "main"],
         &["symbolic-ref", "--del", "HEAD"],
     ];
 
@@ -129,10 +145,7 @@ fn safe_commands_are_allowed() {
         &["stash", "show"],
         &["mv", "a", "b"],
         &["branch"],
-        &["branch", "-m", "old"],
-        &["tag", "v1"],
         &["reflog", "show"],
-        &["worktree", "add", "../wt"],
         &["submodule", "status"],
         &["clean", "--dry"],
         &["clean", "--dry-r"],
@@ -145,23 +158,186 @@ fn safe_commands_are_allowed() {
         &["symbolic-ref", "-q", "HEAD"],
         &["remote", "-v"],
         &["remote", "show", "origin"],
-        &["remote", "add", "origin", "url"],
-        &["remote", "rename", "old", "new"],
         &["fetch"],
-        &["fetch", "origin", "main"],
         &["fetch", "--all"],
         &["fetch", "--dry-run"],
         &["fetch", "--no-prune"],
         &["fetch", "--no-force"],
-        &["fetch", "origin", "main:backup"],
         &["notes", "list"],
         &["notes", "show"],
-        &["notes", "add", "-m", "msg"],
+        &["notes", "get-ref"],
         &["worktree", "list"],
+        &["remote", "get-url", "origin"],
+        &["submodule", "summary"],
     ];
 
     for case in cases {
         assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn config_subcommands_that_write_are_guarded() {
+    let guarded: &[&[&str]] = &[
+        &["config", "set", "branch.main.remote", "origin"],
+        &["config", "unset", "branch.main.remote"],
+        &["config", "unset", "--all", "branch.main.merge"],
+        &["config", "edit"],
+        &["config", "rename-section", "branch.old", "branch.new"],
+        &["config", "remove-section", "branch.old"],
+        &["config", "--local", "unset", "branch.main.description"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+    let allowed: &[&[&str]] = &[&["config", "list"], &["config", "branch.main.remote"]];
+    for case in allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn branch_read_only_inspection_is_allowed() {
+    let cases: &[&[&str]] = &[
+        &["branch"],
+        &["branch", "-a"],
+        &["branch", "-r"],
+        &["branch", "-v"],
+        &["branch", "-vv"],
+        &["branch", "-avv"],
+        &["branch", "-i", "--list", "FEAT*"],
+        &["branch", "--list"],
+        &["branch", "--list", "feature/*"],
+        &["branch", "-l", "feature/*"],
+        &["branch", "--all", "--list", "feature/*"],
+        &["branch", "--show-current"],
+        &["branch", "--contains", "HEAD"],
+        &["branch", "--cont", "HEAD"],
+        &["branch", "--no-contains", "HEAD"],
+        &["branch", "--merged"],
+        &["branch", "--merged", "main"],
+        &["branch", "--no-merged", "main"],
+        &["branch", "--points-at", "HEAD"],
+        &["branch", "--sort=-committerdate"],
+        &["branch", "--sort", "-committerdate"],
+        &["branch", "--format=%(refname:short)"],
+        &["branch", "--omit-empty", "--format=%(refname)"],
+        &["branch", "--abbrev=8", "-v"],
+        &["branch", "--no-abbrev", "-v"],
+        &["branch", "--column"],
+        &["branch", "--no-color"],
+    ];
+    for case in cases {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn branch_mutations_are_guarded() {
+    let cases: &[&[&str]] = &[
+        // Rename, including the current-branch form and abbreviations.
+        &["branch", "-m", "new"],
+        &["branch", "-m", "old", "new"],
+        &["branch", "-M", "old", "new"],
+        &["branch", "-vm", "old", "new"],
+        &["branch", "--move", "old", "new"],
+        &["branch", "--mov", "old", "new"],
+        &["branch", "--force", "--move", "old", "new"],
+        // Copy.
+        &["branch", "-c", "old", "new"],
+        &["branch", "-C", "old", "new"],
+        &["branch", "--copy", "old", "new"],
+        &["branch", "--cop", "old", "new"],
+        // Upstream modification.
+        &["branch", "-u", "origin/main"],
+        &["branch", "-uorigin/main"],
+        &["branch", "-u", "origin/main", "topic"],
+        &["branch", "--set-upstream-to=origin/main"],
+        &["branch", "--set-upstream-to", "origin/main"],
+        &["branch", "--set-upstream-to=origin/main", "topic"],
+        &["branch", "--set-upstream-t=origin/main"],
+        &["branch", "--set-upstream", "origin/main"],
+        // Upstream removal.
+        &["branch", "--unset-upstream"],
+        &["branch", "--unset-upstream", "topic"],
+        &["branch", "--unset-up"],
+        &["branch", "--unset"],
+        // Description editing.
+        &["branch", "--edit-description"],
+        &["branch", "--edit-description", "topic"],
+        &["branch", "--edit-desc"],
+        &["branch", "--edit"],
+        // Creation and tracking configuration.
+        &["branch", "topic"],
+        &["branch", "topic", "HEAD~1"],
+        &["branch", "--track", "topic", "origin/main"],
+        &["branch", "-t", "topic", "origin/main"],
+        &["branch", "--no-track", "topic"],
+        &["branch", "--create-reflog", "topic"],
+        &["branch", "-f", "topic", "HEAD"],
+        &["branch", "--", "topic"],
+        &["branch", "--", "--list"],
+        // Deletion.
+        &["branch", "-d", "topic"],
+        &["branch", "-D", "topic"],
+        &["branch", "--delete", "topic"],
+        // A mutation wins even when list options are present.
+        &["branch", "--list", "-m", "old", "new"],
+        &["branch", "-a", "--edit-description"],
+        &["branch", "-v", "--unset-upstream"],
+        &["branch", "--list", "--set-upstream-to=origin/main"],
+        &["branch", "--contains", "HEAD", "-D", "topic"],
+        // Ambiguous, unknown or future options are never read-only.
+        &["branch", "--c"],
+        &["branch", "--future-option"],
+        &["branch", "-Z"],
+        &["branch", "-vZ"],
+    ];
+    for case in cases {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+}
+
+#[test]
+fn git_metadata_mutators_and_unknown_operations_are_guarded() {
+    let cases: &[&[&str]] = &[
+        &["notes", "add", "-m", "msg", "HEAD"],
+        &["notes", "add", "-f", "-m", "replacement", "HEAD"],
+        &["notes", "append", "-m", "msg", "HEAD"],
+        &["notes", "edit", "HEAD"],
+        &["notes", "copy", "HEAD", "HEAD~1"],
+        &["notes", "merge", "refs/notes/other"],
+        &["remote", "add", "origin", "https://example.invalid/repo"],
+        &["remote", "rename", "origin", "upstream"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/repo",
+        ],
+        &["remote", "set-head", "origin", "main"],
+        &["remote", "set-branches", "origin", "main"],
+        &[
+            "submodule",
+            "add",
+            "https://example.invalid/repo",
+            "vendor/repo",
+        ],
+        &["submodule", "init"],
+        &["submodule", "sync"],
+        &["submodule", "set-branch", "--branch", "main", "vendor/repo"],
+        &[
+            "submodule",
+            "set-url",
+            "vendor/repo",
+            "https://example.invalid/repo",
+        ],
+        &["remote", "future-operation"],
+        &["notes", "future-operation"],
+        &["submodule", "future-operation"],
+    ];
+    for case in cases {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
     }
 }
 
@@ -173,7 +349,7 @@ fn global_options_before_the_subcommand_are_handled() {
     );
     assert_eq!(
         classify_args(&["-c", "core.pager=cat", "status"]),
-        Decision::Allow
+        Decision::Guard
     );
     assert_eq!(
         classify_args(&["--git-dir=/tmp/repo/.git", "clean", "-fdx"]),
@@ -193,7 +369,7 @@ fn option_values_are_not_mistaken_for_flags() {
         classify_args(&["commit", "--message", "--amend"]),
         Decision::Allow
     );
-    assert_eq!(classify_args(&["tag", "-m", "-d", "v1"]), Decision::Allow);
+    assert_eq!(classify_args(&["tag", "-m", "-d", "v1"]), Decision::Guard);
     assert_eq!(classify_args(&["clean", "-e", "-n", "-f"]), Decision::Guard);
     assert_eq!(
         classify_args(&["mv", "-n", "-f", "a", "b"]),
@@ -309,6 +485,21 @@ fn command_line_aliases_are_detected_and_resolved() {
 }
 
 #[test]
+fn worktree_add_orphan_branch_is_not_mistaken_for_destination() {
+    let args = args(&[
+        "worktree",
+        "add",
+        "--orphan",
+        "new-branch",
+        "/tmp/outside-worktree",
+    ]);
+    assert_eq!(
+        worktree_add_target_resolved(&args),
+        Some(OsString::from("/tmp/outside-worktree"))
+    );
+}
+
+#[test]
 fn worktree_remove_target_is_extracted_after_alias_resolution() {
     let aliases = AliasMap::new();
     assert_eq!(
@@ -362,6 +553,7 @@ fn optional_value_long_options_do_not_consume_next_flag() {
         &["branch", "--abbrev", "--list"][..],
         &["branch", "--color", "--list"][..],
         &["tag", "--color", "--list"][..],
+        &["tag", "--contains", "HEAD"][..],
     ] {
         assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
     }
@@ -373,6 +565,7 @@ fn fetch_force_variants_and_config_are_guarded() {
         &["fetch", "--stdin"],
         &["fetch", "--std"],
         &["fetch", "--refmap=+main:backup", "origin", "main"],
+        &["fetch", "--refmap=main:backup", "origin", "main"],
         &["fetch", "--refmap", "+main:backup", "origin", "main"],
         &["fetch", "--refm=+main:backup", "origin"],
         &["fetch", "-u"],
@@ -399,7 +592,6 @@ fn fetch_force_variants_and_config_are_guarded() {
         &["fetch", "--no-prune"],
         &["fetch", "--no-force"],
         &["fetch", "--no-stdin"],
-        &["fetch", "--refmap=main:backup", "origin", "main"],
         &["-c", "fetch.prune=false", "fetch"],
         &["-c", "remote.origin.prune=false", "fetch", "origin"],
         &[
@@ -463,9 +655,8 @@ fn safe_read_only_and_output_commands_are_classified() {
         &["grep", "needle"],
         &["config", "--get", "user.name"],
         &["config", "--list"],
+        &["config", "--global", "user.name"],
         &["config", "user.name"],
-        &["push", "origin", "main"],
-        &["init"],
         &["clone", "url"],
         &["archive", "HEAD"],
         &["bundle", "verify", "x.bundle"],
@@ -476,6 +667,8 @@ fn safe_read_only_and_output_commands_are_classified() {
     }
     let guarded: &[&[&str]] = &[
         &["archive", "-o", "out.tar", "HEAD"],
+        &["push", "origin", "main"],
+        &["init"],
         &["archive", "--output=out.tar", "HEAD"],
         &["diff", "--output=out.diff"],
         &["log", "--output=out.log"],
@@ -483,12 +676,160 @@ fn safe_read_only_and_output_commands_are_classified() {
         &["bundle", "create", "out.bundle", "HEAD"],
         &["format-patch", "-1"],
         &["config", "user.name", "value"],
+        &["config", "--global", "--edit"],
+        &["config", "--system", "--unset", "user.name"],
         &["config", "--unset", "user.name"],
         &["config", "--add", "core.foo", "bar"],
     ];
     for case in guarded {
         assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
     }
+}
+
+#[test]
+fn output_file_options_are_guarded_across_all_read_commands() {
+    let guarded: &[&[&str]] = &[
+        &["diff-tree", "--output=out.txt", "HEAD"],
+        &["diff-files", "--output=out.txt"],
+        &["diff-index", "--output=out.txt", "HEAD"],
+        &["whatchanged", "--output=out.txt"],
+        &[
+            "range-diff",
+            "--output=out.txt",
+            "HEAD~2..HEAD",
+            "HEAD~2..HEAD",
+        ],
+        &["shortlog", "--output=out.txt", "HEAD"],
+        &["blame", "--output=out.txt", "file"],
+        &["annotate", "--output=out.txt", "file"],
+        &["rev-list", "--output=out.txt", "HEAD"],
+        &["reflog", "show", "--output=out.txt"],
+        &["stash", "list", "--output=out.txt"],
+        &["stash", "show", "--output=out.txt"],
+        &["diff", "--output=out.txt"],
+        &["log", "--output=out.txt"],
+        &["show", "--output=out.txt"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+}
+
+#[test]
+fn negated_dry_run_and_stdout_options_cannot_be_treated_as_safe() {
+    let guarded: &[&[&str]] = &[
+        &["clean", "-n", "--no-dry-run", "-f"],
+        &["clean", "--dry-run", "--no-dry-run", "-f"],
+        &["clean", "--no-dry", "-n", "-f"],
+        &["mv", "-n", "--no-dry-run", "-f", "a", "b"],
+        &["mv", "--dry-run", "--no-dry-run", "-f", "a", "b"],
+        &["format-patch", "--stdout", "--no-stdout", "-1"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+
+    let allowed: &[&[&str]] = &[
+        &["clean", "-n", "-f"],
+        &["clean", "--dry-run"],
+        &["mv", "-n", "-f", "a", "b"],
+        &["format-patch", "--stdout", "-1"],
+    ];
+    for case in allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn stash_pathspecs_after_separator_are_not_subcommands() {
+    for case in [
+        &["stash", "--", "list"][..],
+        &["stash", "--", "show"][..],
+        &["stash", "--", "list", "show"][..],
+    ] {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+    assert_eq!(classify_args(&["stash", "list"]), Decision::Allow);
+    assert_eq!(classify_args(&["stash", "show"]), Decision::Allow);
+    assert_eq!(
+        classify_args(&["stash", "list", "--", "file"]),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn custom_git_exec_path_is_guarded() {
+    assert_eq!(
+        classify_args(&["--exec-path=/tmp/untrusted-git", "status"]),
+        Decision::Guard
+    );
+}
+
+#[test]
+fn external_program_options_are_guarded_even_on_read_only_commands() {
+    let guarded: &[&[&str]] = &[
+        &["grep", "-O", "pager-command", "needle"],
+        &["grep", "-Opager-command", "needle"],
+        &["grep", "--open-files-in-pager=pager-command", "needle"],
+        &["ls-remote", "--upload-pack=upload-command", "origin"],
+        &["ls-remote", "--upload-pack", "upload-command", "origin"],
+        &["fetch", "--upload-pack=upload-command", "origin"],
+        &["push", "--receive-pack=receive-command", "origin", "main"],
+        &["push", "--exec=receive-command", "origin", "main"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+}
+
+#[test]
+fn command_line_config_that_enables_external_hooks_is_guarded() {
+    let guarded: &[&[&str]] = &[
+        &["-c", "core.fsmonitor=/tmp/flash-hook", "status"],
+        &["-c", "diff.external=/tmp/flash-diff", "status"],
+        &["-c", "diff.custom.command=/tmp/flash-driver", "status"],
+        &["-c", "diff.custom.textconv=/tmp/flash-converter", "status"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+
+    let allowed: &[&[&str]] = &[
+        &["-c", "core.fsmonitor=true", "status"],
+        &["-c", "core.fsmonitor=false", "status"],
+        &["-c", "diff.external=", "status"],
+    ];
+    for case in allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn init_metadata_redirection_and_push_upstream_writes_are_guarded() {
+    let guarded: &[&[&str]] = &[
+        &["init", "--bare"],
+        &["--bare", "init"],
+        &["-C", ".", "--bare", "init"],
+        &["--git-dir=/tmp/redirected.git", "init"],
+        &["--git-dir", "/tmp/redirected.git", "init"],
+        &[
+            "--git-dir=/tmp/redirected.git",
+            "--work-tree=/tmp/worktree",
+            "init",
+        ],
+        &["init", "--separate-git-dir=../git-metadata"],
+        &["init", "--shared=group"],
+        &["init", "--template=/tmp/template"],
+        &["init-db"],
+        &["push", "-u", "origin", "main"],
+        &["push", "--set-upstream", "origin", "main"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+    // The pure classifier cannot know whether this is a nested init; runtime
+    // execution permits it only after proving there is no containing repo.
+    assert_eq!(classify_args(&["init"]), Decision::Guard);
 }
 
 #[test]
@@ -650,4 +991,143 @@ fn effective_working_dir_applies_dash_c_in_order() {
         effective_working_dir(&args(&["-c", "-C", "-C", "."])).expect("resolve"),
         canonical
     );
+}
+
+#[test]
+fn worktree_add_that_resets_a_branch_is_guarded() {
+    let guarded: &[&[&str]] = &[
+        &["worktree", "add", "../wt"],
+        &["worktree", "add", "-b", "new", "../wt"],
+        &["worktree", "add", "-B", "victim", "../wt"],
+        &["worktree", "add", "-Bvictim", "../wt"],
+        &["worktree", "add", "-fB", "victim", "../wt"],
+        &["worktree", "add", "../wt", "-B", "victim"],
+        &[
+            "worktree", "add", "--force", "-B", "victim", "../wt", "main",
+        ],
+        &["worktree", "add", "--force", "--detach", "../wt"],
+        &["worktree", "add", "--lock", "--detach", "../wt"],
+        &["worktree", "add", "--track", "--detach", "../wt"],
+        &["worktree", "add", "--no-track", "--detach", "../wt"],
+        &["worktree", "add", "--orphan", "--detach", "../wt"],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+    let allowed: &[&[&str]] = &[&["worktree", "list"]];
+    for case in allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+#[test]
+fn push_into_this_repository_is_guarded_but_pushing_elsewhere_is_not() {
+    let repo = tempfile::tempdir().expect("repo dir");
+    std::fs::create_dir(repo.path().join(".git")).expect("fake .git");
+    std::fs::create_dir(repo.path().join("src")).expect("subdir");
+    let other = tempfile::tempdir().expect("other dir");
+    let repo_path = repo.path().to_str().expect("utf-8 path");
+    let src_path = repo.path().join("src");
+    let src_path = src_path.to_str().expect("utf-8 path");
+    let other_path = other.path().to_str().expect("utf-8 path");
+    let git_dir = repo.path().join(".git");
+    let git_dir = git_dir.to_str().expect("utf-8 path");
+    let self_remote = format!("remote.self.url={repo_path}");
+    let self_pushurl = format!("remote.out.pushurl={repo_path}");
+    let elsewhere = format!("remote.other.url={other_path}");
+
+    let guarded: Vec<Vec<&str>> = vec![
+        vec!["-C", repo_path, "push", ".", ":victim"],
+        vec!["-C", repo_path, "push"],
+        vec!["-C", repo_path, "push", "--delete", ".", "victim"],
+        vec!["-C", repo_path, "push", "-f", ".", "feature:victim"],
+        vec!["-C", repo_path, "push", ".", "+feature:refs/heads/victim"],
+        vec!["-C", repo_path, "push", ".", ":refs/tags/v1"],
+        vec!["-C", repo_path, "push", repo_path, ":victim"],
+        vec!["-C", repo_path, "push", git_dir, ":victim"],
+        vec!["-C", repo_path, "push", "--repo=.", ":victim"],
+        vec!["-C", src_path, "push", ".", ":victim"],
+        vec!["-C", src_path, "push", "..", ":victim"],
+        vec![
+            "-c",
+            &self_remote,
+            "-C",
+            repo_path,
+            "push",
+            "self",
+            ":victim",
+        ],
+        vec![
+            "-c",
+            &self_pushurl,
+            "-C",
+            repo_path,
+            "push",
+            "out",
+            ":victim",
+        ],
+    ];
+    for case in &guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+
+    let allowed: Vec<Vec<&str>> = vec![
+        vec![
+            "-c",
+            "remote.origin.url=https://example.invalid/repo.git",
+            "-C",
+            repo_path,
+            "push",
+            "origin",
+            "main",
+        ],
+        vec![
+            "-c",
+            "remote.origin.url=https://example.invalid/repo.git",
+            "-C",
+            repo_path,
+            "push",
+            "-f",
+            "origin",
+            "main",
+        ],
+        vec![
+            "-c",
+            "remote.origin.url=https://example.invalid/repo.git",
+            "-C",
+            repo_path,
+            "push",
+            "--delete",
+            "origin",
+            "feature",
+        ],
+        vec!["-C", repo_path, "push", other_path, ":victim"],
+        vec![
+            "-C",
+            repo_path,
+            "push",
+            "git@example.invalid:me/repo.git",
+            "main",
+        ],
+        vec![
+            "-C",
+            repo_path,
+            "push",
+            "https://example.invalid/repo.git",
+            "main",
+        ],
+        vec![
+            "-C",
+            repo_path,
+            "push",
+            "ssh://example.invalid/repo.git",
+            "main",
+        ],
+        vec![
+            "-c", &elsewhere, "-C", repo_path, "push", "other", ":victim",
+        ],
+    ];
+    for case in &allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
 }

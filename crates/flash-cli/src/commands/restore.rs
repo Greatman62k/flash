@@ -12,6 +12,7 @@ use crate::json;
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::time::parse_time_ms;
+use crate::trust;
 
 use super::prompt::{confirm, print_preview};
 
@@ -43,7 +44,7 @@ fn run_restore(
 ) -> Result<()> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?).with_context(|| {
         format!(

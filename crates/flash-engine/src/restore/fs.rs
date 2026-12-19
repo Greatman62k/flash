@@ -210,14 +210,9 @@ pub(super) fn apply_final_directory_modes(
 pub(super) fn remove_workspace_entry(root: &Path, relative: &Path, is_dir: bool) -> Result<()> {
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+        use rustix::fs::{AtFlags, unlinkat};
 
-        let root_fd = open(
-            root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| io_error("open", root, error.into()))?;
+        let root_fd = open_root(root)?;
         let (parent, name) = split_parent(relative)?;
         let parent_fd = match open_subdir(&root_fd, &parent, false) {
             Ok(fd) => fd,
@@ -776,5 +771,31 @@ pub(super) fn io_error(action: &'static str, path: &Path, source: std::io::Error
         action,
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod root_tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::remove_workspace_entry;
+
+    #[test]
+    fn remove_workspace_entry_refuses_a_symlinked_workspace_root() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let real_root = temp.path().join("real-workspace");
+        fs::create_dir_all(&real_root).expect("create real workspace");
+        fs::write(real_root.join("keep.txt"), b"must survive").expect("write target");
+        let linked_root = temp.path().join("workspace-link");
+        symlink(&real_root, &linked_root).expect("create workspace symlink");
+
+        let result = remove_workspace_entry(&linked_root, std::path::Path::new("keep.txt"), false);
+
+        assert!(result.is_err(), "symlinked workspace root must be rejected");
+        assert_eq!(
+            fs::read(real_root.join("keep.txt")).expect("read target after rejection"),
+            b"must survive"
+        );
     }
 }

@@ -4,12 +4,13 @@ use std::path::Path;
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::setup::{SetupPaths, home_dir, shell_files_for};
+use crate::trust;
 
-pub fn run(system: bool) -> u8 {
+pub fn run(system: bool, no_service: bool, system_home: bool) -> u8 {
     let result = if system {
         run_system_setup()
     } else {
-        run_setup()
+        run_setup(no_service, system_home)
     };
     match result {
         Ok(()) => 0,
@@ -31,9 +32,28 @@ fn run_system_setup() -> Result<()> {
     Ok(())
 }
 
-fn run_setup() -> Result<()> {
+fn run_setup(no_service: bool, system_home: bool) -> Result<()> {
+    if system_home && !no_service {
+        anyhow::bail!(
+            "`--system-home` is intended for container setup; combine it with `--no-service`"
+        );
+    }
     let mut ui = Ui::detect();
     let flash_home = project::flash_home()?;
+    // Refuse before changing anything if another home is already registered.
+    let trust_dir = trust::trust_dir()?;
+    let system_registration = trust::is_system_trust_directory(trust_dir.as_deref());
+    if system_home {
+        trust::plan_system_home(&flash_home)?;
+    } else if system_registration && trust::registered_home(trust_dir.as_deref())?.is_none() {
+        let Some(dir) = trust_dir.as_deref() else {
+            anyhow::bail!("system registration directory is unavailable");
+        };
+        anyhow::bail!("{}", trust::missing_registration_message(dir));
+    }
+    ui.step("Checking Flash home", || {
+        trust::plan_registration(trust_dir.as_deref(), &flash_home).map(|_| ())
+    })?;
     let real_git = ui.step("Checking Git", || project::find_real_git(&flash_home))?;
     let current_exe = ui.step("Finding Flash binary", || {
         std::env::current_exe().context("find current executable")
@@ -57,13 +77,30 @@ fn run_setup() -> Result<()> {
     ui.step("Installing run shims", || {
         crate::setup::setup_run_shims(&paths)
     })?;
-    ui.long_step("Installing background service", || {
-        crate::service::install(&paths.flash_home, &paths.current_exe).map_err(|error| {
-            error.context(
-                "background service was not installed; protection is not active until the service runs",
-            )
-        })
-    })?;
+    if !(system_registration && system_home) {
+        ui.step("Registering Flash home", || {
+            trust::register_home(trust_dir.as_deref(), &paths.flash_home).map(|_| ())
+        })?;
+    }
+    if system_home {
+        ui.step("Pinning Flash home for container users", || {
+            trust::register_system_home(&paths.flash_home)
+        })?;
+    }
+    if no_service {
+        ui.step("Recording that no background service was requested", || {
+            crate::setup::mark_service_skipped(&paths.flash_home)
+        })?;
+    } else {
+        crate::setup::clear_service_skipped(&paths.flash_home)?;
+        ui.long_step("Installing background service", || {
+            crate::service::install(&paths.flash_home, &paths.current_exe).map_err(|error| {
+                error.context(
+                    "background service was not installed; protection is not active until the service runs",
+                )
+            })
+        })?;
+    }
     let _ = ui.styled_line(
         Tone::Ok,
         format_args!(
@@ -71,6 +108,14 @@ fn run_setup() -> Result<()> {
             paths.flash_home.join("bin/git").display()
         ),
     )?;
+    if no_service {
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!(
+                "flash: background service skipped; guarded Git checkpoints still work, but timeline watching is inactive until `flash daemon` runs"
+            ),
+        )?;
+    }
     if ui.is_interactive() {
         let _ = ui.styled_line(
             Tone::Muted,

@@ -10,7 +10,7 @@ verified on Linux, and checked by CI on Linux and macOS.
 
 ### 1a. `env.sh` must not stack `PATH`
 
-`render_env_file` currently prepends the wrapper directory unconditionally, so
+`render_env_file` originally prepended the wrapper directory unconditionally, so
 nested shells and repeated sourcing add another copy each time. Change it to a
 quoted, idempotent guard:
 
@@ -105,10 +105,10 @@ watcher passes. Only a filesystem snapshot or a kernel pre-delete hook could do
 that.
 
 Bounded fix: `flash run` prepends a shim directory containing `rm` and `mv`
-wrappers. Inside a protected workspace the shim takes a checkpoint before
-executing the real command; outside a protected workspace it passes straight
-through. Absolute paths (`/bin/rm`) and non-shell APIs still bypass it, and the
-README keeps that limit.
+wrappers. For each affected enrolled workspace the shim takes a checkpoint
+before executing the real command; when no enrolled workspace is affected it
+passes straight through. Absolute paths (`/bin/rm`) and non-shell APIs still
+bypass it, and the README keeps that limit.
 
 ## 3. Performance
 
@@ -150,14 +150,18 @@ Add `--json` to `status`, `log`, `restore`, `undo`, and `doctor`:
   large histories stream and broken pipes stop quietly.
 - `restore --json` and `undo --json`: one result object with snapshot and
   restored/removed paths. In-place restore requires `--yes` with `--json`.
+  `undo --json` also carries `snapshot_label`, `snapshot_time_ms`,
+  `snapshot_time` (UTC) and `snapshot_age_ms` (additive; `version` stays 1).
+  `undo` refuses a guard snapshot taken before a period when protection was off
+  unless `--force` is given; with `--json` that refusal is the usual error object.
 - `doctor --json`: one object with problems, warnings and the per-check states.
 - `--json` bypasses the interactive UI, emits no ANSI, and writes a single
   `{"version":1,"ok":false,"error":"..."}` object on failure with a non-zero
   exit code.
 - Paths are bytes. A valid UTF-8 path is a JSON string; a non-UTF-8 path is
   `{"lossy":"...","hex":"..."}`.
-- Add `serde_json` (and `serde` derive) to `flash-cli`; record the one-line
-  reason in `docs/DECISIONS.md`.
+- Add `serde_json` to `flash-cli`; record the one-line reason in
+  `docs/DECISIONS.md`.
 
 ## Implementation order
 

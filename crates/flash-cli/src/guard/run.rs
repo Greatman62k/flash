@@ -8,12 +8,19 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
+use crate::enrolled;
+use crate::events;
 use crate::guard::classify::{
     Classification, CommandSet, Decision, GitConfig, Resolution, classify_resolved,
-    effective_working_dir, global_options, resolve_invocation, worktree_remove_target_resolved,
+    effective_working_dir, global_options, init_separate_git_dir_target_resolved,
+    is_ordinary_init_resolved, resolve_invocation, worktree_add_target_resolved,
+    worktree_remove_target_resolved,
 };
+use crate::guard::config::{os_string_from_bytes, sanitize_git_probe};
+use crate::guard::hint::{self, ExternalGitMetadata, VaultMissing};
 use crate::guard::locks::wait_for_git_locks;
 use crate::project;
+use crate::trust;
 
 /// Run the Git guard role and return a process exit code.
 pub fn run(args: Vec<OsString>) -> u8 {
@@ -25,43 +32,69 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Ok(code) => code,
         Err(error) => {
             eprintln!("flash: BLOCKED {}", command_text(git_args));
-            eprintln!("  reason: {error}");
-            eprintln!("  next:   {}", block_hint(&error));
+            eprintln!("  reason: {}", hint::reason_text(&error));
+            eprintln!(
+                "  next:   {}",
+                hint::block_hint(&error, hint::caller_is_interactive())
+            );
             1
         }
     }
 }
 
 fn run_guard(git_args: &[OsString]) -> Result<u8> {
-    let home = project::flash_home()?;
+    // The registered home, not whatever `FLASH_HOME` says: see `trust`.
+    let trusted = trust::trusted_home()?;
+    let home = trusted.path.clone();
     let real_git = read_real_git(&home)?;
     let (config, resolution, commands) = resolve_with_config(&real_git, git_args)?;
-    let classification = match &resolution {
+    let mut classification = match &resolution {
         Resolution::Resolved(resolved) => classify_resolved(resolved, &config, &commands),
         Resolution::ShellAlias => Classification::guard("shell alias"),
         Resolution::AliasLimit => Classification::guard("alias resolution limit"),
         Resolution::BadAlias => Classification::guard("unparseable alias"),
         Resolution::EmptyAlias => Classification::allow("empty alias"),
     };
-    if classification.decision == Decision::Allow {
-        return exec_real_git(&real_git, git_args);
-    }
-
     let resolved_args = match &resolution {
         Resolution::Resolved(resolved) => resolved.clone(),
         _ => git_args.to_vec(),
     };
-    let globals = global_options(&resolved_args);
-    let Some(root) = find_project_root(&real_git, &globals)? else {
+    let globals = guard_context_globals(&resolved_args);
+
+    // Commit, fetch and push can execute local hooks even when the Git
+    // operation itself is otherwise classified as safe. Check those hooks
+    // before allowing the command to bypass checkpointing.
+    if classification.decision == Decision::Allow
+        && command_hook_may_run(&real_git, &globals, &resolved_args)?
+    {
+        classification = Classification::guard("Git hook may execute local code");
+    }
+    if classification.decision == Decision::Allow {
+        return exec_real_git(&real_git, git_args);
+    }
+    trusted.announce_ignored();
+
+    let root = find_project_root(&real_git, &globals)?;
+    // Ordinary `git init` outside any repository is a project-creation action,
+    // not a mutation of an existing protected project. It is the sole init
+    // exception; nested initialization must checkpoint the containing tree.
+    if root.is_none() && is_ordinary_init_resolved(&resolved_args) {
+        return exec_real_git(&real_git, git_args);
+    }
+    let Some(root) = root else {
         bail!("not inside a Git repository; run this command inside a repository");
     };
     let vault_path = project::vault_path(&home, &root)?;
 
     if !matches!(resolution, Resolution::Resolved(_)) {
-        let error = anyhow::anyhow!(
-            "alias cannot be resolved safely; run the real Git binary or `flash off` to run it"
+        return allow_once_or_block(
+            &home,
+            &root,
+            &vault_path,
+            &real_git,
+            git_args,
+            hint::unresolvable_alias(),
         );
-        return allow_once_or_block(&vault_path, &real_git, git_args, error);
     }
 
     match guarded_steps(
@@ -74,8 +107,25 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         git_args,
     ) {
         Ok(()) => exec_real_git(&real_git, git_args),
-        Err(error) => allow_once_or_block(&vault_path, &real_git, git_args, error),
+        Err(error) => allow_once_or_block(&home, &root, &vault_path, &real_git, git_args, error),
     }
+}
+
+/// Global `--bare` changes Git's repository interpretation, but `git --bare init`
+/// still writes into the current workspace. Ignore that flag only while locating
+/// the workspace and its existing `.git` directory so the checkpoint covers the
+/// files that the bare init will create. The original arguments are still passed
+/// unchanged to real Git after the checkpoint.
+fn guard_context_globals(args: &[OsString]) -> Vec<OsString> {
+    let mut globals = global_options(args);
+    let command_index = globals.len();
+    if args
+        .get(command_index)
+        .is_some_and(|arg| arg.as_os_str() == OsStr::new("init"))
+    {
+        globals.retain(|arg| arg.as_os_str() != OsStr::new("--bare"));
+    }
+    globals
 }
 
 fn resolve_with_config(
@@ -123,19 +173,42 @@ fn guarded_steps(
     vault_path: &Path,
     git_args: &[OsString],
 ) -> Result<()> {
-    let target = worktree_remove_target_resolved(resolved_args);
+    let remove_target = worktree_remove_target_resolved(resolved_args);
+    let add_target = worktree_add_target_resolved(resolved_args);
+    if let Some(target) = add_target.as_deref() {
+        validate_worktree_add_target(globals, root, target)?;
+    }
+    if let Some(target) = init_separate_git_dir_target_resolved(resolved_args) {
+        validate_metadata_target(globals, root, &target, "separate Git directory")?;
+    }
+    if is_init_command(resolved_args) {
+        if let Some(target) = global_path_option_target(globals, "--git-dir") {
+            validate_metadata_target(globals, root, &target, "global --git-dir target")?;
+        }
+        if let Some(target) = global_path_option_target(globals, "--work-tree") {
+            validate_metadata_target(globals, root, &target, "global --work-tree target")?;
+        }
+    }
     if project::is_disabled(vault_path) {
-        if let Some(target) = target {
+        // Say so on every guarded command: an agent that switched protection
+        // off cannot also keep the transcript from showing it.
+        eprintln!(
+            "flash: protection is OFF for {}; this command runs with no checkpoint (the user can turn it back on with `flash on`)",
+            root.display()
+        );
+        if let Some(target) = remove_target {
             checkpoint_worktree_target(home, globals, &target)?;
         }
         return Ok(());
     }
     let git_dir = git_dir_inside_project(real_git, globals, root)?;
     wait_for_git_locks(&git_dir)?;
-    if let Some(target) = target {
+    if let Some(target) = remove_target {
         checkpoint_worktree_target(home, globals, &target)?;
     }
     let vault = if vault_path.is_dir() {
+        // Fills in the record for a project enrolled before records existed.
+        let _ = enrolled::ensure(home, root);
         Vault::open(vault_path).with_context(|| {
             format!(
                 "project {} is not protected; run `flash on` there",
@@ -143,15 +216,218 @@ fn guarded_steps(
             )
         })?
     } else {
-        auto_enroll(home, root, vault_path)?
+        // Never-enrolled and enrolled-then-vanished look alike without the
+        // record. Only the first may be enrolled here.
+        if enrolled::exists(home, root)? {
+            return Err(VaultMissing {
+                root: root.to_path_buf(),
+                vault: vault_path.to_path_buf(),
+            }
+            .into());
+        }
+        let vault = auto_enroll(home, root, vault_path)?;
+        let _ = enrolled::refresh(home, root);
+        // A vault that appears on a guarded command is not one `flash on` made.
+        events::record_best_effort(home, "auto-enroll", Some(root), &command_text(git_args));
+        vault
     };
     let label = Some(format!("guard: {}", command_text(git_args)));
     checkpoint(&vault, root, SnapshotKind::Guard, label)
         .context("checkpoint failed; Git was not run")?;
+    if !crate::service::daemon_is_fresh(home) {
+        eprintln!(
+            "flash: warning: the background watcher is not running; this Git command is checkpointed, but ordinary filesystem changes are not being captured. Start `flash daemon` under a supervisor or run `flash setup` to install the service"
+        );
+    }
     Ok(())
 }
 
+fn is_init_command(args: &[OsString]) -> bool {
+    let command_index = global_options(args).len();
+    args.get(command_index)
+        .is_some_and(|arg| arg.as_os_str() == OsStr::new("init"))
+}
+
+fn global_path_option_target(globals: &[OsString], option: &str) -> Option<OsString> {
+    let option_bytes = option.as_bytes();
+    let mut target = None;
+    let mut index = 0;
+    while index < globals.len() {
+        let bytes = globals[index].as_encoded_bytes();
+        if bytes == option_bytes {
+            target = globals.get(index + 1).cloned();
+            index += 2;
+            continue;
+        }
+        let mut attached_prefix = option_bytes.to_vec();
+        attached_prefix.push(b'=');
+        if let Some(value) = bytes.strip_prefix(attached_prefix.as_slice()) {
+            // Preserve an explicit empty value too. Git will reject it, but
+            // the guard must not silently treat a later option as effective.
+            target = Some(os_string_from_bytes(value));
+            index += 1;
+            continue;
+        }
+        index += 1;
+        // Skip values belonging to other global options so a path whose
+        // literal text happens to equal `--git-dir` or `--work-tree` is never
+        // misinterpreted as another option. Preserve the last occurrence,
+        // matching Git's last-option-wins behaviour.
+        if matches!(
+            bytes,
+            b"-C"
+                | b"-c"
+                | b"--git-dir"
+                | b"--work-tree"
+                | b"--namespace"
+                | b"--config-env"
+                | b"--super-prefix"
+                | b"--attr-source"
+        ) {
+            index += 1;
+        }
+    }
+    target
+}
+
+/// A separate Git directory is outside the normal working-tree snapshot unless
+/// it remains within the protected project. Reject external metadata targets
+/// rather than claiming that a checkpoint of the worktree protects them.
+fn validate_metadata_target(
+    globals: &[OsString],
+    root: &Path,
+    target: &OsStr,
+    description: &str,
+) -> Result<()> {
+    let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
+    let target_path = Path::new(target);
+    let absolute = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        cwd.join(target_path)
+    };
+    let check_path = if fs::symlink_metadata(&absolute).is_ok() {
+        fs::canonicalize(&absolute)
+            .with_context(|| format!("resolve {description} {}", absolute.display()))?
+    } else {
+        let parent = absolute.parent().unwrap_or(&cwd);
+        fs::canonicalize(parent)
+            .with_context(|| format!("resolve parent of {description} {}", absolute.display()))?
+    };
+    let root = fs::canonicalize(root).context("resolve protected project root")?;
+    if !check_path.starts_with(&root) {
+        bail!(
+            "{description} {} is outside protected project {}; Flash cannot checkpoint it",
+            absolute.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Worktree creation writes files in its destination as well as metadata in
+/// the source repository. This implementation can recover the source project
+/// snapshot, so it requires the destination (or its nearest existing parent)
+/// to remain inside that same project. External destinations are rejected
+/// rather than falsely claiming they are protected.
+fn validate_worktree_add_target(globals: &[OsString], root: &Path, target: &OsStr) -> Result<()> {
+    let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
+    let target_path = Path::new(target);
+    let absolute = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        cwd.join(target_path)
+    };
+    let check_path = if fs::symlink_metadata(&absolute).is_ok() {
+        fs::canonicalize(&absolute)
+            .with_context(|| format!("resolve worktree destination {}", absolute.display()))?
+    } else {
+        let parent = absolute.parent().unwrap_or(&cwd);
+        fs::canonicalize(parent).with_context(|| {
+            format!(
+                "resolve parent of worktree destination {}",
+                absolute.display()
+            )
+        })?
+    };
+    let root = fs::canonicalize(root).context("resolve protected project root")?;
+    if !check_path.starts_with(&root) {
+        bail!(
+            "worktree destination {} is outside protected project {}; Flash cannot checkpoint files created there",
+            absolute.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+fn command_hook_may_run(real_git: &Path, globals: &[OsString], args: &[OsString]) -> Result<bool> {
+    let command_index = global_options(args).len();
+    let command = args.get(command_index).and_then(|arg| arg.to_str());
+    let hooks: &[&str] = match command {
+        Some("push") => &["pre-push"],
+        Some("commit") => &[
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "reference-transaction",
+            "pre-auto-gc",
+        ],
+        Some("fetch") => &["reference-transaction", "pre-auto-gc"],
+        Some("remote")
+            if args.get(command_index + 1).and_then(|arg| arg.to_str()) == Some("update") =>
+        {
+            &["reference-transaction", "pre-auto-gc"]
+        }
+        _ => return Ok(false),
+    };
+    for hook in hooks {
+        if git_hook_is_executable(real_git, globals, hook)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Ask Git for the effective hook path. A configured hooksPath is handled by
+/// command_execution_risk() and forces checkpointing for every command; this
+/// helper covers the repository's normal .git/hooks directory.
+fn git_hook_is_executable(real_git: &Path, globals: &[OsString], hook_name: &str) -> Result<bool> {
+    let hook_name = format!("hooks/{hook_name}");
+    let mut command = Command::new(real_git);
+    sanitize_git_probe(&mut command);
+    let output = command
+        .args(globals)
+        .args(["rev-parse", "--path-format=absolute", "--git-path"])
+        .arg(&hook_name)
+        .output()
+        .with_context(|| format!("resolve Git hook path {hook_name}"))?;
+    if !output.status.success() {
+        // Failure to resolve an execution hook is not evidence of safety.
+        return Ok(true);
+    }
+    let path_bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let hook = path_from_bytes(path_bytes).context("decode Git hook path")?;
+    let metadata = match fs::metadata(hook) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Ok(true),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(metadata.is_file())
+    }
+}
+
 fn allow_once_or_block(
+    home: &Path,
+    root: &Path,
     vault_path: &Path,
     real_git: &Path,
     git_args: &[OsString],
@@ -162,6 +438,7 @@ fn allow_once_or_block(
             "flash: allowing one guarded command without a checkpoint: {}",
             command_text(git_args)
         );
+        events::record_best_effort(home, "allow-once-used", Some(root), &command_text(git_args));
         return exec_real_git(real_git, git_args);
     }
     Err(error)
@@ -259,7 +536,9 @@ fn read_real_git(home: &Path) -> Result<PathBuf> {
 }
 
 fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<PathBuf>> {
-    let output = Command::new(real_git)
+    let mut command = Command::new(real_git);
+    sanitize_git_probe(&mut command);
+    let output = command
         .args(globals)
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -305,42 +584,10 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
         .unwrap_or(1)
 }
 
-fn block_hint(error: &anyhow::Error) -> &'static str {
-    if is_low_disk(error) {
-        "free space, or run `flash allow-once`"
-    } else if error
-        .chain()
-        .any(|cause| cause.to_string().contains("outside the project"))
-    {
-        "run inside the main repository; Flash does not guard linked worktrees"
-    } else if is_workspace_changing(error) {
-        "something is still writing to the project; pause the build, dev server or watcher and retry, or run `flash allow-once`"
-    } else {
-        "fix the problem and retry, or run `flash allow-once`"
-    }
-}
-
-/// The checkpoint gave up because files kept changing while it was built.
-fn is_workspace_changing(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<flash_engine::Error>(),
-            Some(flash_engine::Error::WorkspaceChanged { .. })
-        )
-    })
-}
-
-fn is_low_disk(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<flash_engine::Error>(),
-            Some(flash_engine::Error::LowDiskSpace { .. })
-        )
-    })
-}
-
 fn git_dir_inside_project(real_git: &Path, globals: &[OsString], root: &Path) -> Result<PathBuf> {
-    let output = Command::new(real_git)
+    let mut command = Command::new(real_git);
+    sanitize_git_probe(&mut command);
+    let output = command
         .args(globals)
         .args(["rev-parse", "--absolute-git-dir"])
         .output()
@@ -359,11 +606,11 @@ fn git_dir_inside_project(real_git: &Path, globals: &[OsString], root: &Path) ->
     let canonical_git = fs::canonicalize(&git_dir)
         .with_context(|| format!("canonicalize Git metadata {}", git_dir.display()))?;
     if !canonical_git.starts_with(canonical_root.join(".git")) {
-        bail!(
-            "Git metadata for {} lives outside the project at {}; Flash does not guard linked worktrees or submodules",
-            root.display(),
-            canonical_git.display()
-        );
+        return Err(ExternalGitMetadata {
+            root: root.to_path_buf(),
+            git_dir: canonical_git,
+        }
+        .into());
     }
     Ok(canonical_git)
 }
@@ -407,22 +654,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_checkpoint_that_kept_seeing_changes_says_what_to_do() {
-        let error = anyhow::Error::from(flash_engine::Error::WorkspaceChanged {
-            path: PathBuf::from("target/out/a.o"),
-        })
-        .context("checkpoint failed; Git was not run");
-        let hint = block_hint(&error);
-        assert!(hint.contains("still writing"), "{hint}");
-        assert!(hint.contains("flash allow-once"), "{hint}");
+    fn global_path_option_uses_last_value_and_skips_other_option_values() {
+        let globals = [
+            "--namespace",
+            "--git-dir",
+            "/tmp/first.git",
+            "--work-tree=/tmp/worktree",
+            "--git-dir=/tmp/last.git",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            global_path_option_target(&globals, "--git-dir"),
+            Some(OsString::from("/tmp/last.git"))
+        );
+        assert_eq!(
+            global_path_option_target(&globals, "--work-tree"),
+            Some(OsString::from("/tmp/worktree"))
+        );
     }
 
     #[test]
-    fn other_failures_keep_the_general_hint() {
-        let error = anyhow::anyhow!("something else broke");
+    fn bare_init_uses_the_existing_worktree_for_guard_context() {
+        let args = ["--bare", "-C", ".", "init"]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
         assert_eq!(
-            block_hint(&error),
-            "fix the problem and retry, or run `flash allow-once`"
+            guard_context_globals(&args),
+            vec![OsString::from("-C"), OsString::from(".")]
         );
     }
 }

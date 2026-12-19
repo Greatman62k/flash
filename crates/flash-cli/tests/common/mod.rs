@@ -1,0 +1,181 @@
+//! One registered Flash home and one enrolled project, driven through the real
+//! binary. `FLASH_TRUST_DIR` stands in for the per-user registration directory
+//! and `FLASH_TEST_TTY` for the terminal; both exist only in `test-seams`
+//! builds, which `cargo test` enables.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use flash_cli::enrolled;
+use flash_cli::project::{self, vault_path};
+use flash_engine::Vault;
+use flash_engine::history::{HistoryEntry, history};
+use tempfile::{TempDir, tempdir};
+
+pub fn find_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    let current_exe = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("git");
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Ok(resolved) = fs::canonicalize(&candidate) {
+            if resolved.file_stem().is_some_and(|name| name == "flash") {
+                continue;
+            }
+            if current_exe.as_ref() == Some(&resolved) {
+                continue;
+            }
+        }
+        return fs::canonicalize(&candidate).unwrap_or(candidate);
+    }
+    panic!("real git not found on PATH");
+}
+
+pub fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new(find_git())
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+pub struct Machine {
+    pub temp: TempDir,
+    /// The per-user directory a real machine reads from the password database.
+    /// It is also the Flash home here.
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+}
+
+/// A repository with one commit, no vault and no enrolment record.
+pub fn new_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo");
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.email", "flash@example.com"]);
+    git(dir, &["config", "user.name", "Flash Test"]);
+    fs::write(dir.join("tracked.txt"), b"tracked").expect("write tracked");
+    git(dir, &["add", "tracked.txt"]);
+    git(dir, &["commit", "-m", "init"]);
+}
+
+/// A registered home and a project enrolled the way `flash on` does it.
+pub fn machine() -> Machine {
+    let temp = tempdir().expect("temp dir");
+    let base = fs::canonicalize(temp.path()).expect("canonical temp dir");
+    let home = base.join("user-data").join("flash");
+    fs::create_dir_all(&home).expect("create home");
+    fs::write(home.join("real-git"), find_git().as_os_str().as_bytes()).expect("write real-git");
+    let workspace = base.join("repo");
+    new_repo(&workspace);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    Vault::create(&vault_root).expect("create vault");
+    project::write_workspace(&vault_root, &workspace).expect("write workspace");
+    enrolled::refresh(&home, &workspace).expect("write enrolment record");
+    Machine {
+        temp,
+        home,
+        workspace,
+    }
+}
+
+impl Machine {
+    pub fn vault_root(&self) -> PathBuf {
+        vault_path(&self.home, &self.workspace).expect("vault path")
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.workspace.join(name)
+    }
+
+    pub fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.path(name);
+        fs::write(&path, contents).expect("write file");
+        path
+    }
+
+    pub fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).expect("read file")
+    }
+
+    /// The Git wrapper, as an agent's shell would run it, from the workspace.
+    pub fn guard(&self, args: &[&str]) -> Output {
+        self.guard_in(&self.workspace, args)
+    }
+
+    pub fn guard_in(&self, dir: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_flash"))
+            .arg0("git")
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", self.temp.path())
+            .env("PATH", "/usr/bin:/bin")
+            // A system config with filters or hooks makes every command "guarded".
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("FLASH_TRUST_DIR", &self.home)
+            .args(args)
+            .output()
+            .expect("run guard")
+    }
+
+    /// `flash <args>` with `answer` standing in for the terminal (`none` for
+    /// no terminal; anything else is the text a person would type).
+    pub fn flash(&self, answer: &str, args: &[&str]) -> Output {
+        self.flash_in(&self.workspace, answer, args)
+    }
+
+    pub fn flash_in(&self, dir: &Path, answer: &str, args: &[&str]) -> Output {
+        let tty = if answer == "none" {
+            PathBuf::from("none")
+        } else {
+            let path = self.temp.path().join("answer");
+            fs::write(&path, answer).expect("write answer");
+            path
+        };
+        Command::new(env!("CARGO_BIN_EXE_flash"))
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", self.temp.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("FLASH_TRUST_DIR", &self.home)
+            .env("FLASH_TEST_TTY", tty)
+            .args(args)
+            .output()
+            .expect("run flash")
+    }
+
+    /// Snapshots in the vault, newest first.
+    pub fn snapshots(&self) -> Vec<HistoryEntry> {
+        let vault = Vault::open(&self.vault_root()).expect("open vault");
+        history(&vault).expect("read history")
+    }
+}
+
+pub fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+pub fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+pub fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        stdout(output),
+        stderr(output)
+    );
+}

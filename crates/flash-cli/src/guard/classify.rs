@@ -7,17 +7,18 @@ pub use super::aliases::{
     AliasMap, CommandSet, command_line_aliases, command_line_aliases_with_env,
 };
 use super::aliases::{BAD_ALIAS_TOKEN, is_alias_overridable, lookup_alias};
+use super::branch::classify_branch;
 pub use super::config::GitConfig;
 use super::config::os_string_from_bytes;
 use super::options::{
     is_global_attached_option, is_global_flag_option, is_global_value_option, parse_args,
 };
 use super::rules::{
-    SAFE_COMMANDS, classify_archive, classify_branch, classify_bundle, classify_clean,
-    classify_commit, classify_config, classify_fetch, classify_format_patch, classify_mv,
-    classify_notes, classify_output_option, classify_reflog, classify_remote,
-    classify_sparse_checkout, classify_stash, classify_submodule, classify_symbolic_ref,
-    classify_tag, classify_worktree,
+    SAFE_COMMANDS, classify_archive, classify_bundle, classify_clean, classify_commit,
+    classify_config, classify_fetch, classify_format_patch, classify_grep, classify_init,
+    classify_ls_remote, classify_mv, classify_notes, classify_output_option, classify_push,
+    classify_reflog, classify_remote, classify_sparse_checkout, classify_stash, classify_submodule,
+    classify_symbolic_ref, classify_tag, classify_worktree,
 };
 
 /// Whether a Git invocation can run or must be guarded.
@@ -93,10 +94,30 @@ pub fn classify_resolved(
     config: &GitConfig,
     commands: &CommandSet,
 ) -> Classification {
-    let Some((_prefix, subcommand, rest)) = split_command(args) else {
+    if let Some(reason) = config.command_execution_risk() {
+        return Classification::guard(reason);
+    }
+    let Some((prefix, subcommand, rest)) = split_command(args) else {
         return Classification::allow("no Git subcommand");
     };
-    classify_subcommand(subcommand, rest, config, commands)
+    if prefix
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"--exec-path="))
+    {
+        return Classification::guard("custom Git executable search path");
+    }
+    classify_subcommand(subcommand, rest, prefix, config, commands)
+}
+
+/// Whether a resolved invocation is a plain `git init` without redirection
+/// options. run.rs uses this only to preserve project creation outside an
+/// existing repository; inside a repository it remains checkpointed.
+pub fn is_ordinary_init_resolved(args: &[OsString]) -> bool {
+    let Some((prefix, subcommand, rest)) = split_command(args) else {
+        return false;
+    };
+    subcommand == OsStr::new("init")
+        && classify_init(rest, prefix).reason == "git init may create nested repository metadata"
 }
 
 /// Expand aliases, returning the effective arguments and globals.
@@ -167,6 +188,37 @@ pub fn worktree_remove_target_resolved(args: &[OsString]) -> Option<OsString> {
     }
     let parsed = parse_args(rest, &["reason", "expire"], &['b', 'B']);
     if parsed.first_positional().and_then(OsStr::to_str) != Some("remove") {
+        return None;
+    }
+    parsed.positional(1).map(OsStr::to_os_string)
+}
+
+/// Return the external Git directory requested by a resolved `git init`.
+pub fn init_separate_git_dir_target_resolved(args: &[OsString]) -> Option<OsString> {
+    let (_prefix, subcommand, rest) = split_command(args)?;
+    if subcommand != OsStr::new("init") {
+        return None;
+    }
+    let parsed = parse_args(rest, &["separate-git-dir"], &[]);
+    parsed
+        .long_values("separate-git-dir")
+        .flatten()
+        .next()
+        .map(OsStr::to_os_string)
+}
+
+/// Return the destination path of a resolved `worktree add` invocation.
+pub fn worktree_add_target_resolved(args: &[OsString]) -> Option<OsString> {
+    let (_prefix, subcommand, rest) = split_command(args)?;
+    if subcommand.to_str() != Some("worktree") {
+        return None;
+    }
+    let parsed = parse_args(rest, &["reason", "expire", "orphan"], &['b', 'B']);
+    if parsed
+        .first_positional_before_separator()
+        .and_then(OsStr::to_str)
+        != Some("add")
+    {
         return None;
     }
     parsed.positional(1).map(OsStr::to_os_string)
@@ -318,11 +370,14 @@ const GUARDED_COMMANDS: &[&str] = &[
     "difftool",
     "refs",
     "replay",
+    "verify-commit",
+    "verify-tag",
 ];
 
 fn classify_subcommand(
     subcommand: &OsStr,
     args: &[OsString],
+    prefix: &[OsString],
     config: &GitConfig,
     commands: &CommandSet,
 ) -> Classification {
@@ -341,6 +396,7 @@ fn classify_subcommand(
         "submodule" => classify_submodule(args),
         "sparse-checkout" => classify_sparse_checkout(args),
         "symbolic-ref" => classify_symbolic_ref(args),
+        "push" => classify_push(args, config, prefix),
         "remote" => classify_remote(args, config),
         "fetch" => classify_fetch(args, config),
         "notes" => classify_notes(args),
@@ -348,7 +404,13 @@ fn classify_subcommand(
         "archive" => classify_archive(args),
         "bundle" => classify_bundle(args),
         "format-patch" => classify_format_patch(args),
+        "init" => classify_init(args, prefix),
+        "init-db" => Classification::guard("git init-db metadata write"),
+        "grep" => classify_grep(args),
+        "ls-remote" => classify_ls_remote(args, config),
         "diff" | "log" | "show" => classify_output_option(args, "output file option"),
+        "diff-files" | "diff-index" | "diff-tree" | "whatchanged" | "range-diff" | "shortlog"
+        | "blame" | "annotate" | "rev-list" => classify_output_option(args, "output file option"),
         _ if GUARDED_COMMANDS.contains(&name) => Classification::guard("guarded Git command"),
         _ if SAFE_COMMANDS.contains(&name) => Classification::allow("read-only Git command"),
         _ if commands.contains(name) => Classification::guard("unclassified Git command"),

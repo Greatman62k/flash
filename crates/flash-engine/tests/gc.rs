@@ -12,7 +12,7 @@ use flash_engine::vault::gc::{DEFAULT_RETENTION_MS, collect_garbage};
 use tempfile::tempdir;
 
 #[test]
-fn s12_gc_keeps_latest_and_latest_guard_without_removing_needed_objects() {
+fn s12_gc_keeps_latest_guard_and_the_expired_parent_chain_needed_to_reach_it() {
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(&workspace).expect("create workspace");
@@ -33,6 +33,10 @@ fn s12_gc_keeps_latest_and_latest_guard_without_removing_needed_objects() {
     assert!(vault.read_snapshot(s1).is_ok());
     assert!(vault.read_snapshot(s2).is_ok());
     assert!(vault.read_snapshot(s3).is_ok());
+
+    // All four snapshots are older than `now_ms - retention_ms`. The latest
+    // Guard and the intermediate parent chain remain because undo walks from
+    // HEAD to locate that Guard; older history before the Guard is pruned.
 
     let entries = history(&vault).expect("history after gc");
     assert_eq!(entries.len(), 3);

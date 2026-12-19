@@ -115,7 +115,10 @@ fn allow_once_is_consumed_by_one_blocked_guarded_command() {
     assert!(!second.status.success());
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(stderr.contains("BLOCKED"), "{stderr}");
-    assert!(stderr.contains("allow-once"), "{stderr}");
+    // The caller has no terminal, so it must not be told how to switch the
+    // guard off for itself; only a person at a terminal can approve that.
+    assert!(!stderr.contains("allow-once"), "{stderr}");
+    assert!(stderr.contains("tell the user"), "{stderr}");
     assert!(workspace.join("keep.txt").exists());
 }
 
@@ -127,12 +130,19 @@ fn allow_once_command_refuses_a_non_interactive_terminal() {
         .current_dir(&workspace)
         .env("FLASH_HOME", &home)
         .arg("allow-once")
+        .env("FLASH_TEST_TTY", "none")
         .stdin(Stdio::null())
         .output()
         .expect("run allow-once");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("interactive terminal"), "{stderr}");
+    assert!(stderr.contains("needs a person at a terminal"), "{stderr}");
+    assert!(
+        !vault_path(&home, &workspace)
+            .expect("vault path")
+            .join("ALLOW_ONCE")
+            .exists()
+    );
 }
 
 #[test]

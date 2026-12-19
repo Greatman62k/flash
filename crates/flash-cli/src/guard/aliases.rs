@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
-use super::config::{GitConfig, os_string_from_bytes};
+use super::config::{GitConfig, os_string_from_bytes, sanitize_git_probe};
 
 /// Git aliases mapped to their expansion tokens.
 pub type AliasMap = HashMap<OsString, Vec<OsString>>;
@@ -191,9 +191,9 @@ impl CommandSet {
 
     /// Ask the running Git which commands it knows, including external helpers.
     pub fn load(real_git: &Path) -> Self {
-        let output = Command::new(real_git)
-            .args(["--list-cmds=builtins,main,others"])
-            .output();
+        let mut command = Command::new(real_git);
+        sanitize_git_probe(&mut command);
+        let output = command.args(["--list-cmds=builtins,main,others"]).output();
         let Ok(output) = output else {
             return Self::static_set();
         };

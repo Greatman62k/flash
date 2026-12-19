@@ -7,6 +7,7 @@ use serde_json::json;
 use crate::json;
 use crate::output::Printer;
 use crate::project;
+use crate::trust;
 
 pub fn run(path: Option<&Path>, json_output: bool) -> u8 {
     match run_log(path, json_output) {
@@ -17,7 +18,7 @@ pub fn run(path: Option<&Path>, json_output: bool) -> u8 {
 
 fn run_log(path: Option<&Path>, json_output: bool) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?).with_context(|| {
         format!(

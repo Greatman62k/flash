@@ -99,11 +99,12 @@ impl ScannedEntry {
     }
 }
 
-/// Scan result including files left out because they are too large.
+/// Scan result including regular files and supported special files left out by policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub entries: Vec<ScannedEntry>,
-    pub skipped_large_files: Vec<PathBuf>,
+    /// Regular files skipped for size, plus tolerated FIFOs and sockets.
+    pub skipped_files: Vec<PathBuf>,
 }
 
 /// Walk a workspace without following symlinks.
@@ -111,7 +112,7 @@ pub fn scan_workspace(root: &Path, policy: &ScanPolicy) -> Result<Vec<ScannedEnt
     Ok(scan_workspace_report(root, policy)?.entries)
 }
 
-/// Walk a workspace and report files skipped by the size policy.
+/// Walk a workspace and report files skipped by size or special-file policy.
 pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanReport> {
     let tracked = TrackedIndex::new(&policy.tracked_files);
     let mut report = ScanReport::default();
@@ -119,7 +120,7 @@ pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanRep
     report
         .entries
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    report.skipped_large_files.sort();
+    report.skipped_files.sort();
     Ok(report)
 }
 
@@ -157,7 +158,7 @@ pub(crate) fn scan_workspace_consistency(
         report.entries.push(current);
     }
 
-    for path in &before.skipped_large_files {
+    for path in &before.skipped_files {
         let absolute = root.join(path);
         let metadata = match fs::symlink_metadata(&absolute) {
             Ok(metadata) => metadata,
@@ -171,14 +172,16 @@ pub(crate) fn scan_workspace_consistency(
             }
             Err(error) => return Err(scan_error("stat", &absolute, error)),
         };
-        if !metadata.file_type().is_file()
-            || policy
+        let still_large = metadata.file_type().is_file()
+            && policy
                 .max_file_bytes
-                .is_none_or(|limit| metadata.len() <= limit)
-        {
+                .is_some_and(|limit| metadata.len() > limit);
+        let still_skipped_special =
+            is_fifo_or_socket(&metadata) && special_file_may_be_skipped(path, policy);
+        if !still_large && !still_skipped_special {
             return Err(Error::WorkspaceChanged { path: path.clone() });
         }
-        report.skipped_large_files.push(path.clone());
+        report.skipped_files.push(path.clone());
     }
 
     relist.insert(PathBuf::new());
@@ -202,8 +205,8 @@ pub(crate) fn scan_workspace_consistency(
             .entries
             .dedup_by(|left, right| left.relative_path == right.relative_path);
     }
-    report.skipped_large_files.sort();
-    report.skipped_large_files.dedup();
+    report.skipped_files.sort();
+    report.skipped_files.dedup();
     Ok(report)
 }
 
@@ -245,6 +248,11 @@ fn list_directory_for_consistency(
         let metadata = fs::symlink_metadata(&absolute)
             .map_err(|error| scan_error("stat", &absolute, error))?;
         let inside = inside_skipped_directory(&child_relative, policy);
+        if is_fifo_or_socket(&metadata) && special_file_may_be_skipped(&child_relative, policy) {
+            report.skipped_files.push(child_relative);
+            *added = true;
+            continue;
+        }
         if metadata.file_type().is_dir() {
             if inside && !tracked.has_under(&child_relative) {
                 continue;
@@ -266,7 +274,7 @@ fn list_directory_for_consistency(
                 .max_file_bytes
                 .is_some_and(|limit| metadata.len() > limit)
             {
-                report.skipped_large_files.push(child_relative);
+                report.skipped_files.push(child_relative);
                 *added = true;
                 continue;
             }
@@ -394,8 +402,8 @@ fn scan_requested(
     report
         .entries
         .dedup_by(|left, right| left.relative_path == right.relative_path);
-    report.skipped_large_files.sort();
-    report.skipped_large_files.dedup();
+    report.skipped_files.sort();
+    report.skipped_files.dedup();
     Ok(report)
 }
 
@@ -410,6 +418,16 @@ fn scan_relative_entry(
 ) -> Result<()> {
     let absolute = root.join(relative);
     let fingerprint = FileFingerprint::from_metadata(metadata);
+    if is_fifo_or_socket(metadata) {
+        if special_file_may_be_skipped(relative, policy) {
+            report.skipped_files.push(relative.to_path_buf());
+            return Ok(());
+        }
+        return Err(Error::UnsupportedFileType {
+            path: absolute,
+            kind: file_type_name(metadata),
+        });
+    }
     if metadata.file_type().is_dir() {
         if inside_skipped && !tracked.has_under(relative) {
             return Ok(());
@@ -435,7 +453,7 @@ fn scan_relative_entry(
             .max_file_bytes
             .is_some_and(|limit| metadata.len() > limit)
         {
-            report.skipped_large_files.push(relative.to_path_buf());
+            report.skipped_files.push(relative.to_path_buf());
             return Ok(());
         }
         let kind = if is_executable(metadata) {
@@ -605,6 +623,16 @@ fn scan_entry(
         )?;
         return Ok(());
     }
+    if is_fifo_or_socket(metadata) {
+        if special_file_may_be_skipped(child_relative, policy) {
+            report.skipped_files.push(child_relative.to_path_buf());
+            return Ok(());
+        }
+        return Err(Error::UnsupportedFileType {
+            path: absolute.to_path_buf(),
+            kind: file_type_name(metadata),
+        });
+    }
     if inside_skipped && !tracked.contains(child_relative) {
         return Ok(());
     }
@@ -616,9 +644,7 @@ fn scan_entry(
             .max_file_bytes
             .is_some_and(|limit| metadata.len() > limit)
         {
-            report
-                .skipped_large_files
-                .push(child_relative.to_path_buf());
+            report.skipped_files.push(child_relative.to_path_buf());
             return Ok(());
         }
         let kind = if is_executable(metadata) {
@@ -786,6 +812,42 @@ fn ensure_real_directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Sockets and FIFOs under directories Flash excludes from its default
+/// timeline scan are intentionally left live and untouched. Other special
+/// files, and sockets/FIFOs elsewhere, remain a hard error.
+fn special_file_may_be_skipped(relative: &Path, policy: &ScanPolicy) -> bool {
+    const DEFAULT_SKIPPED: &[&str] = &[
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".venv",
+        "__pycache__",
+        ".git",
+    ];
+    relative.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        DEFAULT_SKIPPED.iter().any(|skip| name == OsStr::new(skip))
+            || policy.skip_directories.iter().any(|skip| skip == name)
+    })
+}
+
+#[cfg(unix)]
+fn is_fifo_or_socket(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    let kind = metadata.file_type();
+    kind.is_fifo() || kind.is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_fifo_or_socket(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
 #[cfg(unix)]
 fn file_type_name(metadata: &fs::Metadata) -> &'static str {
     use std::os::unix::fs::FileTypeExt;
@@ -947,6 +1009,65 @@ mod tests {
 
         assert!(
             matches!(result, Err(Error::WorkspaceChanged { .. })),
+            "{result:?}"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fifo_and_socket_are_skipped_only_under_default_excluded_directories() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(root.join("node_modules/.cache")).expect("create ignored dirs");
+        fs::create_dir_all(root.join("src")).expect("create src");
+        let fifo = root.join("node_modules/.cache/worker.pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let socket = root.join("node_modules/.cache/language-server.sock");
+        let listener = UnixListener::bind(&socket).expect("create socket");
+        drop(listener);
+
+        let report = scan_workspace_report(&root, &ScanPolicy::checkpoint())
+            .expect("special files in excluded directory are tolerated");
+        assert!(
+            report
+                .skipped_files
+                .contains(&PathBuf::from("node_modules/.cache/worker.pipe"))
+        );
+        assert!(
+            report
+                .skipped_files
+                .contains(&PathBuf::from("node_modules/.cache/language-server.sock"))
+        );
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|entry| entry.relative_path() == Path::new("node_modules/.cache/worker.pipe"))
+        );
+        assert!(
+            !report.entries.iter().any(|entry| entry.relative_path()
+                == Path::new("node_modules/.cache/language-server.sock"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_outside_excluded_directories_remains_unsupported() {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("workspace");
+        fs::create_dir_all(&root).expect("create workspace");
+        let fifo = root.join("worker.pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let result = scan_workspace_report(&root, &ScanPolicy::checkpoint());
+        assert!(
+            matches!(result, Err(Error::UnsupportedFileType { kind: "FIFO", .. })),
             "{result:?}"
         );
     }

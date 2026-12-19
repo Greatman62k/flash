@@ -329,7 +329,7 @@ fn build_tree_parts(
 
     batch.finish(vault)?;
     let root_tree = write_tree(vault, &root)?;
-    Ok((root_tree, scan.skipped_large_files))
+    Ok((root_tree, scan.skipped_files))
 }
 
 /// Drop cache entries below the workspace that the scan no longer finds, so
@@ -517,9 +517,7 @@ fn ensure_unchanged(
     after: &ScanReport,
     captured: &HashMap<PathBuf, ObjectId>,
 ) -> Result<()> {
-    if before.entries.len() != after.entries.len()
-        || before.skipped_large_files != after.skipped_large_files
-    {
+    if before.entries.len() != after.entries.len() || before.skipped_files != after.skipped_files {
         return Err(Error::WorkspaceChanged {
             path: first_difference(before, after),
         });
@@ -690,7 +688,7 @@ mod tests {
         );
         let report = ScanReport {
             entries: vec![entry.clone()],
-            skipped_large_files: Vec::new(),
+            skipped_files: Vec::new(),
         };
         let mut captured = HashMap::new();
         captured.insert(
@@ -728,11 +726,11 @@ mod tests {
         );
         let before = ScanReport {
             entries: vec![left],
-            skipped_large_files: Vec::new(),
+            skipped_files: Vec::new(),
         };
         let after = ScanReport {
             entries: vec![right],
-            skipped_large_files: Vec::new(),
+            skipped_files: Vec::new(),
         };
         assert!(matches!(
             ensure_unchanged(&before, &after, &HashMap::new()),

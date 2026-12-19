@@ -12,9 +12,17 @@ use flash_engine::ObjectId;
 
 static NEXT_METADATA_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Resolve the Flash home directory.
+/// Resolve the Flash home directory for the CLI and the background service.
+///
+/// The Git guard and the `rm`/`mv` shims must use `trust::trusted_home` instead:
+/// they run under whatever environment the caller built.
 pub fn flash_home() -> Result<PathBuf> {
-    if let Some(home) = env::var_os("FLASH_HOME") {
+    flash_home_from(env::var_os("FLASH_HOME"))
+}
+
+/// Resolve the Flash home from a `FLASH_HOME` value, or the platform default.
+pub(crate) fn flash_home_from(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(home) = value {
         if home.is_empty() {
             bail!("FLASH_HOME is empty; set it to an absolute directory");
         }
@@ -58,14 +66,14 @@ pub fn vault_path(home: &Path, workspace: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn path_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
 
     path.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
-fn path_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
 }
 
@@ -349,7 +357,7 @@ fn trim_newline(bytes: &[u8]) -> &[u8] {
 }
 
 #[cfg(unix)]
-fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
@@ -357,7 +365,7 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
 }
 
 #[cfg(not(unix))]
-fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))

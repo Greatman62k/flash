@@ -19,8 +19,8 @@ pub use checkpoint::{
 };
 pub use error::{Error, Result};
 pub use history::{
-    HistoryEntry, PathHistoryEntry, history, history_for_path, latest_guard_snapshot,
-    snapshot_at_or_before,
+    HistoryEntry, PathHistoryEntry, earlier_guard_snapshots, history, history_for_path,
+    latest_guard_snapshot, snapshot_at_or_before,
 };
 pub use restore::{
     RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,

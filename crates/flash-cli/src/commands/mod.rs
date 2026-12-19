@@ -18,7 +18,9 @@ pub mod restore;
 pub mod run;
 pub mod setup;
 pub mod status;
+mod status_headline;
 pub mod undo;
+mod undo_snapshot;
 
 /// Instant undo for your whole workspace.
 #[derive(Debug, Parser)]
@@ -36,14 +38,20 @@ pub struct Cli {
 /// Commands available in this build.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Set up the Git wrapper, shell hooks, run shims and background service.
+    /// Set up the Git wrapper, shell hooks, run shims, home registration and background service.
     Setup {
         /// Install only a system-wide /usr/local/bin/git wrapper (needs write access; run with sudo).
         #[arg(long)]
         system: bool,
+        /// Do not install or start a background watcher service.
+        #[arg(long, conflicts_with = "system")]
+        no_service: bool,
+        /// Also pin this Flash home in /etc/flash/HOME for container users without passwd entries (requires root).
+        #[arg(long, requires = "no_service", conflicts_with = "system")]
+        system_home: bool,
     },
 
-    /// Run a command with Flash's Git wrapper, BASH_ENV and run shims active.
+    /// Run a command with Flash's wrapper, run shims, BASH_ENV and registered home active.
     Run {
         /// Command and arguments to run; use -- before a command that starts with '-'.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -101,6 +109,9 @@ pub enum Command {
         /// Print one JSON result object.
         #[arg(long)]
         json: bool,
+        /// Restore even if protection was switched off after that snapshot.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Show protection health, last check age, capture lag, disk use and skipped files.
@@ -110,7 +121,7 @@ pub enum Command {
         json: bool,
     },
 
-    /// Diagnose wrapper, shell probes, service, watch limits, disk and current project.
+    /// Diagnose wrapper, shell probes, service, home registration, watch limits, disk and current project.
     Doctor {
         /// Print one JSON report object.
         #[arg(long)]
@@ -142,7 +153,11 @@ pub fn run(args: Vec<OsString>) -> u8 {
     };
 
     match cli.command {
-        Command::Setup { system } => setup::run(system),
+        Command::Setup {
+            system,
+            no_service,
+            system_home,
+        } => setup::run(system, no_service, system_home),
         Command::Run { command } => run::run(&command),
         Command::On => on::run(),
         Command::Off => off::run(),
@@ -165,7 +180,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
             yes,
             json,
         ),
-        Command::Undo { yes, json } => undo::run(yes, json),
+        Command::Undo { yes, json, force } => undo::run(yes, json, force),
         Command::Status { json } => status::run(json),
         Command::Doctor { json } => doctor::run(json),
         Command::Daemon => daemon::run(),

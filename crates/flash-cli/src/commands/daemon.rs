@@ -9,7 +9,9 @@ use flash_engine::{
     DEFAULT_RETENTION_MS, GcReport, Vault, WatchConfig, WatcherHandle, collect_garbage,
 };
 
+use crate::alerts::Alerts;
 use crate::project;
+use crate::trust;
 
 const SYNC_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_BACKOFF_SECS: u64 = 60;
@@ -29,6 +31,7 @@ struct DaemonState {
     last_tracked_refresh: HashMap<PathBuf, Instant>,
     gc_runs: HashMap<PathBuf, mpsc::Receiver<std::result::Result<GcReport, String>>>,
     last_gc: HashMap<PathBuf, Instant>,
+    alerts: Alerts,
 }
 
 struct ProjectFailure {
@@ -47,7 +50,7 @@ pub fn run() -> u8 {
 }
 
 fn run_daemon() -> Result<()> {
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let _lock = project::acquire_daemon_lock(&home)?;
     let heartbeat_home = home.clone();
     thread::spawn(move || {
@@ -70,6 +73,10 @@ fn run_daemon() -> Result<()> {
 fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<()> {
     let report = project::enrolled_projects_report(home)?;
     report_metadata_errors(state, report.errors, now);
+    let trust_dir = trust::trust_dir().ok().flatten();
+    state
+        .alerts
+        .tick(home, trust_dir.as_deref(), &report.projects, now);
     poll_tracked_refreshes(state);
     poll_gc_runs(state);
 

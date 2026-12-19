@@ -32,6 +32,11 @@ pub struct GcReport {
 }
 
 /// Remove objects not needed by retained, latest, or latest-guard snapshots.
+///
+/// Snapshots from HEAD through the latest Guard are retained even when they
+/// predate the retention window: `latest_guard_snapshot()` discovers the
+/// Guard by following parent links from HEAD, so pruning an intermediate
+/// snapshot would make `flash undo` lose its recovery point.
 pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<GcReport> {
     let _lock = vault.lock()?;
     let entries = history(vault)?;
@@ -42,8 +47,8 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
     for (index, entry) in entries.iter().enumerate() {
         let recent = entry.snapshot.time_ms.saturating_add(retention_ms) >= now_ms;
         let latest = index == 0;
-        let chain_to_guard = latest_guard.is_some_and(|guard_index| index <= guard_index);
-        if recent || latest || chain_to_guard {
+        let required_to_reach_guard = latest_guard.is_some_and(|guard_index| index <= guard_index);
+        if recent || latest || required_to_reach_guard {
             kept.insert(entry.id);
         }
     }

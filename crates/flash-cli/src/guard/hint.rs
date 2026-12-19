@@ -1,0 +1,276 @@
+//! The reason and next step printed under a BLOCKED line.
+//!
+//! A caller with no terminal is usually an agent. It must learn why Git was
+//! blocked, but it must not be handed a way round Flash: `allow-once`, `off`
+//! and running the real tool directly are for a person to decide.
+
+use std::fmt;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use anyhow::Error;
+
+/// Git keeps this repository's data outside the project directory (a linked
+/// worktree or a submodule), so a checkpoint of the project cannot cover it.
+#[derive(Debug)]
+pub(super) struct ExternalGitMetadata {
+    pub(super) root: PathBuf,
+    pub(super) git_dir: PathBuf,
+}
+
+impl fmt::Display for ExternalGitMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Git metadata for {} lives outside the project at {}; Flash cannot checkpoint linked worktrees or submodules yet",
+            self.root.display(),
+            self.git_dir.display()
+        )
+    }
+}
+
+impl std::error::Error for ExternalGitMetadata {}
+
+/// Flash enrolled this project, but its vault is gone. Enrolling it again would
+/// run the command with the earlier checkpoints lost, so the command is blocked.
+#[derive(Debug)]
+pub(super) struct VaultMissing {
+    pub(super) root: PathBuf,
+    pub(super) vault: PathBuf,
+}
+
+impl fmt::Display for VaultMissing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} was protected by Flash, but its vault {} is gone, so the earlier history is lost",
+            self.root.display(),
+            self.vault.display()
+        )
+    }
+}
+
+impl std::error::Error for VaultMissing {}
+
+/// An alias that cannot be resolved to a known Git command.
+pub(super) fn unresolvable_alias() -> Error {
+    anyhow::anyhow!("alias cannot be resolved safely, so Flash cannot checkpoint this command")
+}
+
+/// The whole error chain on one line: the outer context, then every cause.
+pub(crate) fn reason_text(error: &Error) -> String {
+    format!("{error:#}")
+}
+
+/// A person is at a terminal only when both stdin and stderr are terminals and
+/// `flash allow-once` could ask them (a controlling terminal exists). A caller
+/// holding a terminal as stdin and stderr but with no controlling terminal would
+/// be refused by `allow-once`, so it is not offered.
+pub(crate) fn caller_is_interactive() -> bool {
+    is_interactive(
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+        crate::confirm::terminal_available,
+    )
+}
+
+fn is_interactive(stdin_tty: bool, stderr_tty: bool, can_confirm: impl FnOnce() -> bool) -> bool {
+    stdin_tty && stderr_tty && can_confirm()
+}
+
+/// What to do next, worded for whoever is reading the block.
+pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
+    match (kind_of(error), interactive) {
+        (Kind::LowDisk, true) => "free space, or run `flash allow-once`",
+        (Kind::LowDisk, false) => {
+            "free disk space and retry; if it keeps failing, tell the user why Git was blocked and let them decide"
+        }
+        (Kind::ExternalMetadata, true) => {
+            "Flash cannot checkpoint linked worktrees or submodules yet; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
+        }
+        (Kind::ExternalMetadata, false) => {
+            "Flash cannot checkpoint linked worktrees or submodules yet, so this stays blocked; tell the user and let them decide. Do not work around Flash"
+        }
+        (Kind::VaultMissing, true) => {
+            "run `flash on` to start a new vault; the earlier history is lost and cannot be recovered"
+        }
+        (Kind::VaultMissing, false) => {
+            "tell the user this project's Flash vault was deleted and its earlier history is lost; `flash on` would start a new vault, and that is their decision. Do not work around Flash"
+        }
+        (Kind::WorkspaceChanging, true) => {
+            "something is still writing to the project; pause the build, dev server or watcher and retry, or run `flash allow-once`"
+        }
+        (Kind::WorkspaceChanging, false) => {
+            "something is still writing to the project; pause the build, dev server or watcher and retry; if it keeps failing, tell the user why Git was blocked"
+        }
+        (Kind::Other, true) => "fix the problem and retry, or run `flash allow-once`",
+        (Kind::Other, false) => {
+            "fix the problem and retry; if it keeps failing, tell the user why Git was blocked and let them decide. Do not work around Flash"
+        }
+    }
+}
+
+/// What to do next for a blocked `rm` or `mv` under `flash run`.
+pub(crate) fn shim_hint(interactive: bool) -> &'static str {
+    if interactive {
+        "fix the problem or run the real tool directly"
+    } else {
+        "fix the problem and retry; if it keeps failing, tell the user why it was blocked and let them decide. Do not work around Flash"
+    }
+}
+
+enum Kind {
+    LowDisk,
+    ExternalMetadata,
+    VaultMissing,
+    WorkspaceChanging,
+    Other,
+}
+
+fn kind_of(error: &Error) -> Kind {
+    for cause in error.chain() {
+        if let Some(engine) = cause.downcast_ref::<flash_engine::Error>() {
+            match engine {
+                flash_engine::Error::LowDiskSpace { .. } => return Kind::LowDisk,
+                flash_engine::Error::WorkspaceChanged { .. } => return Kind::WorkspaceChanging,
+                _ => {}
+            }
+        }
+        if cause.downcast_ref::<ExternalGitMetadata>().is_some() {
+            return Kind::ExternalMetadata;
+        }
+        if cause.downcast_ref::<VaultMissing>().is_some() {
+            return Kind::VaultMissing;
+        }
+    }
+    Kind::Other
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn external() -> Error {
+        Error::from(ExternalGitMetadata {
+            root: PathBuf::from("/work/wt"),
+            git_dir: PathBuf::from("/work/main/.git/worktrees/wt"),
+        })
+    }
+
+    fn vault_missing() -> Error {
+        Error::from(VaultMissing {
+            root: PathBuf::from("/work/repo"),
+            vault: PathBuf::from("/home/u/flash/projects/abc"),
+        })
+    }
+
+    #[test]
+    fn a_missing_vault_names_the_path_and_the_lost_history() {
+        let reason = reason_text(&vault_missing().context("outer"));
+        assert!(reason.contains("/home/u/flash/projects/abc"), "{reason}");
+        assert!(reason.contains("earlier history is lost"), "{reason}");
+    }
+
+    #[test]
+    fn a_missing_vault_never_offers_allow_once() {
+        for interactive in [true, false] {
+            let hint = block_hint(&vault_missing(), interactive);
+            assert!(!hint.contains("allow-once"), "{hint}");
+            assert!(hint.contains("flash on"), "{hint}");
+            assert!(hint.contains("lost"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn the_reason_shows_the_outer_context_and_the_cause() {
+        let error = Error::from(flash_engine::Error::UnsupportedFileType {
+            path: PathBuf::from("/work/pipe"),
+            kind: "FIFO",
+        })
+        .context("checkpoint failed; Git was not run");
+        let reason = reason_text(&error);
+        assert!(
+            reason.starts_with("checkpoint failed; Git was not run"),
+            "{reason}"
+        );
+        assert!(reason.contains("/work/pipe"), "{reason}");
+        assert!(reason.contains("FIFO"), "{reason}");
+    }
+
+    #[test]
+    fn a_checkpoint_that_kept_seeing_changes_says_what_to_do() {
+        let error = Error::from(flash_engine::Error::WorkspaceChanged {
+            path: PathBuf::from("target/out/a.o"),
+        })
+        .context("checkpoint failed; Git was not run");
+        let hint = block_hint(&error, true);
+        assert!(hint.contains("still writing"), "{hint}");
+        assert!(hint.contains("flash allow-once"), "{hint}");
+    }
+
+    #[test]
+    fn other_failures_keep_the_general_hint_for_a_person() {
+        let error = anyhow::anyhow!("something else broke");
+        assert_eq!(
+            block_hint(&error, true),
+            "fix the problem and retry, or run `flash allow-once`"
+        );
+    }
+
+    #[test]
+    fn external_git_metadata_is_found_through_context_layers() {
+        let error = external().context("outer");
+        assert!(block_hint(&error, true).contains("linked worktrees or submodules"));
+        assert!(block_hint(&error, false).contains("linked worktrees or submodules"));
+    }
+
+    #[test]
+    fn external_git_metadata_reason_keeps_the_wording_other_tools_rely_on() {
+        let reason = reason_text(&external());
+        assert!(reason.contains("outside the project"), "{reason}");
+        assert!(
+            reason.contains("linked worktrees or submodules"),
+            "{reason}"
+        );
+        assert!(!reason.contains("does not guard"), "{reason}");
+    }
+
+    #[test]
+    fn no_hint_for_a_non_terminal_caller_offers_a_way_round_flash() {
+        let errors = [
+            Error::from(flash_engine::Error::WorkspaceChanged {
+                path: PathBuf::from("a"),
+            }),
+            external(),
+            vault_missing(),
+            anyhow::anyhow!("something else broke"),
+            unresolvable_alias(),
+        ];
+        for error in &errors {
+            let hint = block_hint(error, false);
+            assert!(!hint.contains("allow-once"), "{hint}");
+            assert!(!hint.contains("flash off"), "{hint}");
+            assert!(!hint.contains("real"), "{hint}");
+            assert!(hint.contains("tell the user"), "{hint}");
+        }
+        assert!(!shim_hint(false).contains("directly"));
+        assert!(shim_hint(false).contains("tell the user"));
+    }
+
+    #[test]
+    fn a_caller_is_interactive_only_if_allow_once_could_ask_it() {
+        assert!(is_interactive(true, true, || true));
+        assert!(!is_interactive(true, true, || false));
+        assert!(!is_interactive(false, true, || true));
+        assert!(!is_interactive(true, false, || true));
+        // The terminal is only probed when both streams are terminals.
+        assert!(!is_interactive(false, false, || panic!("probed")));
+    }
+
+    #[test]
+    fn the_alias_error_does_not_suggest_running_real_git() {
+        let reason = reason_text(&unresolvable_alias());
+        assert!(!reason.contains("real Git"), "{reason}");
+        assert!(!reason.contains("flash off"), "{reason}");
+    }
+}

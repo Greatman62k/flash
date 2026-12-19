@@ -59,6 +59,7 @@ pub(crate) fn check_shells(
     paths: &SetupPaths,
     current_path: Option<&OsStr>,
     report: &mut DoctorReport,
+    preserve_current_path: bool,
 ) {
     let home = match home_dir() {
         Ok(home) => home,
@@ -71,14 +72,19 @@ pub(crate) fn check_shells(
             return;
         }
     };
-    let probe_path = probe_path(paths, current_path);
+    let probe_path = if preserve_current_path {
+        probe_path_with_wrapper(paths, current_path)
+    } else {
+        probe_path(paths, current_path)
+    };
+    let bash_env = std::env::var_os("BASH_ENV");
     let wrapper = paths.flash_home.join("bin/git");
     for spec in PROBES {
         let Some(shell) = find_program(&probe_path, spec.program) else {
             report.add_state(spec.name, DoctorCheckState::Skip, Vec::new());
             continue;
         };
-        match run_shell_probe(&shell, spec.args, &home, &probe_path) {
+        match run_shell_probe(&shell, spec.args, &home, &probe_path, bash_env.as_deref()) {
             Ok(bytes) => match last_line_path(&bytes) {
                 Some(candidate)
                     if is_wrapper_path(&candidate, &wrapper, &paths.current_exe) =>
@@ -177,6 +183,27 @@ fn probe_path(paths: &SetupPaths, current_path: Option<&OsStr>) -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| default_path_os())
 }
 
+/// Build a child-shell PATH for an image/runtime whose PATH is configured
+/// outside per-user shell startup files. Keep the wrapper directory from the
+/// environment, then append standard directories so `bash`, `sh`, and other
+/// available shells can still be located when PATH contains only the wrapper.
+fn probe_path_with_wrapper(paths: &SetupPaths, current_path: Option<&OsStr>) -> OsString {
+    let mut dirs: Vec<PathBuf> = current_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    for dir in default_path_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(paths.flash_home.join("bin"));
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| default_path_os())
+}
+
 fn default_path_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -231,6 +258,7 @@ fn run_shell_probe(
     args: &[&str],
     home: &Path,
     path_env: &OsStr,
+    bash_env: Option<&OsStr>,
 ) -> Result<Vec<u8>, String> {
     let mut command = Command::new(shell);
     command
@@ -247,6 +275,9 @@ fn run_shell_probe(
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(value) = bash_env {
+        command.env("BASH_ENV", value);
     }
     let mut child = command
         .spawn()
@@ -350,6 +381,25 @@ mod tests {
         let wrapper = paths.flash_home.join("bin");
         let probed = probe_path(&paths, Some(wrapper.as_os_str()));
         assert!(std::env::split_paths(&probed).next().is_some());
+    }
+
+    #[test]
+    fn container_probe_path_preserves_the_image_wrapper_path() {
+        let temp = tempdir().expect("temp dir");
+        let paths = SetupPaths {
+            flash_home: temp.path().join("flash-home"),
+            real_git: temp.path().join("real-git"),
+            current_exe: temp.path().join("flash"),
+            shell_files: Vec::new(),
+        };
+        let wrapper = paths.flash_home.join("bin");
+        let path_env = std::env::join_paths([&wrapper, Path::new("/usr/bin"), Path::new("/bin")])
+            .expect("join PATH");
+        let probed = probe_path_with_wrapper(&paths, Some(path_env.as_os_str()));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&probed).collect();
+        assert_eq!(dirs[0], wrapper);
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        assert!(dirs.contains(&PathBuf::from("/bin")));
     }
 
     #[test]

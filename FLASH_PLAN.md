@@ -67,13 +67,13 @@ Why someone picks it over other tools:
 |---|---|
 | `flash setup` | Once per machine: Git wrapper, background service, checks |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, protection lag, disk used, skipped files |
+| `flash status` | Health, protection state, last check age, capture lag, disk used, skipped files |
 | `flash log [path]` | Snapshots and file versions |
 | `flash checkpoint` | Save now |
 | `flash undo` | Return to the state before the last guarded command |
 | `flash restore <id or --at time> [paths] [--to DIR]` | Recover any earlier state |
 | `flash allow-once` | Let the next blocked command run (interactive terminal only) |
-| `flash doctor` | Diagnose wrapper, service, watch limits, disk |
+| `flash doctor` | Diagnose wrapper, shell coverage, service, home registration, watch limits, disk, project protection |
 
 The first Git command in a new repository starts protection, unless the root is `$HOME` or `/`,
 or disk space is too low.
@@ -83,6 +83,10 @@ A block reads:
     flash: BLOCKED git clean -fdx
       reason: not enough disk space to save the workspace
       next:   free space, or run `flash allow-once`
+
+`reason` prints the whole error chain, outer context first, so a FIFO or socket shows its path. `next`
+is worded for the reader: a caller without a terminal (usually an agent) is told to tell the user and
+is not offered `flash allow-once`, `flash off` or running the real tool directly.
 
 ---
 
@@ -147,10 +151,13 @@ as unstable. Hash the temp copy, fsync, rename into `objects/`.
 Safe commands pass straight to the real Git (path saved at setup).
 
 Guarded: `reset`, `clean` (not dry run), `checkout`, `switch`, `restore`, `rm`, `mv -f`,
-`stash` (not `list`/`show`), `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`, `apply`,
+`stash` (except `list`/`show` without output-file options; `--` pathspecs are not subcommands), `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`, `apply`,
 `commit --amend`, `branch -d/-D/-f/-M`, `tag -d/-f`, `reflog expire/delete`, `gc`, `prune`,
 `filter-branch`, `filter-repo`, `update-ref`, `read-tree`, `checkout-index`, `worktree remove`,
-`submodule update/deinit`. Handle global options (`-C`, `--git-dir`, ...) and aliases; aliases
+branch-creating or forced/locked `worktree add`, push to the current repository, `push -u`,
+metadata-redirecting `git init`, output-file options on read commands, and explicit external Git
+helpers or command-executing Git configuration.
+Handle global options (`-C`, `--git-dir`, ...) and aliases; aliases
 starting with `!` are guarded.
 
 A checkpoint captures the whole workspace, including ignored folders and `.git` (not lock files).
@@ -168,15 +175,19 @@ or `.git` lives outside the project (linked worktrees).
 
 ### Self-management
 - systemd user service (Linux) or launchd agent (macOS), restarted on failure.
-- Keep 7 days of history. Garbage collection runs under the lock and never removes the latest
-  snapshot or the latest guard snapshot and what they use. The daemon runs GC at startup and
-  hourly for each protected project.
+- Keep a rolling 7-day history. Garbage collection runs under the lock and never removes the
+  latest snapshot, the latest Guard snapshot, or the parent-chain snapshots between HEAD and that
+  Guard (which `undo` needs to find it), plus the objects those snapshots use. This required chain
+  can be older than 7 days. The daemon runs GC at startup and hourly for each protected project.
 - Free-space floor 2 GiB: stop saving, show it in `status`, block guarded commands.
-- Put the wrapper on PATH for interactive and login shells; non-interactive bash needs `BASH_ENV` in the parent environment (documented limit). `doctor` checks PATH order, hook content and service health.
+- Put the wrapper on PATH for interactive and login shells; non-interactive bash needs `BASH_ENV` in the parent environment (documented limit). `doctor` checks PATH order, shell probes, hook content, service health and home registration.
 
 ### Honest limits (copy into the README)
 - Calling `/usr/bin/git` or a Git library skips the guard.
-- `rm -rf` and scripts are covered by the timeline only: you get the last saved version.
+- Direct `rm -rf` calls and scripts launched outside `flash run` are covered by the timeline only;
+  `flash run`'s `rm`/`mv` shims checkpoint affected enrolled workspaces first. Calling `/bin/rm`
+  directly or using a non-shell filesystem API bypasses those shims. Undo restores the enrolled
+  workspace, not side effects on paths outside it when a move crosses the workspace boundary.
 - Changes made and destroyed within the protection lag are lost.
 - Ignored folders that are not watched are saved at checkpoints only.
 - macOS extended attributes and file flags are not preserved.

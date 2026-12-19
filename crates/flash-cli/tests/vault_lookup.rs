@@ -287,13 +287,27 @@ fn checkpoint_off_and_allow_once_work_after_git_directory_is_deleted() {
         String::from_utf8_lossy(&checkpoint_output.stdout)
     );
 
-    let allow_once = flash(&home, &workspace, &["allow-once"]);
+    let allow_once = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .env("FLASH_TEST_TTY", "none")
+        .arg("allow-once")
+        .output()
+        .expect("run allow-once");
     assert!(!allow_once.status.success());
     let stderr = String::from_utf8_lossy(&allow_once.stderr);
-    assert!(stderr.contains("interactive terminal"), "{stderr}");
+    assert!(stderr.contains("needs a person at a terminal"), "{stderr}");
     assert!(!stderr.contains("not inside a Git repository"), "{stderr}");
 
-    let off = flash(&home, &workspace, &["off"]);
+    let yes = temp.path().join("yes");
+    fs::write(&yes, b"y\n").expect("write answer");
+    let off = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .env("FLASH_TEST_TTY", &yes)
+        .arg("off")
+        .output()
+        .expect("run off");
     assert!(
         off.status.success(),
         "{}",

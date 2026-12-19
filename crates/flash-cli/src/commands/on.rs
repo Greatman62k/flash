@@ -7,7 +7,11 @@ use flash_engine::watch::WatcherStatus;
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::output::{Tone, Ui};
-use crate::project;
+use crate::{enrolled, events, external_git, project, trust};
+
+/// Label of the Baseline snapshot saved when protection comes back on after
+/// `flash off`. `flash undo` reads it as the end of an unprotected period.
+pub(crate) const AFTER_OFF_LABEL: &str = "on (after off)";
 
 const DEFAULT_READY_WAIT_MS: u64 = 10_000;
 const MAX_READY_WAIT_MS: u64 = 60_000;
@@ -28,9 +32,23 @@ pub fn run() -> u8 {
 fn run_on() -> Result<bool> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
-    let vault_root = project::vault_path(&home, &workspace)?;
+    let started = start_protection(&mut ui, &home, &workspace)?;
+    // Linked worktrees, submodules and separate Git directories get a vault, but
+    // their guarded Git commands stay blocked. Say so after whatever was said
+    // above, so "protecting" is never the last word. The exit status is not
+    // changed: the vault is useful and `git worktree remove` relies on it.
+    if let Some(warning) = external_git::warning_for(&workspace) {
+        let _ = ui.styled_line(Tone::Warn, format_args!("flash: {warning}"))?;
+    }
+    Ok(started)
+}
+
+fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> {
+    let vault_root = project::vault_path(home, workspace)?;
+    // A vault that vanished leaves its record behind; say what that cost.
+    let vault_vanished = !vault_root.is_dir() && enrolled::exists(home, workspace)?;
     let vault = Vault::create(&vault_root)?;
     if vault.read_head()?.is_none() {
         // Do not let the daemon discover a half-enrolled vault before its
@@ -39,21 +57,44 @@ fn run_on() -> Result<bool> {
         ui.long_step("Saving baseline snapshot", || {
             Ok(checkpoint(
                 &vault,
-                &workspace,
+                workspace,
                 SnapshotKind::Baseline,
                 Some("on".to_string()),
+            )?)
+        })?;
+    }
+    if project::is_disabled(&vault_root) {
+        // Mark where the unprotected period ended before the marker goes, so a
+        // failure here leaves protection visibly off. `undo` uses this to tell
+        // a snapshot from before the gap from one after it.
+        ui.long_step("Saving snapshot after protection was off", || {
+            Ok(checkpoint(
+                &vault,
+                workspace,
+                SnapshotKind::Baseline,
+                Some(AFTER_OFF_LABEL.to_string()),
             )?)
         })?;
     }
     // Enroll only after the baseline exists so the daemon cannot race us with
     // a second first snapshot.
     ui.step("Enrolling project", || {
-        project::write_workspace(&vault_root, &workspace)?;
-        project::enable(&vault_root)
+        project::write_workspace(&vault_root, workspace)?;
+        project::enable(&vault_root)?;
+        enrolled::refresh(home, workspace)
     })?;
+    if vault_vanished {
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!(
+                "flash: this project's earlier vault was deleted; a new one was created and the earlier history is lost"
+            ),
+        )?;
+    }
+    events::record_best_effort(home, "on", Some(workspace), "");
 
     let request_ms = current_ms();
-    if !project::daemon_is_fresh(&home, request_ms, DAEMON_FRESH_MS) {
+    if !project::daemon_is_fresh(home, request_ms, DAEMON_FRESH_MS) {
         let _ = project::clear_activation(&vault_root);
         let _ = ui.styled_line(
             Tone::Fail,
@@ -63,7 +104,7 @@ fn run_on() -> Result<bool> {
     }
 
     project::write_activation(&vault_root, request_ms)?;
-    let ready = wait_for_watcher(&vault_root, request_ms, ready_wait_ms(), &mut ui);
+    let ready = wait_for_watcher(&vault_root, request_ms, ready_wait_ms(), ui);
     let _ = project::clear_activation(&vault_root);
     let Some(status) = ready else {
         let started = WatcherStatus::read(&vault_root)
@@ -113,10 +154,17 @@ fn run_on() -> Result<bool> {
         )?;
         return Ok(false);
     }
-    let _ = ui.styled_line(
-        Tone::Ok,
-        format_args!("flash: protecting {}", workspace.display()),
-    )?;
+    if external_git::warning_for(workspace).is_some() {
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!("flash: timeline only: guarded Git commands are blocked in this checkout"),
+        )?;
+    } else {
+        let _ = ui.styled_line(
+            Tone::Ok,
+            format_args!("flash: protecting {}", workspace.display()),
+        )?;
+    }
     Ok(true)
 }
 

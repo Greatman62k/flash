@@ -68,6 +68,19 @@ fn setup_command_exposes_system_flag() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--system"), "{stdout}");
+    assert!(stdout.contains("--no-service"), "{stdout}");
+    assert!(stdout.contains("--system-home"), "{stdout}");
+}
+
+#[test]
+fn system_home_requires_no_service() {
+    let output = flash()
+        .args(["setup", "--system-home"])
+        .output()
+        .expect("run invalid flash setup");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--no-service"), "{stderr}");
 }
 
 #[test]

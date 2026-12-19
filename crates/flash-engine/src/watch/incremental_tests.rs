@@ -299,7 +299,7 @@ fn racy_report(dir: &Path) -> (ScanReport, ScannedEntry, ScannedEntry) {
     let b = racy_entry(dir, "b.txt", b"bravo");
     let report = ScanReport {
         entries: vec![a.clone(), b.clone()],
-        skipped_large_files: Vec::new(),
+        skipped_files: Vec::new(),
     };
     (report, a, b)
 }

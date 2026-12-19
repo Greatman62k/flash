@@ -157,6 +157,6 @@ fn timeline_skips(workspace: &Path, cutoff: u64) -> bool {
     };
     !scan_workspace_report(workspace, &policy)
         .expect("scan with cutoff")
-        .skipped_large_files
+        .skipped_files
         .is_empty()
 }

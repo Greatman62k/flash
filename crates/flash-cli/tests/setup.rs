@@ -194,9 +194,12 @@ fn on_and_off_control_project_protection() {
     let vault = Vault::open(&vault_root).expect("open vault");
     assert_eq!(history(&vault).expect("history").len(), 1);
 
+    let yes = temp.path().join("yes");
+    fs::write(&yes, b"y\n").expect("write answer");
     let off = Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(&workspace)
         .env("FLASH_HOME", &flash_home)
+        .env("FLASH_TEST_TTY", &yes)
         .arg("off")
         .output()
         .expect("run flash off");

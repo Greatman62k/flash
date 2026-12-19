@@ -292,7 +292,12 @@ fn doctor_warns_when_bash_env_is_not_set() {
         Some(&system_bin),
         false,
     );
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("BASH_ENV is not set"), "{stderr}");
 }

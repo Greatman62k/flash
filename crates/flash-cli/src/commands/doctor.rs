@@ -1,8 +1,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use flash_engine::{Vault, project_status};
+use flash_engine::{ProjectStatus, Vault, project_status};
 
+use super::status_headline::{Headline, headline};
+use crate::external_git;
 use crate::json;
 use crate::output::{CheckState, Tone, Ui};
 use crate::project;
@@ -147,20 +149,47 @@ fn print_checks(ui: &mut Ui, checks: &[crate::setup::DoctorCheck]) {
 }
 
 fn run_doctor() -> Result<DoctorReport> {
-    let flash_home = project::flash_home()?;
+    let flash_home = crate::trust::cli_home()?;
     let current_exe = std::env::current_exe().context("find current executable")?;
     let home = home_dir()?;
+    let trust_dir = crate::trust::trust_dir()?;
+    let container_uid = crate::trust::is_system_trust_directory(trust_dir.as_deref());
     let paths = SetupPaths {
         real_git: flash_home.join("real-git"),
         flash_home: flash_home.clone(),
         current_exe,
-        shell_files: shell_files_for(&home),
+        // A uid without a passwd entry has no per-user startup-file context.
+        // Container images provide PATH/BASH_ENV directly instead.
+        shell_files: if container_uid {
+            Vec::new()
+        } else {
+            shell_files_for(&home)
+        },
     };
-    let mut report = doctor_machine(&paths, std::env::var_os("PATH").as_deref());
-    crate::shell_probe::check_shells(&paths, std::env::var_os("PATH").as_deref(), &mut report);
-    if let Err(error) = crate::service::check(&flash_home) {
+    let current_path = std::env::var_os("PATH");
+    let mut report = doctor_machine(&paths, current_path.as_deref());
+    crate::shell_probe::check_shells(&paths, current_path.as_deref(), &mut report, container_uid);
+    if crate::setup::service_was_skipped(&flash_home) {
+        if crate::service::daemon_is_fresh(&flash_home) {
+            report.add_state(
+                "Background service",
+                DoctorCheckState::Ok,
+                vec!["daemon heartbeat is fresh; the foreground daemon may be managed by an external supervisor".to_string()],
+            );
+        } else {
+            report.add_state(
+                "Background service",
+                DoctorCheckState::Skip,
+                vec![
+                    "service installation was intentionally skipped; run `flash daemon` under a supervisor to enable filesystem timeline capture".to_string(),
+                ],
+            );
+        }
+    } else if let Err(error) = crate::service::check(&flash_home) {
         report.add("Background service", vec![error.to_string()]);
     }
+    let (state, problems) = crate::trust::check_registration(trust_dir.as_deref(), &flash_home);
+    report.add_state("Flash home registration", state, problems);
 
     if let Ok(current) = std::env::current_dir()
         && let Ok(workspace) = project::find_workspace_from_vault(&flash_home, &current)
@@ -180,12 +209,22 @@ fn run_doctor() -> Result<DoctorReport> {
         } else {
             match Vault::open(&vault_root) {
                 Ok(vault) => match project_status(&vault, current_ms(), 5_000) {
-                    Ok(status) if !status.protected => project_problems.push(format!(
-                        "project {} is not protected: {}",
-                        workspace.display(),
-                        status.reason.as_deref().unwrap_or("unknown")
-                    )),
-                    Ok(_) => {}
+                    Ok(status) => {
+                        let guard_blocked = external_git::git_dir_outside(&workspace).is_some();
+                        let state = project_protection_diagnostic(
+                            &status,
+                            false,
+                            guard_blocked,
+                            crate::setup::guard_wrapper_is_installed(&flash_home),
+                            crate::service::daemon_is_fresh(&flash_home),
+                        );
+                        match state {
+                            (DoctorCheckState::Ok, _) => {}
+                            (state, messages) => {
+                                report.add_state("Project protection", state, messages);
+                            }
+                        }
+                    }
                     Err(error) => project_problems.push(format!(
                         "cannot read protection status for {}: {error}",
                         workspace.display()
@@ -197,9 +236,51 @@ fn run_doctor() -> Result<DoctorReport> {
                 )),
             }
         }
-        report.add("Project protection", project_problems);
+        if !project_problems.is_empty() {
+            report.add("Project protection", project_problems);
+        } else if !report
+            .checks
+            .iter()
+            .any(|check| check.name == "Project protection")
+        {
+            // The successful project state was added above only when it was
+            // non-OK; make the ordinary protected case visible as an OK row.
+            report.add("Project protection", Vec::new());
+        }
+        if let Some(warning) = external_git::warning_for(&workspace) {
+            report.add_state(
+                "Git metadata location",
+                DoctorCheckState::Warn,
+                vec![warning.to_string()],
+            );
+        }
     }
     Ok(report)
+}
+
+fn project_protection_diagnostic(
+    status: &ProjectStatus,
+    disabled: bool,
+    guard_blocked: bool,
+    guard_installed: bool,
+    daemon_running: bool,
+) -> (DoctorCheckState, Vec<String>) {
+    let headline = headline(
+        status,
+        disabled,
+        guard_blocked,
+        guard_installed,
+        daemon_running,
+    );
+    match headline {
+        Headline::Protected => (DoctorCheckState::Ok, Vec::new()),
+        Headline::GuardOnly | Headline::TimelineOnly => {
+            (DoctorCheckState::Warn, vec![headline.line()])
+        }
+        Headline::Degraded(_) | Headline::NotProtected(_) => {
+            (DoctorCheckState::Fail, vec![headline.line()])
+        }
+    }
 }
 
 fn current_ms() -> u64 {
@@ -448,4 +529,58 @@ pub(crate) fn effective_git(path_env: &OsStr) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+
+    fn healthy() -> ProjectStatus {
+        ProjectStatus {
+            protected: true,
+            reason: None,
+            last_snapshot_ms: Some(1),
+            last_check_age_ms: 0,
+            capture_lag_ms: None,
+            pending: false,
+            last_capture_ms: Some(1),
+            last_reconcile_ms: Some(1),
+            degraded: false,
+            event_error: None,
+            save_error: None,
+            watch_error: None,
+            tracked_files_error: None,
+            status_error: None,
+            disk_bytes: 0,
+            free_bytes: u64::MAX,
+            low_disk: false,
+            skipped_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn doctor_warns_when_the_timeline_is_available_but_the_git_guard_is_blocked() {
+        let (state, messages) = project_protection_diagnostic(&healthy(), false, true, true, true);
+        assert_eq!(state, DoctorCheckState::Warn);
+        assert!(messages[0].contains("timeline only"));
+    }
+
+    #[test]
+    fn doctor_warns_when_only_synchronous_guard_checkpoints_are_available() {
+        let status = ProjectStatus {
+            protected: false,
+            reason: Some("watcher is not running".to_string()),
+            ..healthy()
+        };
+        let (state, messages) = project_protection_diagnostic(&status, false, false, true, false);
+        assert_eq!(state, DoctorCheckState::Warn);
+        assert!(messages[0].contains("guard only"));
+    }
+
+    #[test]
+    fn doctor_fails_when_the_person_has_turned_protection_off() {
+        let (state, messages) = project_protection_diagnostic(&healthy(), true, false, true, true);
+        assert_eq!(state, DoctorCheckState::Fail);
+        assert!(messages[0].contains("protection is off"));
+    }
 }

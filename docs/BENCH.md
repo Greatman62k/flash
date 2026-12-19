@@ -16,15 +16,15 @@ Measured on 2026-12-17 with `scripts/bench.sh`.
 | Idle CPU | ~ 0% | 0.0% | Met |
 | Idle memory | < 100 MB | 3.7 MiB RSS | Met |
 
-The 50k-file checkpoint missed its target in this environment. The benchmark includes the full scan, cache check, tree build, object writes, and snapshot commit.
-
-The ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median wrapper overhead, which also misses the < 10 ms target; the table above is the tmpfs benchmark.
+The 50k-file checkpoint missed its target in this environment. The benchmark includes the full scan, cache check, tree build, object writes, and snapshot commit. The original ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median wrapper overhead (missed the < 10 ms target); the later VM rerun measured 7.090 ms, which is within target. The table above is the tmpfs benchmark.
 
 ## Investigative controlled tests (2026-12-17)
 
 These are direct same-host comparisons, not replacements for the official benchmark above. Each test
-used a fresh throwaway repository and `FLASH_HOME`. The first performance pass was measured before
-object-verification caching and event-path incremental reconciliation; the final pass includes both.
+used a fresh throwaway repository and `FLASH_HOME`. Run these in a clean user/container if a Flash
+home is already registered, because the guard and CLI ignore `FLASH_HOME` once a home is registered.
+The first performance pass was measured before object-verification caching and event-path incremental
+reconciliation; the final pass includes both.
 
 | Test | First pass | Final pass |
 |---|---:|---:|

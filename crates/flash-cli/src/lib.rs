@@ -5,9 +5,15 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+mod alerts;
 pub mod commands;
+mod confirm;
+pub mod enrolled;
+pub mod events;
+mod external_git;
 pub mod guard;
 mod json;
+mod notify;
 mod output;
 pub mod project;
 pub mod service;
@@ -15,6 +21,7 @@ pub mod setup;
 mod shell_probe;
 mod shim;
 pub mod time;
+pub mod trust;
 
 /// The role the current process was launched as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

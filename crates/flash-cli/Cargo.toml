@@ -18,5 +18,15 @@ flash-engine = { path = "../flash-engine" }
 rustix = { version = "1", features = ["fs"] }
 serde_json = "1"
 
+[features]
+# Lets tests relocate the per-user trust directory with `FLASH_TRUST_DIR`.
+# Never enabled in a normal build; `cargo test` turns it on through the
+# dev-dependency below, so the installed guard cannot be pointed elsewhere.
+test-seams = []
+
 [dev-dependencies]
+flash-cli = { path = ".", features = ["test-seams"] }
 tempfile = "3"
+
+[target."cfg(unix)".dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["user"] }

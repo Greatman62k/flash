@@ -8,7 +8,13 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::project;
+use crate::guard::hint;
+use crate::project::{self, EnrolledProject};
+use crate::trust;
+
+mod mv_args;
+mod targets;
+use targets::{target_paths, targets_affect_workspace};
 
 pub fn run(args: Vec<OsString>) -> u8 {
     let Some(argv0) = args.first() else {
@@ -29,8 +35,10 @@ pub fn run(args: Vec<OsString>) -> u8 {
     };
     if let Err(error) = checkpoint_if_needed(tool, tool_args) {
         eprintln!(
-            "flash: BLOCKED {tool} {}\n  reason: {error}\n  next: fix the problem or run the real tool directly",
-            arguments_text(tool_args)
+            "flash: BLOCKED {tool} {}\n  reason: {}\n  next: {}",
+            arguments_text(tool_args),
+            hint::reason_text(&error),
+            hint::shim_hint(hint::caller_is_interactive())
         );
         return 1;
     }
@@ -39,71 +47,120 @@ pub fn run(args: Vec<OsString>) -> u8 {
 
 fn checkpoint_if_needed(tool: &str, args: &[OsString]) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
-    let Ok(workspace) = project::find_workspace_from_vault(&home, &current) else {
-        return Ok(());
+    // The registered home, not whatever `FLASH_HOME` says: see `trust`.
+    let trusted = trust::trusted_home()?;
+    trusted.announce_ignored();
+    checkpoint_for_home(tool, args, &current, &trusted.path)
+}
+
+fn checkpoint_for_home(tool: &str, args: &[OsString], current: &Path, home: &Path) -> Result<()> {
+    let enrolled = project::enrolled_projects_report(home)?;
+    if !enrolled.errors.is_empty() {
+        bail!(
+            "cannot safely inspect all enrolled workspaces: {}",
+            enrolled.errors.join("; ")
+        );
+    }
+
+    let targets = target_paths(tool, current, args);
+
+    // The vault directory is also where the daemon discovers WORKSPACE. Once
+    // it is deleted, it disappears from that listing, but the separate
+    // enrolment record remains. Never let rm/mv silently operate on such a
+    // workspace without a checkpoint.
+    for (vault_root, workspace) in crate::enrolled::recorded_projects(home)? {
+        if !targets_affect_workspace(&targets, &workspace) {
+            continue;
+        }
+        if !recorded_vault_matches(&vault_root, &workspace)? {
+            bail!(
+                "project {} was enrolled but its vault is missing or incomplete at {}; run `flash on` there to recreate it (earlier history may be lost)",
+                workspace.display(),
+                vault_root.display()
+            );
+        }
+    }
+
+    for project in enrolled.projects {
+        let workspace = match fs::canonicalize(&project.workspace) {
+            Ok(workspace) => workspace,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("resolve enrolled workspace {}", project.workspace.display())
+                });
+            }
+        };
+        if !targets_affect_workspace(&targets, &workspace) {
+            continue;
+        }
+        if project::is_disabled(&project.vault_root) {
+            eprintln!(
+                "flash: protection is OFF for {}; {tool} runs with no checkpoint (the user can turn it back on with `flash on`)",
+                workspace.display()
+            );
+            continue;
+        }
+        checkpoint_project(tool, &project, &workspace)?;
+    }
+    Ok(())
+}
+
+/// A durable record is authoritative even if the vault has been partly
+/// removed. Require a real vault directory and a regular WORKSPACE marker that
+/// still points at the recorded workspace before allowing destructive shims.
+fn recorded_vault_matches(vault_root: &Path, workspace: &Path) -> Result<bool> {
+    let vault_metadata = match fs::symlink_metadata(vault_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("stat vault {}", vault_root.display()));
+        }
     };
-    let vault_root = project::vault_path(&home, &workspace)?;
-    if !vault_root.is_dir() || project::is_disabled(&vault_root) {
-        return Ok(());
+    if !vault_metadata.file_type().is_dir() {
+        return Ok(false);
     }
-    if !targets_protected(&workspace, &current, args) {
-        return Ok(());
+
+    let marker = vault_root.join("WORKSPACE");
+    let marker_metadata = match fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("stat workspace marker {}", marker.display()));
+        }
+    };
+    if !marker_metadata.file_type().is_file() {
+        return Ok(false);
     }
-    let vault = Vault::open(&vault_root)?;
+    let bytes =
+        fs::read(&marker).with_context(|| format!("read workspace marker {}", marker.display()))?;
+    let marked_workspace = project::path_from_bytes(&bytes)
+        .with_context(|| format!("decode workspace marker {}", marker.display()))?;
+    if marked_workspace == workspace {
+        return Ok(true);
+    }
+
+    // Accept equivalent canonical paths for records written by earlier Flash
+    // versions, but do not treat a different workspace as this project's vault.
+    Ok(fs::canonicalize(&marked_workspace)
+        .ok()
+        .is_some_and(|marked| {
+            fs::canonicalize(workspace)
+                .ok()
+                .is_some_and(|recorded| marked == recorded)
+        }))
+}
+
+fn checkpoint_project(tool: &str, project: &EnrolledProject, workspace: &Path) -> Result<()> {
+    let vault = Vault::open(&project.vault_root)?;
     checkpoint(
         &vault,
-        &workspace,
+        workspace,
         SnapshotKind::Guard,
         Some(format!("{tool} shim")),
     )?;
     Ok(())
-}
-
-fn targets_protected(workspace: &Path, _current: &Path, args: &[OsString]) -> bool {
-    let workspace = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut after_separator = false;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if !after_separator && arg == "--" {
-            after_separator = true;
-            continue;
-        }
-        let text = arg.to_str();
-        if !after_separator && text.is_some_and(|value| value.starts_with('-')) {
-            if matches!(text, Some("-t") | Some("--target-directory")) {
-                if let Some(directory) = iter.next()
-                    && path_in_workspace(&workspace, directory)
-                {
-                    return true;
-                }
-            } else if let Some(value) =
-                text.and_then(|value| value.strip_prefix("--target-directory="))
-                && path_in_workspace(&workspace, OsStr::new(value))
-            {
-                return true;
-            }
-            continue;
-        }
-        if path_in_workspace(&workspace, arg) {
-            return true;
-        }
-    }
-    false
-}
-
-fn path_in_workspace(workspace: &Path, arg: &OsStr) -> bool {
-    let path = Path::new(arg);
-    if !path.is_absolute() {
-        return true;
-    }
-    let candidate = fs::canonicalize(path).unwrap_or_else(|_| {
-        path.parent()
-            .and_then(|parent| fs::canonicalize(parent).ok())
-            .and_then(|parent| path.file_name().map(|name| parent.join(name)))
-            .unwrap_or_else(|| path.to_path_buf())
-    });
-    candidate.starts_with(workspace)
 }
 
 fn find_real_tool(tool: &str) -> Result<PathBuf> {
@@ -166,4 +223,102 @@ fn arguments_text(args: &[OsString]) -> String {
         out.push_str(&Path::new(arg).display().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn rm_and_mv_block_a_recorded_workspace_when_its_vault_vanished() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("repo");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&home).expect("create Flash home");
+        let vault = project::vault_path(&home, &workspace).expect("vault path");
+        fs::create_dir_all(&vault).expect("create vault");
+        crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
+        fs::remove_dir_all(&vault).expect("delete vault");
+        let target = workspace.join("important.txt").into_os_string();
+        let rm_args = [target.clone()];
+        let mv_args = [target, temp.path().join("moved.txt").into_os_string()];
+
+        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
+            .expect_err("missing vault must block rm shim");
+        assert!(error.to_string().contains("vault is missing"), "{error:#}");
+        let error = checkpoint_for_home("mv", &mv_args, &workspace, &home)
+            .expect_err("missing vault must block mv shim");
+        assert!(error.to_string().contains("vault is missing"), "{error:#}");
+    }
+
+    #[test]
+    fn rm_and_mv_block_when_a_vault_directory_lost_its_workspace_marker() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("repo");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&home).expect("create Flash home");
+        let vault = project::vault_path(&home, &workspace).expect("vault path");
+        fs::create_dir_all(&vault).expect("create vault");
+        project::write_workspace(&vault, &workspace).expect("write workspace marker");
+        crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
+        fs::remove_file(vault.join("WORKSPACE")).expect("remove workspace marker");
+
+        let rm_args = [workspace.join("important.txt").into_os_string()];
+        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
+            .expect_err("incomplete vault must block rm shim");
+        assert!(
+            error.to_string().contains("vault is missing or incomplete"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn rm_and_mv_block_when_a_vault_marker_points_at_another_workspace() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("repo");
+        let other_workspace = temp.path().join("other-repo");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&other_workspace).expect("create other workspace");
+        fs::create_dir_all(&home).expect("create Flash home");
+        let vault = project::vault_path(&home, &workspace).expect("vault path");
+        fs::create_dir_all(&vault).expect("create vault");
+        project::write_workspace(&vault, &other_workspace).expect("write wrong workspace marker");
+        crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
+
+        let rm_args = [workspace.join("important.txt").into_os_string()];
+        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
+            .expect_err("mismatched vault must block rm shim");
+        assert!(
+            error.to_string().contains("vault is missing or incomplete"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn rm_and_mv_do_not_block_for_a_vanished_vault_outside_the_targets() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("repo");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&home).expect("create Flash home");
+        let vault = project::vault_path(&home, &workspace).expect("vault path");
+        fs::create_dir_all(&vault).expect("create vault");
+        crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
+        fs::remove_dir_all(&vault).expect("delete vault");
+
+        let rm_args = [outside.clone().into_os_string()];
+        checkpoint_for_home("rm", &rm_args, temp.path(), &home)
+            .expect("unrelated rm target should not be blocked");
+        let mv_args = [
+            outside.into_os_string(),
+            temp.path().join("destination.txt").into_os_string(),
+        ];
+        checkpoint_for_home("mv", &mv_args, temp.path(), &home)
+            .expect("unrelated mv target should not be blocked");
+    }
 }

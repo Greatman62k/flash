@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use flash_cli::enrolled;
 use flash_cli::project::{self, vault_path};
 use flash_cli::setup::{SetupPaths, setup_machine, shell_files_for};
 use flash_engine::Vault;
@@ -228,6 +229,40 @@ fn enrolled_workspace(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+fn run_shims_fail_closed_when_a_recorded_workspace_vault_has_vanished() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let file = workspace.join("important.txt");
+    let moved = workspace.join("moved.txt");
+    fs::write(&file, b"keep this file").expect("write file");
+    enrolled::refresh(&flash_home, &workspace).expect("write enrolment record");
+    let vault = vault_path(&flash_home, &workspace).expect("vault path");
+    fs::remove_dir_all(&vault).expect("remove vault");
+
+    let rm = flash_run_in(&workspace, &home, &flash_home, &["rm", "important.txt"]);
+    assert!(!rm.status.success(), "rm unexpectedly succeeded");
+    assert!(String::from_utf8_lossy(&rm.stderr).contains("vault is missing"));
+    assert!(
+        file.exists(),
+        "rm must not delete the file without a checkpoint"
+    );
+
+    let mv = flash_run_in(
+        &workspace,
+        &home,
+        &flash_home,
+        &["mv", "important.txt", "moved.txt"],
+    );
+    assert!(!mv.status.success(), "mv unexpectedly succeeded");
+    assert!(String::from_utf8_lossy(&mv.stderr).contains("vault is missing"));
+    assert!(
+        file.exists(),
+        "mv must not move the file without a checkpoint"
+    );
+    assert!(!moved.exists());
+}
+
+#[test]
 fn run_shim_checkpoints_rm_and_mv_for_undo() {
     let temp = tempfile::tempdir().expect("temp dir");
     let (home, flash_home, workspace) = enrolled_workspace(&temp);
@@ -279,6 +314,137 @@ fn run_shim_checkpoints_rm_and_mv_for_undo() {
     assert!(!workspace.join("moved.txt").exists());
 }
 
+fn flash_undo(workspace: &Path, flash_home: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(workspace)
+        .env("FLASH_HOME", flash_home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run undo")
+}
+
+#[test]
+fn run_shim_checkpoints_absolute_rm_from_outside_the_workspace() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).expect("create outside directory");
+    let removed = workspace.join("absolute-rm.txt");
+    fs::write(&removed, b"rm recovery").expect("write rm target");
+
+    let output = flash_run_in(
+        &outside,
+        &home,
+        &flash_home,
+        &["rm", removed.to_str().expect("utf-8 path")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!removed.exists());
+    let undo = flash_undo(&workspace, &flash_home);
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(
+        fs::read(&removed).expect("read restored target"),
+        b"rm recovery"
+    );
+}
+
+#[test]
+fn run_shim_checkpoints_absolute_mv_source_from_outside_the_workspace() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).expect("create outside directory");
+    let source = workspace.join("absolute-mv-source.txt");
+    let destination = outside.join("absolute-mv-source.txt");
+    fs::write(&source, b"mv source recovery").expect("write source");
+
+    let output = flash_run_in(
+        &outside,
+        &home,
+        &flash_home,
+        &[
+            "mv",
+            source.to_str().expect("utf-8 source"),
+            destination.to_str().expect("utf-8 destination"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(&destination).expect("read external destination"),
+        b"mv source recovery"
+    );
+
+    let undo = flash_undo(&workspace, &flash_home);
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(
+        fs::read(&source).expect("read restored source"),
+        b"mv source recovery"
+    );
+    // Undo restores the enrolled workspace, not side effects outside it.
+    assert_eq!(
+        fs::read(&destination).expect("read external destination"),
+        b"mv source recovery"
+    );
+}
+
+#[test]
+fn run_shim_checkpoints_absolute_mv_destination_from_outside_the_workspace() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (home, flash_home, workspace) = enrolled_workspace(&temp);
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).expect("create outside directory");
+    let source = outside.join("absolute-mv-destination.txt");
+    let destination = workspace.join("absolute-mv-destination.txt");
+    fs::write(&source, b"mv destination recovery").expect("write source");
+    let vault_root = vault_path(&flash_home, &workspace).expect("vault path");
+    let vault = Vault::open(&vault_root).expect("open enrolled vault");
+    let head_before = vault.read_head().expect("read HEAD before external move");
+
+    let output = flash_run_in(
+        &outside,
+        &home,
+        &flash_home,
+        &[
+            "mv",
+            source.to_str().expect("utf-8 source"),
+            destination.to_str().expect("utf-8 destination"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!source.exists());
+    assert!(destination.exists());
+    let head_after = vault
+        .read_head()
+        .expect("read HEAD after external move")
+        .expect("Guard checkpoint must advance HEAD");
+    assert_ne!(Some(head_after), head_before);
+    let snapshot = vault
+        .read_snapshot(head_after)
+        .expect("read Guard snapshot");
+    assert_eq!(snapshot.kind, flash_engine::SnapshotKind::Guard);
+}
+
 #[test]
 fn run_shim_passes_through_outside_a_protected_workspace() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -313,4 +479,9 @@ fn run_shim_blocks_when_the_checkpoint_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("BLOCKED"), "{stderr}");
     assert!(file.exists(), "rm must not run after a failed checkpoint");
+    // The full cause, not just the outer context, and no advice to go around Flash.
+    assert!(stderr.contains("FIFO"), "{stderr}");
+    assert!(stderr.contains(&fifo.display().to_string()), "{stderr}");
+    assert!(!stderr.contains("run the real tool directly"), "{stderr}");
+    assert!(stderr.contains("tell the user"), "{stderr}");
 }

@@ -3,6 +3,7 @@ use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::output::{Tone, Ui};
 use crate::project;
+use crate::trust;
 
 pub fn run() -> u8 {
     match run_checkpoint() {
@@ -17,7 +18,7 @@ pub fn run() -> u8 {
 fn run_checkpoint() -> Result<()> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     let vault = Vault::open(&vault_root).with_context(|| {

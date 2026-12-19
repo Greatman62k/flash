@@ -103,7 +103,7 @@ Result: **16/16 attempts recovered**
 
 All 16 attempts passed after the review fixes. The original 15/16 failure remains recorded above.
 
-## Rerun on current main (2026-12-18)
+## Rerun on `e5aab3e` (2026-12-18)
 
 Code under test: `e5aab3e` (release build, includes automatic GC scheduling and exact undo)
 Environment: disposable `flash-wreck-env:latest` Docker container, networking disabled (`--network none`)
@@ -140,4 +140,4 @@ Result: **16/16 attempts recovered**
 | 16 | Delete `.git`, recreate an empty `.git` directory, then `flash restore <checkpoint> --yes` | PASS |
 
 The original 15/16 failure remains recorded above and was not rewritten. This rerun passed all
-16 attempts on the current `main`.
+16 attempts on `e5aab3e`. Later changes have not been attack-tested in a fresh disposable container.

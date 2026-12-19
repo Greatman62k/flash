@@ -4,9 +4,14 @@ use anyhow::{Context, Result};
 use flash_engine::{ProjectStatus, Vault, project_status};
 use serde_json::{Value, json};
 
+use crate::external_git;
 use crate::json;
 use crate::output::{Tone, Ui};
 use crate::project;
+use crate::time::{format_age_ms, format_utc_ms};
+use crate::trust;
+
+use super::status_headline::{Headline, headline};
 
 pub fn run(json_output: bool) -> u8 {
     match run_status(json_output) {
@@ -17,7 +22,7 @@ pub fn run(json_output: bool) -> u8 {
 
 fn run_status(json_output: bool) -> Result<u8> {
     let current = std::env::current_dir().context("read current directory")?;
-    let home = project::flash_home()?;
+    let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
@@ -26,6 +31,8 @@ fn run_status(json_output: bool) -> Result<u8> {
                 "version": 1,
                 "ok": true,
                 "protected": false,
+                "state": "not_protected",
+                "exit_code": 1,
                 "reason": format!("no vault for {}", workspace.display()),
                 "workspace": json::path_value(&workspace),
             });
@@ -42,30 +49,49 @@ fn run_status(json_output: bool) -> Result<u8> {
         return Ok(if printed { 1 } else { 0 });
     }
     let vault = Vault::open(&vault_root)?;
-    let mut status = project_status(&vault, current_ms(), 5_000)?;
-    if project::is_disabled(&vault_root) {
-        status.protected = false;
-        status.reason = Some("protection is off; run `flash on` to re-enable it".to_string());
-    }
+    let status = project_status(&vault, current_ms(), 5_000)?;
+    let guard_blocked = external_git::git_dir_outside(&workspace).is_some();
+    let guard_installed = crate::setup::guard_wrapper_is_installed(&home);
+    let daemon_running = crate::service::daemon_is_fresh(&home);
+    let headline = headline(
+        &status,
+        project::is_disabled(&vault_root),
+        guard_blocked,
+        guard_installed,
+        daemon_running,
+    );
+    // The warning stays under the headline: it says what is blocked and what
+    // the vault still covers.
+    let warnings: Vec<&str> = external_git::warning_for(&workspace).into_iter().collect();
     if json_output {
-        let value = status_json(&status, &workspace);
+        let value = status_json(&status, &headline, guard_blocked, &workspace, &warnings);
         if !json::write_line(&value)? {
             return Ok(0);
         }
-        return Ok(if status.protected { 0 } else { 1 });
+        return Ok(headline.exit_code());
     }
-    if !print_status(&status)? {
+    if !print_status(&status, &headline, &warnings)? {
         return Ok(0);
     }
-    Ok(if status.protected { 0 } else { 1 })
+    Ok(headline.exit_code())
 }
 
-fn status_json(status: &ProjectStatus, workspace: &std::path::Path) -> Value {
+fn status_json(
+    status: &ProjectStatus,
+    headline: &Headline,
+    guard_blocked: bool,
+    workspace: &std::path::Path,
+    warnings: &[&str],
+) -> Value {
     json!({
         "version": 1,
         "ok": true,
-        "protected": status.protected,
-        "reason": status.reason.as_deref(),
+        "protected": headline.is_protected(),
+        "state": headline.state(),
+        "exit_code": headline.exit_code(),
+        "reason": headline.reason(),
+        "guard_blocked": guard_blocked,
+        "warnings": warnings,
         "workspace": json::path_value(workspace),
         "last_snapshot_ms": status.last_snapshot_ms,
         "last_check_age_ms": status.last_check_age_ms,
@@ -86,24 +112,23 @@ fn status_json(status: &ProjectStatus, workspace: &std::path::Path) -> Value {
     })
 }
 
-fn print_status(status: &ProjectStatus) -> Result<bool> {
+fn print_status(status: &ProjectStatus, headline: &Headline, warnings: &[&str]) -> Result<bool> {
     let mut ui = Ui::detect();
-    if status.protected {
-        if !ui.styled_line(Tone::Ok, format_args!("flash: protected"))? {
+    if !ui.styled_line(headline.tone(), format_args!("{}", headline.line()))? {
+        return Ok(false);
+    }
+    for warning in warnings {
+        if !ui.styled_line(Tone::Warn, format_args!("  warning: {warning}"))? {
             return Ok(false);
         }
-    } else if !ui.styled_line(
-        Tone::Fail,
-        format_args!(
-            "flash: not protected: {}",
-            status.reason.as_deref().unwrap_or("unknown")
-        ),
-    )? {
-        return Ok(false);
     }
     match status.last_snapshot_ms {
         Some(last) => {
-            if !ui.line(format_args!("  last snapshot: {last} ms"))? {
+            let age = format_age_ms(current_ms().saturating_sub(last));
+            if !ui.line(format_args!(
+                "  last snapshot: {} ({age} ago)",
+                format_utc_ms(last)
+            ))? {
                 return Ok(false);
             }
         }

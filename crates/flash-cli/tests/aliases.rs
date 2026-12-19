@@ -394,6 +394,17 @@ fn git_config_count_alias_is_guarded_and_undoable() {
     );
 }
 
+/// Whether this Git lets `alias.whatchanged` replace the deprecated built-in.
+/// Newer Git versions do; Git 2.43 resolves the built-in first and ignores the
+/// alias, so the outcome of the test below depends on the Git version in use.
+fn git_lets_alias_override_whatchanged(workspace: &Path) -> bool {
+    let probe = git(
+        workspace,
+        &["-c", "alias.whatchanged=version", "whatchanged"],
+    );
+    String::from_utf8_lossy(&probe.stdout).starts_with("git version")
+}
+
 #[test]
 fn whatchanged_repo_alias_is_guarded_and_undoable() {
     let temp = tempdir().expect("temp dir");
@@ -407,7 +418,9 @@ fn whatchanged_repo_alias_is_guarded_and_undoable() {
     );
     fs::write(workspace.join("file.txt"), b"uncommitted").expect("write uncommitted");
     let (home, _git_path) = setup_home(&temp);
-    Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+    let vault = vault_path(&home, &workspace).expect("vault path");
+    Vault::create(&vault).expect("create vault");
+    let overridden = git_lets_alias_override_whatchanged(&workspace);
 
     let output = guarded(&home, &workspace, &["whatchanged", "--", "."]);
     assert!(
@@ -415,11 +428,24 @@ fn whatchanged_repo_alias_is_guarded_and_undoable() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        fs::read(workspace.join("file.txt")).expect("read reset file"),
-        b"committed"
+    if overridden {
+        // The alias runs `checkout -- .`: guarded, destructive and undoable.
+        assert_eq!(
+            fs::read(workspace.join("file.txt")).expect("read reset file"),
+            b"committed"
+        );
+        undo(&home, &workspace);
+    }
+    // Without an override Git runs the read-only built-in. Flash still takes
+    // a checkpoint (guarding too much is the safe direction) and the file is
+    // untouched either way.
+    let vault = Vault::open(&vault).expect("open vault");
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("read guard snapshot")
+            .is_some(),
+        "the repository alias for whatchanged must be guarded"
     );
-    undo(&home, &workspace);
     assert_eq!(
         fs::read(workspace.join("file.txt")).expect("read restored file"),
         b"uncommitted"

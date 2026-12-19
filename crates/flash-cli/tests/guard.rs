@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use flash_cli::project::vault_path;
 use flash_engine::Vault;
 use flash_engine::history::latest_guard_snapshot;
+use flash_engine::restore::restore_to_new_dir;
 use tempfile::{TempDir, tempdir};
 
 fn find_git() -> PathBuf {
@@ -130,6 +131,37 @@ fn s7_safe_commands_pass_through_with_same_output_and_exit_code() {
         assert_eq!(guarded.stdout, direct.stdout, "{args:?}");
         assert_eq!(guarded.stderr, direct.stderr, "{args:?}");
     }
+}
+
+#[test]
+fn successful_guard_warns_when_daemon_is_not_running() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    let disposable = workspace.join("disposable.txt");
+    fs::write(&disposable, b"checkpoint before removal").expect("write file");
+    let (home, _git_path) = setup_home(&temp);
+    Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["clean", "-fdx"])
+        .output()
+        .expect("run guarded git");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !disposable.exists(),
+        "Git command still ran after checkpoint"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("background watcher is not running"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]
@@ -509,6 +541,256 @@ fn remote_v_remove_is_guarded() {
 }
 
 #[test]
+fn replacing_a_git_note_is_guarded_and_the_previous_note_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    assert!(
+        git(&workspace, &["notes", "add", "-m", "original note", "HEAD"])
+            .status
+            .success()
+    );
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["notes", "add", "-f", "-m", "replacement note", "HEAD"])
+        .output()
+        .expect("run guarded notes replacement");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&git(&workspace, &["notes", "show", "HEAD"]).stdout).trim(),
+        "replacement note"
+    );
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("guard snapshot before note replacement");
+    let recovered = temp.path().join("recovered-note");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore prior note state");
+    assert_eq!(
+        String::from_utf8_lossy(&git(&recovered, &["notes", "show", "HEAD"]).stdout).trim(),
+        "original note"
+    );
+}
+
+#[test]
+fn changing_a_remote_url_is_guarded_and_the_previous_url_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed");
+    let original_url = "https://example.invalid/original.git";
+    let replacement_url = "https://example.invalid/replacement.git";
+    assert!(
+        git(&workspace, &["remote", "add", "origin", original_url])
+            .status
+            .success()
+    );
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["remote", "set-url", "origin", replacement_url])
+        .output()
+        .expect("run guarded remote set-url");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&git(&workspace, &["remote", "get-url", "origin"]).stdout).trim(),
+        replacement_url
+    );
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("guard snapshot before remote URL change");
+    let recovered = temp.path().join("recovered-remote");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore prior remote config");
+    assert_eq!(
+        String::from_utf8_lossy(&git(&recovered, &["remote", "get-url", "origin"]).stdout).trim(),
+        original_url
+    );
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8_lossy(&git(dir, args).stdout)
+        .trim()
+        .to_string()
+}
+
+/// A committed repository with an `origin` remote that has a `main` branch to track.
+fn repo_with_tracking_candidate(workspace: &Path) -> String {
+    init_repo(workspace);
+    commit_file(workspace, b"committed");
+    assert!(
+        git(
+            workspace,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git"
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git(
+            workspace,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"]
+        )
+        .status
+        .success()
+    );
+    git_text(workspace, &["symbolic-ref", "--short", "HEAD"])
+}
+
+/// Run a guarded `git branch ...`, then restore the latest Guard snapshot to a
+/// new directory and return it so the caller can inspect the pre-command state.
+fn guarded_branch_then_restore_guard(
+    temp: &TempDir,
+    workspace: &Path,
+    args: &[&str],
+    editor: Option<&Path>,
+) -> PathBuf {
+    let (home, _git_path) = setup_home(temp);
+    let vault_root = vault_path(&home, workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let mut command = guarded_command(&home, workspace);
+    command.args(args);
+    if let Some(editor) = editor {
+        command.env("GIT_EDITOR", editor);
+    }
+    let output = command.output().expect("run guarded branch command");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .unwrap_or_else(|| panic!("{args:?} ran without a Guard snapshot"));
+    let recovered = temp.path().join("recovered-branch-state");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore pre-command state");
+    recovered
+}
+
+#[test]
+fn renaming_a_branch_is_guarded_and_the_old_name_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    let original = repo_with_tracking_candidate(&workspace);
+
+    let recovered =
+        guarded_branch_then_restore_guard(&temp, &workspace, &["branch", "-m", "renamed"], None);
+
+    assert_eq!(
+        git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]),
+        "renamed"
+    );
+    assert_eq!(
+        git_text(&recovered, &["symbolic-ref", "--short", "HEAD"]),
+        original
+    );
+    assert!(
+        git(
+            &recovered,
+            &["rev-parse", "--verify", &format!("refs/heads/{original}")]
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn changing_a_branch_upstream_is_guarded_and_the_old_state_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    let branch = repo_with_tracking_candidate(&workspace);
+    let key = format!("branch.{branch}.remote");
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["branch", "--set-upstream-to=origin/main"],
+        None,
+    );
+
+    assert_eq!(git_text(&workspace, &["config", &key]), "origin");
+    assert!(
+        !git(&recovered, &["config", &key]).status.success(),
+        "the pre-command state had no upstream"
+    );
+}
+
+#[test]
+fn removing_a_branch_upstream_is_guarded_and_the_old_upstream_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    let branch = repo_with_tracking_candidate(&workspace);
+    assert!(
+        git(&workspace, &["branch", "--set-upstream-to=origin/main"])
+            .status
+            .success()
+    );
+    let key = format!("branch.{branch}.remote");
+    assert_eq!(git_text(&workspace, &["config", &key]), "origin");
+
+    let recovered =
+        guarded_branch_then_restore_guard(&temp, &workspace, &["branch", "--unset-upstream"], None);
+
+    assert!(
+        !git(&workspace, &["config", &key]).status.success(),
+        "the upstream should be gone after the command"
+    );
+    assert_eq!(git_text(&recovered, &["config", &key]), "origin");
+}
+
+#[test]
+fn editing_a_branch_description_is_guarded_and_the_old_state_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    let branch = repo_with_tracking_candidate(&workspace);
+    let key = format!("branch.{branch}.description");
+    let editor = temp.path().join("editor.sh");
+    fs::write(
+        &editor,
+        b"#!/bin/sh\nprintf 'guarded description\\n' > \"$1\"\n",
+    )
+    .expect("write editor");
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).expect("chmod editor");
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["branch", "--edit-description"],
+        Some(&editor),
+    );
+
+    assert_eq!(
+        git_text(&workspace, &["config", &key]),
+        "guarded description"
+    );
+    assert!(
+        !git(&recovered, &["config", &key]).status.success(),
+        "the pre-command state had no description"
+    );
+}
+
+#[test]
 fn init_outside_repository_is_allowed() {
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("new-repo");
@@ -526,7 +808,126 @@ fn init_outside_repository_is_allowed() {
     assert!(workspace.join(".git").is_dir());
 }
 
-#[cfg(unix)]
+#[test]
+fn init_with_external_separate_git_dir_is_rejected_before_writing() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let external_git_dir = temp.path().join("external-git-dir");
+
+    let (home, _git_path) = setup_home(&temp);
+    let output = guarded_command(&home, &workspace)
+        .args(["init", "--separate-git-dir"])
+        .arg(&external_git_dir)
+        .output()
+        .expect("run init with external separate Git directory");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("outside protected project"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !external_git_dir.exists(),
+        "external Git metadata must not be created without a recoverable checkpoint"
+    );
+}
+
+#[test]
+fn nested_init_is_checkpointed_and_nested_git_metadata_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let nested = workspace.join("nested");
+    fs::create_dir_all(&nested).expect("create nested directory");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &nested)
+        .args(["init"])
+        .output()
+        .expect("run nested git init");
+    assert!(
+        output.status.success(),
+        "nested init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(nested.join(".git").is_dir());
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard snapshot")
+        .expect("nested init must checkpoint the containing repository");
+    let recovered = temp.path().join("recovered-nested-init");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore pre-init snapshot");
+    assert!(!recovered.join("nested/.git").exists());
+}
+
+#[test]
+fn orphan_worktree_add_rejects_external_destination() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let external = temp.path().join("outside-orphan-worktree");
+    let (home, _git_path) = setup_home(&temp);
+    let output = guarded_command(&home, &workspace)
+        .args(["worktree", "add", "--orphan", "new-branch"])
+        .arg(&external)
+        .output()
+        .expect("run orphan worktree add");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("outside protected project"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!external.exists(), "external worktree must not be created");
+}
+
+#[test]
+fn ordinary_detached_worktree_add_is_guarded_and_external_destination_is_rejected() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+
+    let output = guarded_command(&home, &workspace)
+        .args(["worktree", "add", "--detach", "inside-detached"])
+        .output()
+        .expect("run detached worktree add");
+    assert!(
+        output.status.success(),
+        "detached worktree add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(workspace.join("inside-detached").is_dir());
+    assert!(
+        latest_guard_snapshot(&vault)
+            .expect("latest guard")
+            .is_some(),
+        "detached worktree creation must be checkpointed"
+    );
+
+    let outside = temp.path().join("outside-worktree");
+    let output = guarded_command(&home, &workspace)
+        .args(["worktree", "add", "--detach"])
+        .arg(&outside)
+        .output()
+        .expect("run external detached worktree add");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("outside protected project"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !outside.exists(),
+        "external destination must not be created"
+    );
+}
+
 #[test]
 fn real_git_path_must_be_absolute_and_not_the_wrapper() {
     let temp = tempdir().expect("temp dir");
@@ -561,4 +962,911 @@ fn real_git_path_must_be_absolute_and_not_the_wrapper() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn repo_with_victim_branch(workspace: &Path) {
+    init_repo(workspace);
+    commit_file(workspace, b"first");
+    assert!(git(workspace, &["branch", "victim"]).status.success());
+    commit_file(workspace, b"second");
+}
+
+#[test]
+fn pushing_directly_to_a_linked_worktree_gitdir_is_guarded_and_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let new_tip = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, new_tip);
+
+    let linked = temp.path().join("linked");
+    let linked_text = linked.to_string_lossy().into_owned();
+    let add = git(&workspace, &["worktree", "add", "--detach", &linked_text]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let gitfile = fs::read_to_string(linked.join(".git")).expect("read linked worktree gitfile");
+    let gitdir_value = gitfile
+        .trim()
+        .strip_prefix("gitdir:")
+        .expect("gitfile prefix")
+        .trim();
+    let linked_gitdir = PathBuf::from(gitdir_value);
+    let linked_gitdir = if linked_gitdir.is_absolute() {
+        linked_gitdir
+    } else {
+        linked.join(linked_gitdir)
+    };
+    let linked_gitdir_text = linked_gitdir.to_string_lossy().into_owned();
+
+    // Git accepts the administrative directory itself as a local push
+    // destination. It shares refs with the main repository despite not
+    // containing objects/ or config, so it must be recognized as the same
+    // repository and checkpointed.
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["push", "-f", &linked_gitdir_text, "HEAD:refs/heads/victim"],
+        None,
+    );
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), new_tip);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn linked_worktree_admin_gitdir_destination_fails_closed() {
+    let temp = tempdir().expect("temp dir");
+    let main = temp.path().join("main");
+    repo_with_victim_branch(&main);
+    let old_tip = git_text(&main, &["rev-parse", "victim"]);
+    let new_tip = git_text(&main, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, new_tip);
+
+    let linked = temp.path().join("linked-current");
+    let linked_text = linked.to_string_lossy().into_owned();
+    let add = git(&main, &["worktree", "add", "--detach", &linked_text]);
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let gitfile = fs::read_to_string(linked.join(".git")).expect("read linked worktree gitfile");
+    let gitdir_value = gitfile
+        .trim()
+        .strip_prefix("gitdir:")
+        .expect("gitfile prefix")
+        .trim();
+    let gitdir = PathBuf::from(gitdir_value);
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        linked.join(gitdir)
+    };
+    let gitdir_text = gitdir.to_string_lossy().into_owned();
+
+    let (home, _) = setup_home(&temp);
+    let vault_root = vault_path(&home, &linked).expect("linked worktree vault path");
+    Vault::create(&vault_root).expect("create linked worktree vault");
+    let output = guarded_command(&home, &linked)
+        .args(["push", "-f", &gitdir_text, "HEAD:refs/heads/victim"])
+        .output()
+        .expect("run guarded push from linked worktree");
+
+    // Flash deliberately does not yet checkpoint linked worktree metadata
+    // outside the checkout. The important invariant is fail-closed behavior:
+    // do not mistake the sibling administrative directory for another repo.
+    assert!(
+        !output.status.success(),
+        "push escaped linked-worktree guard"
+    );
+    assert_eq!(git_text(&main, &["rev-parse", "victim"]), old_tip);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("linked worktrees"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn pushing_a_delete_into_this_repository_is_guarded_and_the_branch_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["push", ".", ":refs/heads/victim"],
+        None,
+    );
+
+    assert!(
+        !git(&workspace, &["rev-parse", "--verify", "refs/heads/victim"])
+            .status
+            .success(),
+        "the push should have deleted the branch"
+    );
+    assert!(
+        git(&recovered, &["rev-parse", "--verify", "refs/heads/victim"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn global_bare_init_is_checkpointed_and_its_workspace_files_are_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["--bare", "init"])
+        .output()
+        .expect("run guarded global bare init");
+    assert!(
+        output.status.success(),
+        "bare init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(workspace.join("HEAD").is_file());
+    assert!(workspace.join("config").is_file());
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard snapshot")
+        .expect("global bare init must be checkpointed");
+    let recovered = temp.path().join("recovered-bare-init");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before bare init");
+    assert!(!recovered.join("HEAD").exists());
+    assert!(!recovered.join("config").exists());
+}
+
+#[test]
+fn fetch_custom_refspec_that_targets_local_branch_is_checkpointed() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, head);
+
+    let remote = temp.path().join("remote.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let init = git(&remote, &["init", "--bare", "-b", "main"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        git(
+            &workspace,
+            &["push", remote.to_str().unwrap(), "HEAD:refs/heads/a"]
+        )
+        .status
+        .success()
+    );
+    let remote_text = remote.to_string_lossy().into_owned();
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["fetch", &remote_text, "a:victim"],
+        None,
+    );
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn fetch_depth_write_is_checkpointed_and_shallow_file_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+
+    let remote = temp.path().join("remote.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let init = git(&remote, &["init", "--bare", "-b", "main"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        git(
+            &workspace,
+            &["push", remote.to_str().unwrap(), "HEAD:refs/heads/main"]
+        )
+        .status
+        .success()
+    );
+    let remote_text = remote.to_string_lossy().into_owned();
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["fetch", "--depth=1", &remote_text])
+        .output()
+        .expect("run depth-limited fetch");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        workspace.join(".git/shallow").is_file(),
+        "depth fetch must write shallow metadata"
+    );
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("depth fetch must checkpoint");
+    let recovered = temp.path().join("recovered-shallow-fetch");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before shallow fetch");
+    assert!(
+        !recovered.join(".git/shallow").exists(),
+        "pre-fetch snapshot must not contain shallow metadata"
+    );
+}
+
+#[test]
+fn pushinsteadof_rewrite_to_this_repository_is_guarded() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, head);
+    assert!(
+        git(&workspace, &["remote", "add", "rewrite", "flash-local"])
+            .status
+            .success()
+    );
+    let rewrite = format!("url.{}.pushInsteadOf", workspace.display());
+    assert!(
+        git(&workspace, &["config", &rewrite, "flash-local"])
+            .status
+            .success()
+    );
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["push", "-f", "rewrite", "HEAD:refs/heads/victim"],
+        None,
+    );
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn explicit_pushurl_does_not_use_pushinsteadof_when_resolving_local_target() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, head);
+
+    let token = "flash-pushurl-token";
+    assert!(
+        git(&workspace, &["config", "remote.origin.pushurl", token])
+            .status
+            .success()
+    );
+    let ordinary_rewrite = format!("url.{}.insteadOf", workspace.display());
+    assert!(
+        git(&workspace, &["config", &ordinary_rewrite, token])
+            .status
+            .success()
+    );
+    let decoy = temp.path().join("decoy.git");
+    fs::create_dir_all(&decoy).expect("create decoy repository directory");
+    let decoy_init = git(&decoy, &["init", "--bare"]);
+    assert!(
+        decoy_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decoy_init.stderr)
+    );
+    let push_rewrite = format!("url.{}.pushInsteadOf", decoy.display());
+    assert!(
+        git(&workspace, &["config", &push_rewrite, token])
+            .status
+            .success()
+    );
+
+    // Git itself applies ordinary insteadOf to pushurl, but does not apply
+    // pushInsteadOf when an explicit remote.pushurl exists.
+    assert_eq!(
+        git_text(&workspace, &["remote", "get-url", "--push", "origin"]),
+        workspace.to_string_lossy()
+    );
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["push", "-f", "origin", "HEAD:refs/heads/victim"],
+        None,
+    );
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn implicit_push_uses_branch_specific_remote_and_guards_local_repository_target() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let branch = git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, head);
+    assert!(
+        git(
+            &workspace,
+            &["config", &format!("branch.{branch}.remote"), "."]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git(
+            &workspace,
+            &[
+                "config",
+                &format!("branch.{branch}.merge"),
+                "refs/heads/victim"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git(&workspace, &["config", "push.default", "upstream"])
+            .status
+            .success()
+    );
+
+    let recovered = guarded_branch_then_restore_guard(&temp, &workspace, &["push", "-f"], None);
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn push_remote_name_lookup_preserves_case_when_detecting_local_repository() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let branch = git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]);
+    let remote = temp.path().join("lowercase-remote.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let init = git(&remote, &["init", "--bare", "-b", &branch]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // The real selected remote is `Foo`, whose URL points into this repository.
+    // A distinct `foo` remote points elsewhere. Treating remote subsection names
+    // as case-insensitive would resolve the wrong URL and miss the local push.
+    assert!(
+        git(
+            &workspace,
+            &["config", "remote.Foo.url", workspace.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git(
+            &workspace,
+            &["config", "remote.foo.url", remote.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git(
+            &workspace,
+            &["config", &format!("branch.{branch}.pushRemote"), "Foo"]
+        )
+        .status
+        .success()
+    );
+    // With no repository argument Git falls back to the push remote. A bare
+    // `HEAD:refs/heads/victim` argument would be read as an scp-style host:path
+    // repository, so the refspec comes from the remote's own configuration.
+    assert!(
+        git(
+            &workspace,
+            &["config", "remote.Foo.push", "HEAD:refs/heads/victim"]
+        )
+        .status
+        .success()
+    );
+
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    let recovered = guarded_branch_then_restore_guard(&temp, &workspace, &["push", "-f"], None);
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+#[test]
+fn push_set_upstream_is_checkpointed_and_the_new_upstream_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let branch = git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]);
+    let remote = temp.path().join("origin.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let output = git(&remote, &["init", "--bare", "-b", &branch]);
+    assert!(
+        output.status.success(),
+        "bare remote init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        git(
+            &workspace,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().expect("utf-8 remote")
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let push_args = ["push", "-u", "origin", branch.as_str()];
+    let recovered = guarded_branch_then_restore_guard(&temp, &workspace, &push_args, None);
+
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    assert_eq!(git_text(&workspace, &["config", &remote_key]), "origin");
+    assert_eq!(
+        git_text(&workspace, &["config", &merge_key]),
+        format!("refs/heads/{branch}")
+    );
+    assert!(
+        !git(&recovered, &["config", &remote_key]).status.success(),
+        "the pre-push checkpoint must not contain the newly written upstream"
+    );
+}
+
+#[test]
+fn implicit_worktree_add_branch_is_checkpointed_and_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["worktree", "add", "linked-auto"],
+        None,
+    );
+
+    assert!(
+        git(
+            &workspace,
+            &["show-ref", "--verify", "refs/heads/linked-auto"]
+        )
+        .status
+        .success(),
+        "plain worktree add should have created its implicit branch"
+    );
+    assert!(
+        !git(
+            &recovered,
+            &["show-ref", "--verify", "refs/heads/linked-auto"]
+        )
+        .status
+        .success(),
+        "the pre-add checkpoint must not contain the implicit branch"
+    );
+}
+
+#[test]
+fn stash_show_output_overwrite_is_checkpointed_and_the_file_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    fs::write(workspace.join("file.txt"), b"stashed modification\n").expect("modify tracked file");
+    assert!(
+        git(&workspace, &["stash", "push", "-m", "saved change"])
+            .status
+            .success()
+    );
+    let output_file = workspace.join("a.txt");
+    fs::write(&output_file, b"KEEP THIS FILE\n").expect("write protected output file");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["stash", "show", "--output=a.txt"])
+        .output()
+        .expect("run guarded stash show");
+    assert!(
+        output.status.success(),
+        "stash show failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(
+        fs::read(&output_file).expect("read overwritten output"),
+        b"KEEP THIS FILE\n",
+        "the test must exercise Git's real output overwrite"
+    );
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard snapshot")
+        .expect("stash output must be checkpointed");
+    let recovered = temp.path().join("recovered-stash-output");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore stash output checkpoint");
+    assert_eq!(
+        fs::read(recovered.join("a.txt")).expect("read restored file"),
+        b"KEEP THIS FILE\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_external_program_is_checkpointed_before_it_runs() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    fs::write(workspace.join("file.txt"), b"unstaged edit\n").expect("modify tracked file");
+
+    let marker = temp.path().join("external-diff-ran");
+    let script = temp.path().join("external-diff.sh");
+    let script_body = format!(
+        "#!/bin/sh\nprintf called > '{}'\nprintf tampered > '{}'\nexit 0\n",
+        marker.display(),
+        workspace.join("file.txt").display()
+    );
+    fs::write(&script, script_body).expect("write external diff script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod external diff");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let config = format!("diff.external={}", script.display());
+    let output = guarded_command(&home, &workspace)
+        .args(["-c", &config, "diff"])
+        .output()
+        .expect("run guarded diff");
+    assert!(marker.is_file(), "external diff command was not invoked");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read tampered worktree file"),
+        b"tampered"
+    );
+    assert!(
+        output.status.success(),
+        "diff failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard snapshot")
+        .expect("external command must be checkpointed first");
+    let recovered = temp.path().join("recovered-external-diff");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore external command checkpoint");
+    assert_eq!(
+        fs::read(recovered.join("file.txt")).expect("read restored tracked file"),
+        b"unstaged edit\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_hook_checkpoints_before_pre_commit_hook_executes() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    fs::write(workspace.join("new-file.txt"), b"staged\n").expect("create staged file");
+    assert!(git(&workspace, &["add", "new-file.txt"]).status.success());
+
+    let marker = temp.path().join("pre-commit-ran");
+    let hook = workspace.join(".git/hooks/pre-commit");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf executed > '{}'\nprintf corrupted > '{}'\n",
+            marker.display(),
+            workspace.join("file.txt").display()
+        ),
+    )
+    .expect("write pre-commit hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod pre-commit hook");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["commit", "-m", "hook test"])
+        .output()
+        .expect("run commit with hook");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(marker.is_file(), "pre-commit hook did not execute");
+    assert_eq!(fs::read(workspace.join("file.txt")).unwrap(), b"corrupted");
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("commit hook requires checkpoint");
+    let recovered = temp.path().join("recovered-pre-commit");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before commit hook");
+    assert_eq!(fs::read(recovered.join("file.txt")).unwrap(), b"second");
+}
+
+#[cfg(unix)]
+#[test]
+fn fetch_reference_transaction_hook_checkpoints_before_execution() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let branch = git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]);
+    let remote = temp.path().join("origin.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let init = git(&remote, &["init", "--bare", "-b", &branch]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        git(&workspace, &["push", remote.to_str().unwrap(), &branch])
+            .status
+            .success()
+    );
+    assert!(
+        git(
+            &workspace,
+            &["remote", "add", "origin", remote.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let fetch_refspec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
+    assert!(
+        git(
+            &workspace,
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                &fetch_refspec
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let marker = temp.path().join("reference-transaction-ran");
+    let hook = workspace.join(".git/hooks/reference-transaction");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf executed >> '{}'\nprintf corrupted > '{}'\n",
+            marker.display(),
+            workspace.join("file.txt").display()
+        ),
+    )
+    .expect("write reference-transaction hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))
+        .expect("chmod reference-transaction hook");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["fetch", "origin"])
+        .output()
+        .expect("run fetch with reference-transaction hook");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        marker.is_file(),
+        "reference-transaction hook did not execute"
+    );
+    assert_eq!(fs::read(workspace.join("file.txt")).unwrap(), b"corrupted");
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("fetch reference-transaction hook requires checkpoint");
+    let recovered = temp.path().join("recovered-reference-transaction");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before reference hook");
+    assert_eq!(fs::read(recovered.join("file.txt")).unwrap(), b"second");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_remote_push_checkpoints_before_pre_push_hook_executes() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let branch = git_text(&workspace, &["symbolic-ref", "--short", "HEAD"]);
+    let remote = temp.path().join("origin.git");
+    fs::create_dir_all(&remote).expect("create bare remote directory");
+    let init = git(&remote, &["init", "--bare", "-b", &branch]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(
+        git(
+            &workspace,
+            &["remote", "add", "origin", remote.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+
+    let hook = workspace.join(".git/hooks/pre-push");
+    let marker = temp.path().join("pre-push-ran");
+    let script = format!(
+        "#!/bin/sh\nprintf executed > '{}'\nprintf corrupted > '{}'\n",
+        marker.display(),
+        workspace.join("file.txt").display()
+    );
+    fs::write(&hook, script).expect("write pre-push hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod pre-push hook");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .args(["push", "origin", &branch])
+        .output()
+        .expect("run remote push with hook");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(marker.is_file(), "pre-push hook did not execute");
+    assert_eq!(fs::read(workspace.join("file.txt")).unwrap(), b"corrupted");
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("push hook requires checkpoint");
+    let recovered = temp.path().join("recovered-pre-push");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before hook");
+    assert_eq!(fs::read(recovered.join("file.txt")).unwrap(), b"second");
+}
+
+#[cfg(unix)]
+#[test]
+fn fsmonitor_external_command_is_checkpointed_before_status_executes_it() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    fs::write(workspace.join("file.txt"), b"unstaged edit\n").expect("modify tracked file");
+
+    let marker = temp.path().join("fsmonitor-ran");
+    let script = temp.path().join("fsmonitor.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf executed > \"$FLASH_TEST_MARKER\"\nprintf corrupted > '{}'\nprintf 'token\\n'\n",
+            workspace.join("file.txt").display()
+        ),
+    )
+    .expect("write fsmonitor hook");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fsmonitor hook");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let config = format!("core.fsmonitor={}", script.display());
+    let output = guarded_command(&home, &workspace)
+        .env("FLASH_TEST_MARKER", &marker)
+        .args(["-c", &config, "status", "--short"])
+        .output()
+        .expect("run status with external fsmonitor");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(marker.is_file(), "fsmonitor hook did not execute");
+    assert_eq!(fs::read(workspace.join("file.txt")).unwrap(), b"corrupted");
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("fsmonitor requires checkpoint");
+    let recovered = temp.path().join("recovered-fsmonitor");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore before fsmonitor");
+    assert_eq!(
+        fs::read(recovered.join("file.txt")).unwrap(),
+        b"unstaged edit\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn filter_clean_external_command_is_checkpointed_before_diff_executes_it() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    fs::write(workspace.join(".gitattributes"), b"file.txt filter=evil\n")
+        .expect("write attributes");
+    assert!(git(&workspace, &["add", ".gitattributes"]).status.success());
+    commit_file(&workspace, b"with filter attribute");
+    fs::write(workspace.join("file.txt"), b"unstaged edit\n").expect("modify tracked file");
+
+    let marker = temp.path().join("filter-clean-ran");
+    let script = temp.path().join("clean-filter.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf ran > '{}'\ncat\n", marker.display()),
+    )
+    .expect("write clean filter");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod clean filter");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let filter = format!("filter.evil.clean={}", script.display());
+    let output = guarded_command(&home, &workspace)
+        .args(["-c", &filter, "diff"])
+        .output()
+        .expect("run diff with external clean filter");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(marker.is_file(), "clean filter did not execute");
+
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .expect("external clean filter requires checkpoint");
+    let recovered = temp.path().join("recovered-clean-filter");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore pre-filter snapshot");
+    assert_eq!(
+        fs::read(recovered.join("file.txt")).unwrap(),
+        b"unstaged edit\n"
+    );
+}
+
+#[test]
+fn worktree_add_dash_capital_b_is_guarded_and_the_old_branch_tip_is_recoverable() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    repo_with_victim_branch(&workspace);
+    let old_tip = git_text(&workspace, &["rev-parse", "victim"]);
+    let head = git_text(&workspace, &["rev-parse", "HEAD"]);
+    assert_ne!(old_tip, head);
+
+    let recovered = guarded_branch_then_restore_guard(
+        &temp,
+        &workspace,
+        &["worktree", "add", "-B", "victim", "linked"],
+        None,
+    );
+
+    assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
+    assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
 }

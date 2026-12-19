@@ -71,6 +71,30 @@ pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
         .map(|entry| entry.id))
 }
 
+/// Return Guard snapshots taken shortly before `guard`, newest first.
+///
+/// `undo` reverses only the newest guarded command. When several risky commands
+/// run back to back, the older ones stay in history; this finds those within
+/// `window_ms` of `guard` so the caller can point at them. An id that is not in
+/// the history chain has no earlier snapshots.
+pub fn earlier_guard_snapshots(
+    vault: &Vault,
+    guard: ObjectId,
+    window_ms: u64,
+) -> Result<Vec<HistoryEntry>> {
+    let entries = history(vault)?;
+    let Some(position) = entries.iter().position(|entry| entry.id == guard) else {
+        return Ok(Vec::new());
+    };
+    let floor = entries[position].snapshot.time_ms.saturating_sub(window_ms);
+    Ok(entries
+        .into_iter()
+        .skip(position + 1)
+        .take_while(|entry| entry.snapshot.time_ms >= floor)
+        .filter(|entry| entry.snapshot.kind == SnapshotKind::Guard)
+        .collect())
+}
+
 /// Return distinct file versions and deletions under `path`, newest first.
 pub fn history_for_path(vault: &Vault, path: &Path) -> Result<Vec<PathHistoryEntry>> {
     let filter = PathFilter::new(&[path.to_path_buf()])?;

@@ -109,7 +109,7 @@ fn incremental_attempt(
     }
     vault.sync_blob_dir()?;
     let root_tree = tree.write()?;
-    Ok((root_tree, scan.skipped_large_files))
+    Ok((root_tree, scan.skipped_files))
 }
 
 fn capture_scan(
@@ -140,9 +140,7 @@ pub(super) fn ensure_unchanged(
     after: &ScanReport,
     captured: &[(ScannedEntry, ObjectId)],
 ) -> Result<()> {
-    if before.entries.len() != after.entries.len()
-        || before.skipped_large_files != after.skipped_large_files
-    {
+    if before.entries.len() != after.entries.len() || before.skipped_files != after.skipped_files {
         return Err(Error::WorkspaceChanged {
             path: PathBuf::from("."),
         });

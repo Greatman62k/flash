@@ -66,17 +66,15 @@ pub(super) fn scan_targets(
     let mut report = scan_paths_report(workspace, &targets.deep, policy)?;
     let parents = scan_entries_report(workspace, &targets.parents, policy)?;
     report.entries.extend(parents.entries);
-    report
-        .skipped_large_files
-        .extend(parents.skipped_large_files);
+    report.skipped_files.extend(parents.skipped_files);
     report
         .entries
         .sort_by(|left, right| left.relative_path().cmp(right.relative_path()));
     report
         .entries
         .dedup_by(|left, right| left.relative_path() == right.relative_path());
-    report.skipped_large_files.sort();
-    report.skipped_large_files.dedup();
+    report.skipped_files.sort();
+    report.skipped_files.dedup();
     Ok(report)
 }
 

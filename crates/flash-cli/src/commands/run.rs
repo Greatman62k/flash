@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::project;
+use crate::trust;
 
 pub fn run(command: &[OsString]) -> u8 {
     match exec_command(command) {
@@ -22,7 +22,7 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     let Some(program) = command.first() else {
         bail!("flash run needs a command; use `flash run -- <command> [args...]`");
     };
-    let flash_home = project::flash_home()?;
+    let flash_home = trust::cli_home()?;
     let bin_dir = flash_home.join("bin");
     let env_path = flash_home.join("env.sh");
     if !bin_dir.join("git").exists() || !env_path.is_file() {

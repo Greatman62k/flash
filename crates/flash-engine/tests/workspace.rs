@@ -192,7 +192,7 @@ fn scan_report_lists_large_files_skipped_by_policy() {
     let report = scan_workspace_report(&workspace, &policy).expect("scan report");
     assert_eq!(report.entries.len(), 1);
     assert_eq!(report.entries[0].relative_path(), Path::new("small.txt"));
-    assert_eq!(report.skipped_large_files, vec![PathBuf::from("large.bin")]);
+    assert_eq!(report.skipped_files, vec![PathBuf::from("large.bin")]);
     let full = scan_workspace(&workspace, &ScanPolicy::checkpoint()).expect("full scan");
     assert_eq!(full.len(), 2);
 }

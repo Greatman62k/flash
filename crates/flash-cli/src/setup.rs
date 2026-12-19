@@ -9,6 +9,7 @@ use flash_engine::platform;
 
 const MARKER_START: &str = "# >>> flash >>>";
 const MARKER_END: &str = "# <<< flash <<<";
+const SERVICE_SKIPPED_MARKER: &str = "SERVICE_SKIPPED";
 
 /// Paths used by setup and doctor.
 #[derive(Debug, Clone)]
@@ -125,6 +126,52 @@ pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
     setup_run_shims(paths)
 }
 
+/// Record an explicit choice not to install a background service.
+pub(crate) fn mark_service_skipped(flash_home: &Path) -> Result<()> {
+    crate::project::write_private_atomic(
+        &flash_home.join(SERVICE_SKIPPED_MARKER),
+        b"flash setup --no-service\n",
+    )
+}
+
+/// Whether setup intentionally left the background service uninstalled.
+pub(crate) fn service_was_skipped(flash_home: &Path) -> bool {
+    flash_home.join(SERVICE_SKIPPED_MARKER).is_file()
+}
+
+/// Whether this executable has its installed Git wrapper in this Flash home.
+pub(crate) fn guard_wrapper_is_installed(flash_home: &Path) -> bool {
+    let wrapper = flash_home.join("bin/git");
+    let Ok(metadata) = fs::symlink_metadata(&wrapper) else {
+        return false;
+    };
+    if !metadata.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = fs::read_link(&wrapper) else {
+        return false;
+    };
+    let target = resolve_link_target(&wrapper, target);
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    is_executable_file(&target) && fs::canonicalize(&target).ok() == fs::canonicalize(current).ok()
+}
+
+/// Clear the explicit skip before attempting a normal service installation.
+pub(crate) fn clear_service_skipped(flash_home: &Path) -> Result<()> {
+    match fs::remove_file(flash_home.join(SERVICE_SKIPPED_MARKER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "remove {}",
+                flash_home.join(SERVICE_SKIPPED_MARKER).display()
+            )
+        }),
+    }
+}
+
 fn ensure_layout(paths: &SetupPaths) -> Result<PathBuf> {
     let bin_dir = paths.flash_home.join("bin");
     platform::create_private_dir_all(&paths.flash_home)
@@ -191,9 +238,21 @@ pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorRep
     crate::commands::doctor::check_env_file(paths, &env_path, &mut env_problems);
     report.add("Shell environment file", env_problems);
 
-    let mut hook_problems = Vec::new();
-    crate::commands::doctor::check_shell_hooks(&paths.shell_files, &env_path, &mut hook_problems);
-    report.add("Shell hooks", hook_problems);
+    if paths.shell_files.is_empty() {
+        report.add_state(
+            "Shell hooks",
+            DoctorCheckState::Skip,
+            vec!["per-user startup files are unavailable for this runtime uid; configure PATH and BASH_ENV in the container image".to_string()],
+        );
+    } else {
+        let mut hook_problems = Vec::new();
+        crate::commands::doctor::check_shell_hooks(
+            &paths.shell_files,
+            &env_path,
+            &mut hook_problems,
+        );
+        report.add("Shell hooks", hook_problems);
+    }
 
     let mut path_problems = Vec::new();
     crate::commands::doctor::check_effective_git(
