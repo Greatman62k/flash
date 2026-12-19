@@ -6,11 +6,18 @@ use super::{
     targets_affect_workspace,
 };
 
+fn canonical_root(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    // macOS `/var` is a symlink to `/private/var`, so a raw `temp.path()` does
+    // not match the paths `resolve_*` canonicalizes.
+    fs::canonicalize(temp.path()).expect("canonical temp dir")
+}
+
 #[test]
 fn rm_target_paths_from_an_external_cwd_resolve_into_enrolled_workspace() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let target = workspace.join("file.txt");
@@ -29,8 +36,9 @@ fn rm_target_resolution_preserves_a_symlink_entry_inside_the_workspace() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let link = workspace.join("external-link");
@@ -47,8 +55,9 @@ fn rm_target_resolution_preserves_a_symlink_entry_inside_the_workspace() {
 #[test]
 fn mv_source_and_target_directory_destinations_are_resolved() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let source = outside.join("repo");
@@ -92,8 +101,9 @@ fn mv_source_and_target_directory_destinations_are_resolved() {
 #[test]
 fn mv_accepts_the_attached_long_target_directory_option() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     let target_dir = workspace.join("nested");
     fs::create_dir_all(&target_dir).expect("create target directory");
     fs::create_dir_all(&outside).expect("create outside");
@@ -108,8 +118,9 @@ fn mv_accepts_the_attached_long_target_directory_option() {
 #[test]
 fn mv_combined_target_directory_short_option_is_not_missed() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let target_dir = workspace.join("nested");
@@ -127,7 +138,8 @@ fn mv_combined_target_directory_short_option_is_not_missed() {
 #[test]
 fn removing_an_ancestor_of_an_enrolled_workspace_is_detected() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("parent").join("repo");
+    let root = canonical_root(&temp);
+    let workspace = root.join("parent").join("repo");
     let parent = workspace.parent().expect("workspace parent");
     fs::create_dir_all(&workspace).expect("create workspace");
     let targets = [super::TargetPath {
@@ -140,7 +152,8 @@ fn removing_an_ancestor_of_an_enrolled_workspace_is_detected() {
 #[test]
 fn destination_paths_are_not_treated_as_deleting_their_ancestors() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("parent").join("repo");
+    let root = canonical_root(&temp);
+    let workspace = root.join("parent").join("repo");
     let parent = workspace.parent().expect("workspace parent");
     fs::create_dir_all(&workspace).expect("create workspace");
     let targets = [super::TargetPath {
@@ -153,7 +166,8 @@ fn destination_paths_are_not_treated_as_deleting_their_ancestors() {
 #[test]
 fn paths_with_parent_components_are_normalized() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
     fs::create_dir_all(&workspace).expect("create workspace");
     let path = workspace.join("nested").join("..").join("file.txt");
     let normalized = normalize_absolute(&path);
@@ -165,7 +179,8 @@ fn paths_with_parent_components_are_normalized() {
 #[test]
 fn rm_treats_a_lone_dash_as_a_path_operand() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
     fs::create_dir_all(&workspace).expect("create workspace");
     let target = workspace.join("-");
     fs::write(&target, b"dash filename").expect("write dash filename");
@@ -180,8 +195,9 @@ fn non_utf8_option_like_arguments_fail_closed() {
     use std::os::unix::ffi::OsStringExt;
 
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let mut option = b"--target-directory=".to_vec();
@@ -199,8 +215,9 @@ fn non_utf8_dash_filename_after_separator_is_treated_as_a_path() {
     use std::os::unix::ffi::OsStringExt;
 
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let filename = OsString::from_vec(vec![b'-', 0xff]);
@@ -213,8 +230,9 @@ fn non_utf8_dash_filename_after_separator_is_treated_as_a_path() {
 #[test]
 fn mv_short_options_consume_their_arguments_in_option_order() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let source = outside.join("source.txt");
@@ -236,8 +254,9 @@ fn mv_short_options_consume_their_arguments_in_option_order() {
 #[test]
 fn unrecognized_mv_options_checkpoint_every_workspace() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
 
@@ -258,8 +277,9 @@ fn unrecognized_mv_options_checkpoint_every_workspace() {
 #[test]
 fn mv_options_that_are_not_target_directory_do_not_hide_the_destination() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let workspace = temp.path().join("repo");
-    let outside = temp.path().join("outside");
+    let root = canonical_root(&temp);
+    let workspace = root.join("repo");
+    let outside = root.join("outside");
     fs::create_dir_all(&workspace).expect("create workspace");
     fs::create_dir_all(&outside).expect("create outside");
     let source = outside.join("source.txt");

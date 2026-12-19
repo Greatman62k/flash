@@ -98,7 +98,11 @@ fn guarded_command(home: &Path, workspace: &Path) -> Command {
     command
         .arg0("git")
         .current_dir(workspace)
-        .env("FLASH_HOME", home);
+        .env("FLASH_HOME", home)
+        // A system config with filters or hooks (for example git-lfs on CI)
+        // makes every command guarded; keep these tests independent of it.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
     command
 }
 
