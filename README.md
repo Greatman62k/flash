@@ -73,6 +73,12 @@ Agents often start commands through non-interactive shells. Launch the agent thr
 flash run -- your-agent ...
 ```
 
+Check that a non-interactive shell sees the wrapper:
+
+```sh
+flash run -- sh -c 'which git'   # must print the Flash wrapper path
+```
+
 For agents launched by cron, a GUI or an IDE, optionally install a system-wide wrapper with
 `sudo flash setup --system`. `flash doctor` probes `bash -c`, `bash -lc`, `bash -ic`, `sh -c`,
 `zsh -c` and `zsh -lc` separately and reports any mode that resolves to real Git. `flash run` also
@@ -124,7 +130,7 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash setup --system` | Install only `/usr/local/bin/git` for fresh non-interactive shells (run with sudo) |
 | `flash run -- <command>` | Run an agent or command with the wrapper, run shims, `BASH_ENV` and the registered home active |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, last check age, capture lag, disk use and skipped files (`--json` available) |
+| `flash status` | Health, last check age, capture lag, disk use, skipped files and Git-bypass warnings (`--json` available) |
 | `flash daemon` | Run the filesystem timeline watcher in the foreground (normally started by the service or a supervisor); successful guarded Git commands warn when its heartbeat is stale, because ordinary filesystem changes are not being captured |
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off) |
@@ -186,7 +192,10 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 ## Limits
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
-- Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper unless `BASH_ENV` is inherited, a system wrapper exists, or the command runs under `flash run`. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
+- Non-interactive `bash -c` and `sh -c` from a clean environment bypass the wrapper unless `BASH_ENV`/`PATH` is inherited, a system wrapper exists, or the command runs under `flash run`. Bash does not read startup files for `bash -c`; `sh` (dash on Ubuntu) ignores `BASH_ENV` entirely, so it is protected only when `PATH` is inherited. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
+- A file written continuously (for example a dev-server log) can make a guarded command block: the checkpoint retries when the workspace changes while it is being saved, and if writes do not stop it fails and the Git command does not run.
+- On filesystems without cloning (for example ext4), the first snapshot is a full copy and uses about the project's size in disk space.
+- `flash status` warns when the repository's HEAD reflog shows a file-changing Git operation (`reset`, `checkout`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`) with no Guard checkpoint before it, because that suggests Git ran outside the wrapper. It only considers operations after the oldest snapshot in the vault, so pre-enrolment history is ignored. It is best effort and read-only: it cannot see operations that leave no reflog entry (`git checkout -- <file>`, `git restore`, `git clean`), and it matches a reflog entry to a Guard checkpoint by time and command label, so an unusual sequence, or an operation in the same second as the oldest snapshot, can miss or misattribute one. The warning appears in the text output and in the `warnings` array of `flash status --json`.
 - `rm` and scripts: under `flash run`, `rm` and `mv` resolve to shims that take a Guard checkpoint for each affected enrolled workspace before the real command runs, including absolute target paths from an external working directory, a symlink operand that ends in `/` (which the kernel follows into the workspace), and GNU long-option abbreviations such as `mv --target-dir=DIR`. An `mv` option Flash cannot identify checkpoints every enrolled workspace. If a durable enrolment record exists but its vault has vanished or lost its `WORKSPACE` marker, the shim fails closed for affected targets instead of silently omitting that project; run `flash on` there to recreate it (earlier history may be lost). Outside `flash run`, or when a script calls `/bin/rm` directly or uses a non-shell API, they are covered by the timeline only: you get the last saved version. `undo` restores enrolled workspace contents; it does not reverse side effects on paths outside that workspace when a move crosses the boundary.
 - A change made and destroyed before it is saved is lost.
 - Chained commands get one checkpoint per guarded command. `git reset --hard && git clean -fdx` is

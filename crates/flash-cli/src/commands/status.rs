@@ -60,11 +60,15 @@ fn run_status(json_output: bool) -> Result<u8> {
         guard_installed,
         daemon_running,
     );
-    // The warning stays under the headline: it says what is blocked and what
-    // the vault still covers.
-    let warnings: Vec<&str> = external_git::warning_for(&home, &workspace)
-        .into_iter()
-        .collect();
+    // The warnings stay under the headline: one says what is blocked and what
+    // the vault still covers, the other says Git ran outside the wrapper.
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(warning) = external_git::warning_for(&home, &workspace) {
+        warnings.push(warning.to_string());
+    }
+    if let Some(warning) = crate::bypass::warning(&vault, &workspace) {
+        warnings.push(warning);
+    }
     if json_output {
         let value = status_json(&status, &headline, guard_blocked, &workspace, &warnings);
         if !json::write_line(&value)? {
@@ -83,7 +87,7 @@ fn status_json(
     headline: &Headline,
     guard_blocked: bool,
     workspace: &std::path::Path,
-    warnings: &[&str],
+    warnings: &[String],
 ) -> Value {
     json!({
         "version": 1,
@@ -114,7 +118,7 @@ fn status_json(
     })
 }
 
-fn print_status(status: &ProjectStatus, headline: &Headline, warnings: &[&str]) -> Result<bool> {
+fn print_status(status: &ProjectStatus, headline: &Headline, warnings: &[String]) -> Result<bool> {
     let mut ui = Ui::detect();
     if !ui.styled_line(headline.tone(), format_args!("{}", headline.line()))? {
         return Ok(false);

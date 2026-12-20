@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 mod alerts;
+mod bypass;
 pub mod commands;
 mod confirm;
 pub mod enrolled;
