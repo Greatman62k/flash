@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use flash_engine::{
-    ObjectId, Vault, earlier_guard_snapshots, latest_guard_snapshot, preview_restore,
-    restore_in_place,
+    ObjectId, RestorePreview, Vault, earlier_guard_snapshots, latest_guard_snapshot,
+    preview_restore, restore_in_place,
 };
 use serde_json::json;
 
@@ -19,6 +19,124 @@ use super::undo_snapshot::{GuardInfo, stale_message, unprotected_boundary};
 const EARLIER_GUARD_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Earlier guarded commands listed before the rest are left to `flash log`.
 const EARLIER_GUARD_LISTED: usize = 3;
+
+/// Git subcommands that cannot change workspace files or refs. A guarded
+/// command with one of these labels and an empty restore preview is a no-op
+/// entry (for example `git status` guarded because `GIT_PAGER` is set); `undo`
+/// skips it and reverses the previous guarded command instead of stopping.
+const READ_ONLY_GUARD_SUBCOMMANDS: &[&str] = &[
+    "annotate",
+    "blame",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "cherry",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "for-each-ref",
+    "fsck",
+    "fsck-objects",
+    "get-tar-commit-id",
+    "grep",
+    "help",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge-base",
+    "merge-tree",
+    "name-rev",
+    "patch-id",
+    "range-diff",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "status",
+    "stripspace",
+    "var",
+    "verify-pack",
+    "version",
+    "whatchanged",
+];
+
+struct UndoTarget {
+    guard: ObjectId,
+    info: GuardInfo,
+    paired: Option<PairedUndo>,
+    preview: RestorePreview,
+    skipped: Option<GuardInfo>,
+}
+
+fn guard_is_read_only(label: Option<&str>) -> bool {
+    let Some(command) = label.and_then(|label| label.strip_prefix("guard: ")) else {
+        return false;
+    };
+    let Some(subcommand) = crate::bypass::guard_subcommand(command) else {
+        return false;
+    };
+    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand)
+}
+
+fn select_undo_target(
+    home: &std::path::Path,
+    vault: &Vault,
+    workspace: &std::path::Path,
+    force: bool,
+) -> Result<UndoTarget> {
+    let latest =
+        latest_guard_snapshot(vault)?.context("no guarded command is available to undo")?;
+    let now_ms = now_ms();
+    let latest_info = GuardInfo::read(vault, latest, now_ms)?;
+    let latest_paired = PairedUndo::plan(home, vault, workspace, latest, force)?;
+    let latest_preview = preview_restore(vault, latest, workspace, true)?;
+    let latest_empty =
+        latest_preview.changes.is_empty() && latest_paired.as_ref().is_none_or(PairedUndo::is_noop);
+    if !latest_empty || !guard_is_read_only(latest_info.label.as_deref()) {
+        return Ok(UndoTarget {
+            guard: latest,
+            info: latest_info,
+            paired: latest_paired,
+            preview: latest_preview,
+            skipped: None,
+        });
+    }
+    for earlier in earlier_guard_snapshots(vault, latest, EARLIER_GUARD_WINDOW_MS)? {
+        let candidate_info = GuardInfo::read(vault, earlier.id, now_ms)?;
+        let candidate_paired = PairedUndo::plan(home, vault, workspace, earlier.id, force)?;
+        let candidate_preview = preview_restore(vault, earlier.id, workspace, true)?;
+        let candidate_empty = candidate_preview.changes.is_empty()
+            && candidate_paired.as_ref().is_none_or(PairedUndo::is_noop);
+        if !candidate_empty {
+            return Ok(UndoTarget {
+                guard: earlier.id,
+                info: candidate_info,
+                paired: candidate_paired,
+                preview: candidate_preview,
+                skipped: Some(latest_info),
+            });
+        }
+        if !guard_is_read_only(candidate_info.label.as_deref()) {
+            break;
+        }
+    }
+    Ok(UndoTarget {
+        guard: latest,
+        info: latest_info,
+        paired: latest_paired,
+        preview: latest_preview,
+        skipped: None,
+    })
+}
 
 /// Run `flash undo`.
 pub fn run(yes: bool, json_output: bool, force: bool) -> u8 {
@@ -39,15 +157,12 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             workspace.display()
         )
     })?;
-    let guard =
-        latest_guard_snapshot(&vault)?.context("no guarded command is available to undo")?;
+    let target = select_undo_target(&home, &vault, &workspace, force)?;
+    let guard = target.guard;
+    let info = target.info;
+    let paired = target.paired;
+    let preview = target.preview;
     let now_ms = now_ms();
-    let info = GuardInfo::read(&vault, guard, now_ms)?;
-    // A guard snapshot taken in a linked worktree has a partner in the main
-    // repository's vault. Planning refuses (or, with --force, records what it
-    // skips) before anything is changed.
-    let paired = PairedUndo::plan(&home, &vault, &workspace, guard, force)?;
-    let preview = preview_restore(&vault, guard, &workspace, true)?;
     if preview.changes.is_empty() && paired.as_ref().is_none_or(PairedUndo::is_noop) {
         if json_output {
             let mut value = json!({
@@ -100,11 +215,24 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             "pre_restore_snapshot": report.pre_restore_snapshot.to_hex(),
         });
         info.add_to_json(&mut value);
+        if let Some(skipped) = &target.skipped {
+            value["skipped_snapshot_id"] = json!(skipped.id.to_hex());
+            value["skipped_snapshot_label"] = json!(skipped.label);
+        }
         if let Some(paired) = &paired {
             paired.add_to_json(&mut value, shared.as_ref());
         }
         let _ = json::write_line(&value)?;
         return Ok(());
+    }
+    if let Some(skipped) = &target.skipped {
+        let _ = ui.styled_line(
+            Tone::Muted,
+            format_args!(
+                "flash: the last guarded command ({}) changed nothing; reversing the previous guarded command",
+                skipped.label_text()
+            ),
+        )?;
     }
     // Shown in every mode, `--yes` included: the person should see which
     // command is being reversed and how old it is, not only a file list.
@@ -249,5 +377,23 @@ fn now_ms() -> u64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_guard_labels_are_recognised() {
+        assert!(guard_is_read_only(Some("guard: git status")));
+        assert!(guard_is_read_only(Some(
+            "guard: git -c color.ui=always log"
+        )));
+        assert!(guard_is_read_only(Some("guard: git diff --stat [paired]")));
+        assert!(!guard_is_read_only(Some("guard: git reset --hard")));
+        assert!(!guard_is_read_only(Some("guard: git branch -D feature")));
+        assert!(!guard_is_read_only(Some("guard: alias")));
+        assert!(!guard_is_read_only(None));
     }
 }

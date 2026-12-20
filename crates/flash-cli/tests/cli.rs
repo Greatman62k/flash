@@ -95,7 +95,9 @@ fn agent_instructions_print_markdown_without_ansi() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("flash undo --yes"), "{stdout}");
+    assert!(stdout.contains("flash restore <id> --yes"), "{stdout}");
     assert!(stdout.contains("flash run -- <command>"), "{stdout}");
+    assert!(stdout.contains("/usr/bin/git"), "{stdout}");
     assert!(stdout.contains("not a security boundary"), "{stdout}");
     assert!(
         !stdout.contains('\x1b'),

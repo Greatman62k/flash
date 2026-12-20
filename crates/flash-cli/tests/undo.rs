@@ -338,3 +338,151 @@ fn undo_json_output_is_unchanged_by_the_earlier_guard_hint() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["nothing_to_undo"], false);
 }
+
+#[test]
+fn undo_skips_a_no_op_read_only_guard_and_reverses_the_previous_command() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.email", "flash@example.com"]);
+    git(&workspace, &["config", "user.name", "Flash Test"]);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+    fs::write(workspace.join("file.txt"), b"uncommitted work").expect("write uncommitted");
+
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault = Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("vault");
+    checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Guard,
+        Some("guard: git reset --hard HEAD".to_string()),
+    )
+    .expect("reset guard");
+    git(&workspace, &["reset", "--hard", "HEAD"]);
+    // A read-only command guarded because of an external pager (for example
+    // GIT_PAGER=cat) captures the post-reset state without changing it.
+    checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Guard,
+        Some("guard: git status".to_string()),
+    )
+    .expect("status guard");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run flash undo");
+    assert!(
+        output.status.success(),
+        "flash undo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("guard: git reset --hard HEAD"), "{stdout}");
+    assert!(stdout.contains("changed nothing"), "{stdout}");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"uncommitted work"
+    );
+}
+
+#[test]
+fn undo_does_not_skip_a_read_only_guard_that_has_changes_to_restore() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.email", "flash@example.com"]);
+    git(&workspace, &["config", "user.name", "Flash Test"]);
+    fs::write(workspace.join("file.txt"), b"before").expect("write before");
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault = Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("vault");
+    checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Guard,
+        Some("guard: git status".to_string()),
+    )
+    .expect("status guard");
+    fs::write(workspace.join("file.txt"), b"after").expect("write after");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run flash undo");
+    assert!(
+        output.status.success(),
+        "flash undo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"before"
+    );
+}
+
+#[test]
+fn undo_json_reports_the_skipped_read_only_guard() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.email", "flash@example.com"]);
+    git(&workspace, &["config", "user.name", "Flash Test"]);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+    fs::write(workspace.join("file.txt"), b"uncommitted work").expect("write uncommitted");
+
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault = Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("vault");
+    checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Guard,
+        Some("guard: git reset --hard HEAD".to_string()),
+    )
+    .expect("reset guard");
+    git(&workspace, &["reset", "--hard", "HEAD"]);
+    checkpoint(
+        &vault,
+        &workspace,
+        SnapshotKind::Guard,
+        Some("guard: git status".to_string()),
+    )
+    .expect("status guard");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["undo", "--json", "--yes"])
+        .output()
+        .expect("run flash undo");
+    assert!(
+        output.status.success(),
+        "flash undo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("undo json output");
+    assert_eq!(value["snapshot_label"], "guard: git reset --hard HEAD");
+    assert_eq!(value["skipped_snapshot_label"], "guard: git status");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"uncommitted work"
+    );
+}

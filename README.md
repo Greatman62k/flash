@@ -78,6 +78,13 @@ example `flash: undoing guard: git branch x (2026-12-19T10:02:34Z, 3m ago)`. If 
 the 10 minutes before it, `undo` lists them with a ready-to-run `flash restore <id>` for each, so a second
 `undo` saying "nothing to undo" is not a dead end.
 
+If the newest guarded entry is a read-only command that changed nothing (for example `git status` guarded
+because `GIT_PAGER` or `PAGER` is set), `undo` skips that entry and reverses the previous guarded command
+from the last 10 minutes instead. `undo` still reverses only one command; after a destructive command has
+been reversed, running `undo` again says nothing to undo and points at earlier checkpoints. Restoring an
+earlier checkpoint with `flash restore` restores the whole workspace to that point, so it can recover
+several chained destructive commands at once.
+
 If protection was switched off after that snapshot and back on (`flash off`, then `flash on`), guarded
 commands run in between took no snapshot, so restoring it would also throw away that work. `undo` then
 refuses, says so, and prints the `flash restore <id>` for the same snapshot; `flash undo --force` allows restoring it
@@ -126,14 +133,16 @@ Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `
 
 This machine uses Flash to protect the workspace.
 - If you delete or overwrite work by mistake, run `flash undo --yes`.
-- For older state, run `flash log` and `flash restore <id> --to <dir> --yes`.
+- If `flash undo` says `nothing to undo` after a read-only Git command, run the `flash restore <id> --yes` command it prints.
+- For older state or chained destructive commands, run `flash log` and `flash restore <id> --yes` (or `--to <dir>`). Restoring an earlier checkpoint restores the whole workspace to that point.
 - Before risky operations outside Git (for example `rm`), run `flash checkpoint`.
 - Launch commands with `flash run -- <command>` so non-interactive shells use the Flash wrapper.
+- Use `git` from `PATH`, not an absolute path such as `/usr/bin/git`, which bypasses the wrapper.
 - Do not run `flash off`.
 - Flash protects against accidents; it is not a security boundary.
 ```
 
-`flash undo --json` also reports `snapshot_label`, `snapshot_time_ms`, `snapshot_time` (UTC) and `snapshot_age_ms`.
+`flash undo --json` also reports `snapshot_label`, `snapshot_time_ms`, `snapshot_time` (UTC) and `snapshot_age_ms`; when it skips a no-op read-only guard entry it adds `skipped_snapshot_id` and `skipped_snapshot_label`.
 `flash restore --json` adds `paired` (true when the snapshot is half of a linked-worktree pair) and `note`
 (the text above, or null).
 `flash status --json`, `flash log --json`, `flash restore --json`, `flash undo --json` and
@@ -243,7 +252,7 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 
 ## Limits
 
-- Calling `/usr/bin/git` or using a Git library skips the guard.
+- Calling `/usr/bin/git` or using a Git library skips the guard. Launch agents with `flash run -- <agent>` and/or install the system wrapper with `sudo flash setup --system` so PATH-based Git stays guarded in clean environments; neither intercepts an absolute path or a library call.
 - Non-interactive `bash -c` and `sh -c` from a clean environment bypass the wrapper unless `BASH_ENV`/`PATH` is inherited, a system wrapper exists, or the command runs under `flash run`. Bash does not read startup files for `bash -c`; `sh` (dash on Ubuntu) ignores `BASH_ENV` entirely, so it is protected only when `PATH` is inherited. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
 - A file written continuously (for example a dev-server log) can make a guarded command block: the checkpoint retries when the workspace changes while it is being saved, and if writes do not stop it fails and the Git command does not run.
 - On filesystems without cloning (for example ext4), the first snapshot is a full copy and uses about the project's size in disk space.
@@ -253,7 +262,8 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 - Chained commands get one checkpoint per guarded command. `git reset --hard && git clean -fdx` is
   two commands, so `flash undo` reverses only the last one (`git clean -fdx`); the earlier checkpoint
   is still saved and `flash undo` prints its `flash restore <id>` command. Use `flash undo` for the
-  last command and `flash restore` to reach earlier ones.
+  last command and `flash restore` to reach earlier ones. Restoring an earlier checkpoint restores the
+  whole workspace to that point, so it recovers everything later chained commands removed.
 - The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
   Tracked files inside skipped folders are still included. Guard checkpoints include them. Unix sockets and FIFOs are also skipped (and left untouched by restore) only under Flash's built-in excluded directories; elsewhere they remain unsupported and block a checkpoint. The status skipped-file count includes these tolerated special files.
 - `flash on` exits non-zero and prints `baseline saved; watcher not active` when the daemon has not

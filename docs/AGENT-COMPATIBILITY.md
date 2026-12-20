@@ -139,9 +139,12 @@ always bypass Flash. Keep the README statement; `flash run` and
 
 Add `flash agent-instructions`, which prints a short Markdown block (no ANSI,
 broken-pipe safe) and paste the same block into the README. It tells agents to
-run `flash undo --yes` after accidental destruction, use `flash log` /
-`flash restore` for older state, launch with `flash run -- <command>`, and not
-run `flash off`. Flash is accident protection, not a security boundary.
+run `flash undo --yes` after accidental destruction, follow the printed
+`flash restore <id> --yes` hint when undo has nothing to reverse after a
+read-only command, use `flash log` / `flash restore` for older state or chained
+commands, launch with `flash run -- <command>`, use `git` from `PATH` rather
+than `/usr/bin/git`, and not run `flash off`. Flash is accident protection, not
+a security boundary.
 
 ## 6. Machine-readable output
 

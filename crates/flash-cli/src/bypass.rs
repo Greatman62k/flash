@@ -197,7 +197,7 @@ fn label_can_cover(op: Op, label: &str) -> bool {
     op.accepts(subcommand) || !KNOWN_GIT_COMMANDS.contains(&subcommand)
 }
 
-fn guard_subcommand(command: &str) -> Option<&str> {
+pub(crate) fn guard_subcommand(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace();
     let mut word = words.next()?;
     // Guard labels come from `command_text`, which prefixes the invocation
