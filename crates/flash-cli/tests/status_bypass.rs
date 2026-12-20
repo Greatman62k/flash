@@ -26,6 +26,10 @@ fn now_ms() -> u64 {
 
 /// A watcher that looks healthy, so `flash status` reaches "protected".
 fn ready_watcher(m: &Machine) {
+    fs::create_dir_all(m.home.join("bin")).expect("create wrapper directory");
+    let wrapper = m.home.join("bin/git");
+    let _ = fs::remove_file(&wrapper);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), wrapper).expect("install wrapper");
     let now = now_ms();
     let status = WatcherStatus {
         pid: 1,

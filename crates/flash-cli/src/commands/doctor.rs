@@ -216,7 +216,8 @@ fn run_doctor() -> Result<DoctorReport> {
                             &status,
                             false,
                             guard_blocked,
-                            crate::setup::guard_wrapper_is_installed(&flash_home),
+                            crate::setup::guard_wrapper_is_installed(&flash_home)
+                                || crate::setup::system_wrapper_is_installed(),
                             crate::service::daemon_is_fresh(&flash_home),
                         );
                         match state {
@@ -276,7 +277,7 @@ fn project_protection_diagnostic(
     );
     match headline {
         Headline::Protected => (DoctorCheckState::Ok, Vec::new()),
-        Headline::GuardOnly | Headline::TimelineOnly => {
+        Headline::GuardOnly | Headline::TimelineOnly | Headline::MissingGuard => {
             (DoctorCheckState::Warn, vec![headline.line()])
         }
         Headline::Degraded(_) | Headline::NotProtected(_) => {

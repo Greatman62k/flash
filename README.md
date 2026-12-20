@@ -280,11 +280,15 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
   `flash status` does not
   say `protected` there: it says `timeline only: guarded Git commands are blocked in this checkout` (the
   vault is saving the timeline), exits 5, and reports `protected: false`, `state: "timeline_only"`,
-  `exit_code: 5` and `guard_blocked: true` in `--json`. `flash status` exit codes are stable:
-  0 = protected, 1 = not protected, 2 = command-line usage error (Clap), 3 = degraded watcher,
-  4 = guard only (guarded Git checkpoints work, but no watcher is running), and 5 = timeline only
-  (watcher is healthy, but guarded Git commands are blocked in this checkout). If the watcher is down
-  and the guard wrapper is absent, status returns 1; `flash off` always takes precedence.
+  `exit_code: 5` and `guard_blocked: true` in `--json`. It also refuses to say `protected` when the
+  watcher is healthy but no Git wrapper is installed (neither the per-user wrapper nor
+  `setup --system`): it says `timeline only: the Git wrapper is missing; run \`flash setup\``, exits 5,
+  and reports `protected: false`, `state: "timeline_only"` and `exit_code: 5`. `flash status` exit codes
+  are stable: 0 = protected, 1 = not protected, 2 = command-line usage error (Clap), 3 = degraded
+  watcher, 4 = guard only (guarded Git checkpoints work, but no watcher is running), and 5 = timeline
+  only (watcher is healthy, but guarded Git commands are blocked in this checkout or the Git wrapper
+  is missing). If the watcher is down and the guard wrapper is absent, status returns 1; `flash off`
+  always takes precedence.
 - Unknown or external `git-*` helpers are checkpointed before running. To run one without the guard,
   a person can call the real Git binary directly or turn protection off with `flash off` (which requires
   a terminal).

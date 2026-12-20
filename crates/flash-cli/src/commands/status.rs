@@ -51,7 +51,8 @@ fn run_status(json_output: bool) -> Result<u8> {
     let vault = Vault::open(&vault_root)?;
     let status = project_status(&vault, current_ms(), 5_000)?;
     let guard_blocked = external_git::warning_for(&home, &workspace).is_some();
-    let guard_installed = crate::setup::guard_wrapper_is_installed(&home);
+    let guard_installed = crate::setup::guard_wrapper_is_installed(&home)
+        || crate::setup::system_wrapper_is_installed();
     let daemon_running = crate::service::daemon_is_fresh(&home);
     let headline = headline(
         &status,

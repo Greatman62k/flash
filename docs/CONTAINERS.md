@@ -110,7 +110,7 @@ per Flash home, keep it in the foreground, and let the supervisor handle restart
 | 2 | — | Command-line usage error (reserved by Clap). |
 | 3 | `degraded` | Watcher is running but its coverage is degraded. |
 | 4 | `guard_only` | The Git wrapper is installed and synchronous checkpoints work, but the watcher is absent. |
-| 5 | `timeline_only` | The watcher is healthy, but guarded Git commands are blocked in this checkout. |
+| 5 | `timeline_only` | The watcher is healthy, but guarded Git commands are blocked in this checkout or the Git wrapper is missing. |
 
 Guard-only is not full filesystem protection: edits made outside guarded Git commands are not
 continuously captured until the daemon is running. `flash on` still reports that the watcher is not

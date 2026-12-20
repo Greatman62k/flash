@@ -296,6 +296,10 @@ fn doctor_in_a_linked_worktree_warns_without_adding_a_problem() {
 
 /// A watcher that is healthy in every way `project_status` checks.
 fn healthy_watcher(m: &Machine, workspace: &Path) {
+    fs::create_dir_all(m.home.join("bin")).expect("create wrapper directory");
+    let wrapper = m.home.join("bin/git");
+    let _ = fs::remove_file(&wrapper);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), wrapper).expect("install wrapper");
     ready_watcher(m, workspace);
     let vault_root = vault_path(&m.home, workspace).expect("vault path");
     let status = WatcherStatus {

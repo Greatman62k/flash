@@ -20,6 +20,8 @@ pub(crate) const TIMELINE_ONLY_REASON: &str =
     "timeline only: guarded Git commands are blocked in this checkout";
 pub(crate) const GUARD_ONLY_REASON: &str =
     "guard only: background watcher is not running; guarded Git commands still checkpoint";
+pub(crate) const MISSING_GUARD_REASON: &str =
+    "timeline only: the Git wrapper is missing; run `flash setup`";
 
 /// What `flash status` may truthfully say first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub(crate) enum Headline {
     /// The timeline is saved, but guarded Git commands here are blocked, so no
     /// guard checkpoint or `flash undo` exists for them.
     TimelineOnly,
+    /// The timeline is saved, but no Git wrapper is installed, so guarded Git
+    /// commands do not reach Flash.
+    MissingGuard,
     /// Guarded Git commands can checkpoint synchronously, but no watcher is
     /// running to capture ordinary filesystem changes.
     GuardOnly,
@@ -49,7 +54,7 @@ impl Headline {
     pub(crate) fn state(&self) -> &'static str {
         match self {
             Self::Protected => "protected",
-            Self::TimelineOnly => "timeline_only",
+            Self::TimelineOnly | Self::MissingGuard => "timeline_only",
             Self::GuardOnly => "guard_only",
             Self::Degraded(_) => "degraded",
             Self::NotProtected(_) => "not_protected",
@@ -63,7 +68,7 @@ impl Headline {
             Self::NotProtected(_) => 1,
             Self::Degraded(_) => 3,
             Self::GuardOnly => 4,
-            Self::TimelineOnly => 5,
+            Self::TimelineOnly | Self::MissingGuard => 5,
         }
     }
 
@@ -72,6 +77,7 @@ impl Headline {
         match self {
             Headline::Protected => None,
             Headline::TimelineOnly => Some(TIMELINE_ONLY_REASON.to_string()),
+            Headline::MissingGuard => Some(MISSING_GUARD_REASON.to_string()),
             Headline::GuardOnly => Some(GUARD_ONLY_REASON.to_string()),
             Headline::Degraded(reason) => Some(format!("degraded: {reason}")),
             Headline::NotProtected(reason) => Some(reason.clone()),
@@ -83,6 +89,7 @@ impl Headline {
         match self {
             Headline::Protected => "flash: protected".to_string(),
             Headline::TimelineOnly => format!("flash: {TIMELINE_ONLY_REASON}"),
+            Headline::MissingGuard => format!("flash: {MISSING_GUARD_REASON}"),
             Headline::GuardOnly => format!("flash: {GUARD_ONLY_REASON}"),
             Headline::Degraded(reason) => format!("flash: degraded: {reason}"),
             Headline::NotProtected(reason) => format!("flash: not protected: {reason}"),
@@ -92,7 +99,7 @@ impl Headline {
     pub(crate) fn tone(&self) -> Tone {
         match self {
             Headline::Protected => Tone::Ok,
-            Headline::TimelineOnly => Tone::Warn,
+            Headline::TimelineOnly | Headline::MissingGuard => Tone::Warn,
             Headline::GuardOnly => Tone::Warn,
             Headline::Degraded(_) => Tone::Fail,
             Headline::NotProtected(_) => Tone::Fail,
@@ -130,6 +137,9 @@ pub(crate) fn headline(
     }
     if guard_blocked {
         return Headline::TimelineOnly;
+    }
+    if !guard_installed {
+        return Headline::MissingGuard;
     }
     Headline::Protected
 }
@@ -171,12 +181,27 @@ mod tests {
 
     #[test]
     fn a_healthy_project_with_a_working_guard_is_protected() {
-        let result = headline(&healthy(), false, false, false, false);
+        let result = headline(&healthy(), false, false, true, false);
         assert_eq!(result, Headline::Protected);
         assert!(result.is_protected());
         assert_eq!(result.line(), "flash: protected");
         assert_eq!(result.reason(), None);
         assert_eq!(result.tone(), Tone::Ok);
+    }
+
+    #[test]
+    fn a_healthy_project_without_a_guard_is_timeline_only() {
+        let result = headline(&healthy(), false, false, false, false);
+        assert_eq!(result, Headline::MissingGuard);
+        assert!(!result.is_protected());
+        assert_eq!(result.state(), "timeline_only");
+        assert_eq!(result.exit_code(), 5);
+        assert!(result.line().contains("timeline only"), "{}", result.line());
+        assert!(
+            result.line().contains("Git wrapper is missing"),
+            "{}",
+            result.line()
+        );
     }
 
     #[test]
@@ -285,6 +310,7 @@ mod tests {
     fn only_the_protected_headline_counts_as_protected() {
         assert!(Headline::Protected.is_protected());
         assert!(!Headline::TimelineOnly.is_protected());
+        assert!(!Headline::MissingGuard.is_protected());
         assert!(!Headline::GuardOnly.is_protected());
         assert!(!Headline::Degraded("x".to_string()).is_protected());
         assert!(!Headline::NotProtected("x".to_string()).is_protected());
@@ -368,5 +394,6 @@ mod tests {
         assert_eq!(Headline::Degraded("bad".into()).exit_code(), 3);
         assert_eq!(Headline::GuardOnly.exit_code(), 4);
         assert_eq!(Headline::TimelineOnly.exit_code(), 5);
+        assert_eq!(Headline::MissingGuard.exit_code(), 5);
     }
 }

@@ -51,6 +51,13 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         .expect("run git")
 }
 
+fn install_wrapper(home: &Path) {
+    fs::create_dir_all(home.join("bin")).expect("create wrapper directory");
+    let wrapper = home.join("bin/git");
+    let _ = fs::remove_file(&wrapper);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), wrapper).expect("install wrapper");
+}
+
 fn flash(home: &Path, dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(dir)
@@ -83,6 +90,7 @@ fn setup(temp: &TempDir) -> (PathBuf, PathBuf, String) {
     );
     let home = temp.path().join("flash-home");
     fs::create_dir_all(&home).expect("create home");
+    install_wrapper(&home);
     let on = flash(&home, &workspace, &["on"]);
     assert!(
         String::from_utf8_lossy(&on.stdout).contains("baseline saved"),
@@ -217,6 +225,7 @@ fn nested_enrolled_workspace_wins_after_child_git_is_deleted() {
     assert!(git(&child, &["commit", "-m", "initial"]).status.success());
     let home = temp.path().join("flash-home");
     fs::create_dir_all(&home).expect("create home");
+    install_wrapper(&home);
     let on = flash(&home, &child, &["on"]);
     assert!(
         String::from_utf8_lossy(&on.stdout).contains("baseline saved"),

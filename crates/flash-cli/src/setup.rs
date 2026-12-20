@@ -141,17 +141,26 @@ pub(crate) fn service_was_skipped(flash_home: &Path) -> bool {
 
 /// Whether this executable has its installed Git wrapper in this Flash home.
 pub(crate) fn guard_wrapper_is_installed(flash_home: &Path) -> bool {
-    let wrapper = flash_home.join("bin/git");
-    let Ok(metadata) = fs::symlink_metadata(&wrapper) else {
+    wrapper_points_to_current(&flash_home.join("bin/git"))
+}
+
+/// Whether `/usr/local/bin/git` (or the test-seam override) points to this
+/// executable.
+pub(crate) fn system_wrapper_is_installed() -> bool {
+    wrapper_points_to_current(&system_bin_dir().join("git"))
+}
+
+fn wrapper_points_to_current(wrapper: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(wrapper) else {
         return false;
     };
     if !metadata.file_type().is_symlink() {
         return false;
     }
-    let Ok(target) = fs::read_link(&wrapper) else {
+    let Ok(target) = fs::read_link(wrapper) else {
         return false;
     };
-    let target = resolve_link_target(&wrapper, target);
+    let target = resolve_link_target(wrapper, target);
     let Ok(current) = std::env::current_exe() else {
         return false;
     };

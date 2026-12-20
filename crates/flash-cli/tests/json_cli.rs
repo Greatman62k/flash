@@ -82,6 +82,10 @@ fn setup_workspace(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf) {
     let vault_root = vault_path(&home, &workspace).expect("vault path");
     Vault::create(&vault_root).expect("create vault");
     project::write_workspace(&vault_root, &workspace).expect("write workspace");
+    fs::create_dir_all(home.join("bin")).expect("create wrapper directory");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), home.join("bin/git"))
+        .expect("install test wrapper");
+    project::write_workspace(&vault_root, &workspace).expect("write workspace");
     (workspace, home, vault_root)
 }
 
