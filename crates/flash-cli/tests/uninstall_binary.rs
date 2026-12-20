@@ -86,6 +86,7 @@ fn binary_removes_cargo_installed_flash_via_cargo_uninstall() {
     assert!(!fake_flash.exists(), "cargo-managed binary must be gone");
     let log_text = fs::read_to_string(&log).expect("read cargo log");
     assert!(log_text.contains("uninstall flash-cli"), "{log_text}");
+    let cargo_home = fs::canonicalize(&cargo_home).expect("canonical cargo home");
     assert!(
         log_text.contains(&format!("CARGO_HOME={}", cargo_home.display())),
         "{log_text}"
