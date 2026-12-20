@@ -204,3 +204,7 @@ Tests first: added `tests/on_setup_prompt.rs` (5 binary tests) and saw 3 fail be
 ## 2026-12-20 — CI for the `flash on` setup prompt
 
 CI run `50659727529` for `9164a80` passed all jobs. The first run `50659085668` failed only on the two macOS jobs in `tests/on_setup_prompt.rs`: macOS `flash setup` installs a launchd agent with `launchctl`, not `systemctl`, so the tests' fake `systemctl` did not intercept it. `9164a80` fakes both `systemctl` and `launchctl` (exit 0 for success, exit 1 for failure). Local `make check` and `scripts/demo-check.sh` pass. Not verified: a real service start after choosing setup in a terminal (manual PTY check used fake service managers and ended at `baseline saved; watcher not active`).
+
+## 2026-12-20 — Tighten `flash run` setup check
+
+Audited commands that depend on setup or project protection. `checkpoint`, `log`, `restore`, `undo` and `allow-once` require the project vault and say `project ... is not protected; run \`flash on\` there`; `off` is a no-op when unprotected; `run` required `bin/git` and `env.sh` but not the run shims. Added `tests/run_cli.rs::run_requires_the_setup_run_shims` first (failed), then made `flash run` also require `run-bin/rm` and `run-bin/mv`. `make check` passes locally. Not verified: CI (pending). `flash status` still reports watcher health and does not require setup; `doctor` reports missing setup pieces.

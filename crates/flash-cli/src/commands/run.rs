@@ -25,10 +25,15 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     let flash_home = trust::cli_home()?;
     let bin_dir = flash_home.join("bin");
     let env_path = flash_home.join("env.sh");
-    if !bin_dir.join("git").exists() || !env_path.is_file() {
+    let run_bin = flash_home.join("run-bin");
+    if !bin_dir.join("git").exists()
+        || !env_path.is_file()
+        || !run_bin.join("rm").exists()
+        || !run_bin.join("mv").exists()
+    {
         bail!("Flash is not set up; run `flash setup` first");
     }
-    let path_env = child_path(&flash_home.join("run-bin"), &bin_dir)?;
+    let path_env = child_path(&run_bin, &bin_dir)?;
     let mut child = Command::new(program);
     child
         .args(&command[1..])

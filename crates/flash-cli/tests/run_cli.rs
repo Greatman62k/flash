@@ -161,6 +161,17 @@ fn run_requires_setup() {
     assert!(stderr.contains("flash setup"), "{stderr}");
 }
 
+#[test]
+fn run_requires_the_setup_run_shims() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, _work) = setup_for(&temp);
+    fs::remove_file(flash_home.join("run-bin/rm")).expect("remove rm shim");
+    let output = flash_run(&home, &flash_home, &["echo", "hi"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("flash setup"), "{stderr}");
+}
+
 fn flash_run_in(
     workdir: &Path,
     home: &Path,
