@@ -87,6 +87,7 @@ fn ensure_setup(ui: &mut Ui, home: &Path) -> Result<bool> {
 }
 
 fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> {
+    let _ = ui.running("Loading your project, please wait")?;
     let vault_root = project::vault_path(home, workspace)?;
     // A vault that vanished leaves its record behind; say what that cost.
     let vault_vanished = !vault_root.is_dir() && enrolled::exists(home, workspace)?;
@@ -131,7 +132,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
     }
     // Enroll only after the baseline exists so the daemon cannot race us with
     // a second first snapshot.
-    ui.step("Enrolling project", || {
+    ui.long_step("Enrolling project", || {
         project::write_workspace(&vault_root, workspace)?;
         project::enable(&vault_root)?;
         enrolled::refresh(home, workspace)

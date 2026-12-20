@@ -36,8 +36,10 @@ cargo install --locked --git https://github.com/Greatman62k/flash.git --bin flas
 flash setup
 ```
 
-On an interactive terminal, `flash setup` shows each step as it runs. When output is piped or
-`TERM=dumb`, it stays plain for scripts and CI.
+On an interactive terminal, `flash setup` prints `… Setting up Flash, please wait`, then a `…`
+running line and a `✓` completed line for each step. `flash on` does the same with
+`… Loading your project, please wait`. When output is piped or `TERM=dumb`, it stays plain for
+scripts and CI.
 
 Open a new shell, then in your project:
 

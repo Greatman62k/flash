@@ -51,6 +51,7 @@ pub(crate) fn run_setup_for_home(
             "`--system-home` is intended for container setup; combine it with `--no-service`"
         );
     }
+    let _ = ui.running("Setting up Flash, please wait")?;
     // Refuse before changing anything if another home is already registered.
     let trust_dir = trust::trust_dir()?;
     let system_registration = trust::is_system_trust_directory(trust_dir.as_deref());
@@ -62,44 +63,44 @@ pub(crate) fn run_setup_for_home(
         };
         anyhow::bail!("{}", trust::missing_registration_message(dir));
     }
-    ui.step("Checking Flash home", || {
+    ui.long_step("Checking Flash home", || {
         trust::plan_registration(trust_dir.as_deref(), &flash_home).map(|_| ())
     })?;
-    let real_git = ui.step("Checking Git", || project::find_real_git(&flash_home))?;
-    let current_exe = ui.step("Finding Flash binary", || {
+    let real_git = ui.long_step("Checking Git", || project::find_real_git(&flash_home))?;
+    let current_exe = ui.long_step("Finding Flash binary", || {
         std::env::current_exe().context("find current executable")
     })?;
-    let home = ui.step("Reading home directory", home_dir)?;
+    let home = ui.long_step("Reading home directory", home_dir)?;
     let paths = SetupPaths {
         flash_home,
         real_git,
         current_exe,
         shell_files: shell_files_for(&home),
     };
-    ui.step("Installing Git wrapper", || {
+    ui.long_step("Installing Git wrapper", || {
         crate::setup::setup_wrapper(&paths)
     })?;
-    ui.step("Writing shell environment", || {
+    ui.long_step("Writing shell environment", || {
         crate::setup::setup_env(&paths)
     })?;
-    ui.step("Updating shell hooks", || {
+    ui.long_step("Updating shell hooks", || {
         crate::setup::setup_shell_hooks(&paths)
     })?;
-    ui.step("Installing run shims", || {
+    ui.long_step("Installing run shims", || {
         crate::setup::setup_run_shims(&paths)
     })?;
     if !(system_registration && system_home) {
-        ui.step("Registering Flash home", || {
+        ui.long_step("Registering Flash home", || {
             trust::register_home(trust_dir.as_deref(), &paths.flash_home).map(|_| ())
         })?;
     }
     if system_home {
-        ui.step("Pinning Flash home for container users", || {
+        ui.long_step("Pinning Flash home for container users", || {
             trust::register_system_home(&paths.flash_home)
         })?;
     }
     if no_service {
-        ui.step("Recording that no background service was requested", || {
+        ui.long_step("Recording that no background service was requested", || {
             crate::setup::mark_service_skipped(&paths.flash_home)
         })?;
     } else {
