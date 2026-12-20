@@ -27,6 +27,34 @@ https://github.com/Greatman62k/flash.git` (`b67e1aab`), 2m05s.
 | Linked worktree of a protected main repo | PASS: `flash on` protected; paired `reset --hard` + `flash undo` restored the file; `git gc --prune=now` blocked; `flash doctor` reported `Worktree pairs` ok. Creating the worktree outside the project with the wrapper was blocked; it was created with the saved real Git |
 | `flash uninstall` and `flash uninstall --purge --yes` | PASS: default removed service, hooks, wrapper and registration and kept snapshots; purge removed the empty home and data; service inactive |
 
+### Log evidence for the two findings
+
+**300 MiB file / auto-enrolment.** After guarded `git config` commands, the vault
+already existed. `flash on` printed `flash: protecting /home/tester/projects/large-file-logs`
+and exited 0, but `flash log` showed only:
+
+```
+63734923... auto 1797767997894
+962580be... guard 1797767997810 guard: git config user.name Tester
+7d9da59f... guard 1797767997764 guard: git config user.email tester@example.com
+```
+
+`flash status` reported `skipped files: 1` / `large.bin`; restoring the newest
+snapshot produced only `base.txt`. `flash checkpoint` then printed
+`flash: checkpoint 64952915...` and restoring that snapshot produced a
+`large.bin` whose SHA-256 matched the original (`17a88af8...7692bf0`).
+
+**97k-file Linux `flash on` readiness.** The first run (with many other
+projects enrolled) printed `flash: baseline saved; watcher not active` and exited
+1 after 3m31s, then `flash status` became `protected` about a minute later. A
+rerun after setup/purge with only the Linux and large-file projects enrolled
+took 2m34s and exited 0 with `flash: protecting /home/tester/projects/linux`.
+Immediately after that, `flash status --json` showed
+`"protected":false,"exit_code":1,"reason":"watcher is stopped or behind","last_check_age_ms":17012`;
+the `WATCHER` file was updating and subsequent `flash status` calls reported
+`flash: protected`. The readiness result therefore depends on load/timing for
+97k files.
+
 Not run on this build: the 1-hour soak, the demo scripts inside the VM, `flash setup --system`/root systemd installation, and a pristine base-image VM run.
 
 
