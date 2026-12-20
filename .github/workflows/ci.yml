@@ -31,3 +31,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: make check
+
+  install-script:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh scripts/test-install.sh

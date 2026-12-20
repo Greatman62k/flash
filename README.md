@@ -14,11 +14,26 @@ in between, so you can get the work back.
 
 ## Quick start
 
-You need Linux or macOS, Git, and Rust 1.91 or newer.
+Prebuilt binaries are available for Linux x86_64 and macOS arm64/x86_64. You need Git, `curl`, and
+`sha256sum` or `shasum -a 256`. Download the installer, inspect it, then run it:
 
 ```sh
-cargo install --locked --git https://github.com/Greatman62k/flash.git
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Greatman62k/flash/main/install.sh -o install.sh
+less install.sh
+sh install.sh
 flash setup          # once per machine: wrapper, shell hooks, run shims, home registration and service
+```
+
+The installer verifies the release checksum and installs to `~/.local/bin/flash` without requiring
+root or editing shell files. To pin a release, set `FLASH_VERSION` (for example
+`FLASH_VERSION=v0.1.0 sh install.sh`). If `~/.local/bin` is not on your `PATH`, add it or run
+`~/.local/bin/flash setup`.
+
+Alternative: build from source with Rust 1.91 or newer:
+
+```sh
+cargo install --locked --git https://github.com/Greatman62k/flash.git --bin flash
+flash setup
 ```
 
 On an interactive terminal, `flash setup` shows each step as it runs. When output is piped or

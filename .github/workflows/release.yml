@@ -1,0 +1,101 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release -p flash-cli --bin flash --target ${{ matrix.target }}
+      - name: Verify tag matches the binary version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          actual="$(./target/${{ matrix.target }}/release/flash --version)"
+          if [ "$actual" != "flash $version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match $actual" >&2
+            exit 1
+          fi
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          asset="flash-${version}-${{ matrix.target }}.tar.gz"
+          stage="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/flash" "$stage/flash"
+          cp LICENSE "$stage/LICENSE"
+          chmod 755 "$stage/flash"
+          COPYFILE_DISABLE=1 tar -czf "$asset" -C "$stage" flash LICENSE
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ steps.package.outputs.asset }}
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" dist/*.tar.gz dist/SHA256SUMS --title "Flash $version" --generate-notes
+          fi
+
+  verify-install:
+    name: Install from release (${{ matrix.os }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install with install.sh
+        env:
+          FLASH_VERSION: ${{ github.ref_name }}
+        run: sh install.sh
+      - name: Run flash --version
+        run: |
+          "$HOME/.local/bin/flash" --version
+          test "$("$HOME/.local/bin/flash" --version)" = "flash ${GITHUB_REF_NAME#v}"
