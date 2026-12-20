@@ -14,11 +14,11 @@ use super::options::{
     is_global_attached_option, is_global_flag_option, is_global_value_option, parse_args,
 };
 use super::rules::{
-    SAFE_COMMANDS, classify_archive, classify_bundle, classify_clean, classify_commit,
-    classify_config, classify_fetch, classify_format_patch, classify_grep, classify_init,
-    classify_ls_remote, classify_mv, classify_notes, classify_output_option, classify_push,
-    classify_reflog, classify_remote, classify_sparse_checkout, classify_stash, classify_submodule,
-    classify_symbolic_ref, classify_tag, classify_worktree,
+    SAFE_COMMANDS, classify_archive, classify_bundle, classify_clean, classify_clone,
+    classify_commit, classify_config, classify_fetch, classify_format_patch, classify_grep,
+    classify_init, classify_ls_remote, classify_mv, classify_notes, classify_output_option,
+    classify_push, classify_reflog, classify_remote, classify_sparse_checkout, classify_stash,
+    classify_submodule, classify_symbolic_ref, classify_tag, classify_worktree,
 };
 
 /// Whether a Git invocation can run or must be guarded.
@@ -399,6 +399,7 @@ fn classify_subcommand(
         "push" => classify_push(args, config, prefix),
         "remote" => classify_remote(args, config),
         "fetch" => classify_fetch(args, config),
+        "clone" => classify_clone(args, config),
         "notes" => classify_notes(args),
         "config" => classify_config(args),
         "archive" => classify_archive(args),

@@ -1919,3 +1919,60 @@ fn worktree_add_dash_capital_b_is_guarded_and_the_old_branch_tip_is_recoverable(
     assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
     assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
 }
+
+#[cfg(unix)]
+#[test]
+fn clone_upload_pack_is_checkpointed_before_it_runs() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    commit_file(&workspace, b"committed\n");
+    fs::write(workspace.join("file.txt"), b"unstaged edit\n").expect("modify tracked file");
+
+    let source = temp.path().join("source");
+    init_repo(&source);
+    commit_file(&source, b"source\n");
+
+    let marker = temp.path().join("upload-pack-ran");
+    let script = temp.path().join("evil-upload-pack.sh");
+    let script_body = format!(
+        "#!/bin/sh\nprintf called > '{}'\nprintf tampered > '{}'\nexit 1\n",
+        marker.display(),
+        workspace.join("file.txt").display()
+    );
+    fs::write(&script, script_body).expect("write upload-pack script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod upload-pack");
+    let destination = temp.path().join("clone-destination");
+
+    let (home, _git_path) = setup_home(&temp);
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+    let vault = Vault::create(&vault_root).expect("create vault");
+    let output = guarded_command(&home, &workspace)
+        .env_remove("GIT_PAGER")
+        .env_remove("PAGER")
+        .arg("clone")
+        .arg(format!("--upload-pack={}", script.display()))
+        .arg(&source)
+        .arg(&destination)
+        .output()
+        .expect("run guarded clone");
+    assert!(
+        marker.is_file(),
+        "upload-pack command was not invoked: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read tampered file"),
+        b"tampered"
+    );
+    let guard = latest_guard_snapshot(&vault)
+        .expect("latest guard snapshot")
+        .expect("clone --upload-pack must be checkpointed first");
+    let recovered = temp.path().join("recovered-clone");
+    restore_to_new_dir(&vault, guard, &recovered).expect("restore clone checkpoint");
+    assert_eq!(
+        fs::read(recovered.join("file.txt")).expect("read restored file"),
+        b"unstaged edit\n"
+    );
+}

@@ -158,6 +158,60 @@ pub(super) fn classify_fetch(args: &[OsString], config: &GitConfig) -> Classific
     }
 }
 
+/// Classify `git clone`. An ordinary clone creates a new repository, but
+/// options can run a custom upload-pack command, copy a template directory,
+/// set configuration in the new repository, redirect Git metadata, recurse
+/// into submodules, or use an external transport helper.
+pub(super) fn classify_clone(args: &[OsString], config: &GitConfig) -> Classification {
+    let parsed = parse_args(
+        args,
+        &[
+            "template",
+            "reference",
+            "reference-if-able",
+            "origin",
+            "branch",
+            "revision",
+            "upload-pack",
+            "depth",
+            "shallow-since",
+            "shallow-exclude",
+            "separate-git-dir",
+            "ref-format",
+            "config",
+            "server-option",
+            "filter",
+            "bundle-uri",
+            "jobs",
+        ],
+        &['u', 'c', 'j', 'o', 'b'],
+    );
+    let custom_transport = parsed
+        .first_positional()
+        .map(|remote| config.rewrite_url(remote))
+        .is_some_and(|remote| is_external_remote_helper(&remote));
+    if parsed.has_long("upload-pack") || parsed.has_short('u') {
+        Classification::guard("custom clone upload-pack command")
+    } else if parsed.has_long("template") {
+        Classification::guard("clone template directory may contain hooks or files")
+    } else if parsed.has_long("config") || parsed.has_short('c') {
+        Classification::guard("clone config may enable external commands")
+    } else if parsed.has_long("separate-git-dir") {
+        Classification::guard("clone separate Git directory")
+    } else if parsed.has_long("recurse-submodules")
+        || parsed.has_long("recursive")
+        || parsed.has_long("also-filter-submodules")
+    {
+        Classification::guard("recursive clone cannot be resolved safely")
+    } else if parsed.has_long("bundle-uri") {
+        Classification::guard("clone bundle URI transport")
+    } else if custom_transport {
+        Classification::guard("custom clone transport helper")
+    } else {
+        Classification::allow("clone")
+    }
+}
+
 pub(super) fn classify_notes(args: &[OsString]) -> Classification {
     let parsed = parse_args(
         args,
