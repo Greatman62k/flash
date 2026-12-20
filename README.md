@@ -9,7 +9,7 @@ in between, so you can get the work back.
 - **Works with any agent, editor or script.** The watcher reads the disk, not your editor.
 - **Covers what Git doesn't.** Uncommitted, untracked and ignored files, including `.env`.
 - **Fails safe.** If Flash cannot save a checkpoint, the risky command does not run.
-- **Stays out of the way.** Safe Git commands pass straight through (2.3 ms overhead on tmpfs; 7.1 ms median on the ext4 VM, below the 10 ms target).
+- **Stays out of the way.** Safe Git commands pass straight through (2.3 ms overhead on tmpfs; 7.1 ms median on the 2026-12-17 ext4 VM, 14.4 ms on the 2026-12-20 rerun, above the 10 ms target; see Performance).
 - **Local only.** No cloud, no account, no AI in the protection path.
 
 ## Quick start
@@ -182,12 +182,12 @@ Linux x86_64, release build. Details in [docs/BENCH.md](docs/BENCH.md).
 | Measure | Target | Result |
 |---|---:|---:|
 | Overhead on safe commands (tmpfs benchmark) | < 10 ms | 2.3 ms |
-| Overhead on safe commands (ext4 VM) | < 10 ms | 7.1 ms |
+| Overhead on safe commands (ext4 VM, 2026-12-20) | < 10 ms | 14.4 ms, **missed** (7.1 ms on 2026-12-17) |
 | Checkpoint, 50k small files, 10 changed (RAM disk) | < 500 ms | 502.5 ms, **missed** (borderline) |
 | Change saved after last write | < 1 s | 637.9 ms |
 | Idle CPU / memory | ~0% / < 100 MB | 0.0% / 4.5 MiB |
 
-Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-content checkpoint fell from 1.58-1.66 s to 0.45-0.54 s; 50k unique-content checkpoint fell from 1.73-2.05 s to 0.60-0.72 s; on ext4 with 10k unique files the first snapshot was 2.7-3.1 s (was 3.09 s) and a 10-change checkpoint was 0.16-0.28 s (was 0.42-0.47 s). The ext4 VM numbers in [docs/REAL-TESTS.md](docs/REAL-TESTS.md) (143.5 s first snapshot for 10k files, 3.02 s checkpoint, 6.99 s undo) were not rerun on this build; the original 440.7 s first snapshot and 506.8 s undo remain recorded as the pre-fix baseline. See [docs/BENCH.md](docs/BENCH.md) for details.
+Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-content checkpoint fell from 1.58-1.66 s to 0.45-0.54 s; 50k unique-content checkpoint fell from 1.73-2.05 s to 0.60-0.72 s; on ext4 with 10k unique files the first snapshot was 2.7-3.1 s (was 3.09 s) and a 10-change checkpoint was 0.16-0.28 s (was 0.42-0.47 s). The full VM rerun on 2026-12-20 (commit `5734cc0`, QEMU 4 vCPU / 6 GiB RAM / 40 GiB ext4) measured a 10k-file first snapshot of 11.49 s (143.5 s on 2026-12-17; 440.7 s original), a 10-change checkpoint of 3.30 s, an undo of 2.28 s, and a wrapper overhead median of 14.35 ms (real Git 10.16 ms, wrapper 24.51 ms), which misses the <10 ms target; repeat runs measured 11.1-17.0 ms. Details and every failure are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). See [docs/BENCH.md](docs/BENCH.md) for benchmark details.
 
 ## Limits
 
@@ -279,11 +279,14 @@ scored 15 of 16, and that failure is kept in [docs/ATTACKS.md](docs/ATTACKS.md).
 Real-world tests in a fresh Ubuntu 24.04 VM are recorded in [docs/REAL-TESTS.md](docs/REAL-TESTS.md):
 install/setup, shell matrix, small/django/linux SHA-256 recovery, agent session, service reboot/kill -9,
 stopped changes, full disk, unreadable/unstable/locked files, interrupted checkpoint/restore, a 300 MiB
-file, allow-once through a PTY, a 1-hour soak and ext4 timings. Those VM tests ran on commit `27725e27`;
-later changes are covered by local and CI tests, not by a second full VM run.
-Non-interactive bash and start-at-boot before login remain limitations. Try `./scripts/demo.sh` for a
-short presentation, or `./scripts/demo-check.sh` for the full end-to-end check; both only touch
-temporary folders.
+file, allow-once through a PTY, a 1-hour soak and ext4 timings. The full suite was rerun on commit
+`5734cc0` on 2026-12-20 (CI run `50630869659` green on `ubuntu-latest`, `rust-1.91`, `macos-latest` and
+`macos-15-intel`); results and every failure are in [docs/REAL-TESTS.md](docs/REAL-TESTS.md). Known
+limitations: non-interactive bash and `sh -c` from a clean environment bypass the wrapper unless run
+under `flash run` or with `--system`, start-at-boot before login (`Linger=no`), and the watcher loses
+inotify coverage if a protected workspace directory is deleted and recreated while the daemon runs.
+Try `./scripts/demo.sh` for a short presentation, or `./scripts/demo-check.sh` for the full end-to-end
+check; both only touch temporary folders.
 
 ## Built with
 

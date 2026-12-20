@@ -1,12 +1,159 @@
 # Real-world tests
 
-Date: 2026-12-17
+Date: 2026-12-20 (latest full VM rerun; original run 2026-12-17)
 
-> These VM tests ran on commit `27725e27`. The engineering-review fixes made after that commit
-> (see `docs/BUILD-LOG.md` and `docs/DECISIONS.md`) changed watcher status output, timeline
-> exclusions, `flash on` readiness handling, restore permissions/targets, and guard coverage. Those
-> later changes are covered by local and CI tests, not by a second full VM run.
-Environment: fresh Ubuntu 24.04.5 cloud image under QEMU/KVM, 4 vCPUs, 8 GB RAM, 40 GB ext4 virtio disk.
+> Latest full VM rerun on commit `5734cc0` (CI run `50630869659` green on `ubuntu-latest`,
+> `rust-1.91`, `macos-latest` and `macos-15-intel`). The original 2026-12-17 run on `27725e27` is
+> kept below under "Original run (2026-12-17, commit 27725e27)".
+
+## Rerun on 2026-12-20 (commit 5734cc0)
+
+Environment: fresh Ubuntu 24.04.5 cloud image under QEMU/KVM, 4 vCPUs, 6 GiB RAM, 40 GiB ext4 virtio
+disk. The VM was created with QEMU; all destructive testing ran inside it, nothing against the owner's
+real files. The owner directed copying the host Rust toolchain (1.99.1) and Cargo registry cache into
+the VM over 9p instead of downloading them, so `cargo install` used the copied toolchain and cache.
+
+Install (as a new user, README.md):
+
+```sh
+cargo install --locked --git https://github.com/Greatman62k/flash.git
+flash setup
+```
+
+Installed `flash-cli v0.1.0` from `5734cc0a` in 1m51s; `flash setup` completed with the wrapper at
+`/home/tester/.local/share/flash/bin/git` and the user service active (`Linger=no`).
+
+### 1. Install, setup, on, doctor, shells
+
+- `flash on` in `~/projects/shell-test`: `flash: protecting /home/tester/projects/shell-test`;
+  `flash status`: `flash: protected`.
+- Shell matrix (`~/real-tests/shell-matrix.sh`, launched from a login shell so `PATH` and `BASH_ENV`
+  are inherited): all 8 modes (`bash -lic`, `bash -lc`, `bash -ic`, `bash -c`, `zsh -lic`, `zsh -lc`,
+  `zsh -ic`, `zsh -c`) resolved `git=/home/tester/.local/share/flash/bin/git` and
+  `flash=/home/tester/.cargo/bin/flash`. PASS.
+- `flash doctor` in every shell where `flash` is found reported 1 problem: `POSIX sh (sh -c) resolved
+  /usr/bin/git instead of the Flash wrapper` (expected without `flash setup --system` or `flash run`).
+  All other checks passed, including `bash -c`, `bash -lc`, `bash -ic`, `zsh -c`, `zsh -lc`, BASH_ENV,
+  home registration and project protection. In a clean non-interactive SSH session (no inherited
+  wrapper PATH or BASH_ENV), doctor also reported `effective git on PATH is /usr/bin/git` and
+  `Non-interactive bash (bash -c) resolved /usr/bin/git`, plus the BASH_ENV warning.
+- `flash run -- sh -c 'which git'` printed `/home/tester/.local/share/flash/bin/git`. PASS.
+
+### 2. Real repositories
+
+Method: same manifest as the original run (`manifest.py` SHA-256 for every regular file and symlink
+target, excluding `.git`); create uncommitted tracked changes, untracked files, ignored files and a
+hidden file; run destructive commands; recover; require an empty manifest diff.
+
+| Repository | Destructive commands | Recovery | Manifest | Result |
+|---|---|---|---|---|
+| Small test repo | `git reset --hard`, `git clean -fdx` | `flash undo --yes` after each | diff empty | PASS |
+| `django/django` (shallow clone, commit `75c3564`, 7,109 files) | `git reset --hard`, `git clean -fdx` | `flash undo --yes` after each | diff empty | PASS |
+| `torvalds/linux` (shallow clone, commit `1e61db4fe7c354e8414e0ea90424301678ab0d41`, 97,399 files / 1.9 GiB) | `git reset --hard`, `git clean -fdx` | path-filtered `flash restore <guard> ... --yes` | diff empty | PASS |
+
+Notes: the Linux clone was made from `kernel.googlesource.com` (6m22s) because GitHub was slow; its
+remote was set back to `https://github.com/torvalds/linux.git`. `flash on` took 26.0 s on Django and
+15 s on Linux (2,549 s in the original run). The daemon service was stopped during the Linux recovery
+test as directed; guarded commands still checkpointed and printed the watcher-not-running warning.
+
+### 3. Real agent session
+
+`~/real-tests/agent-session.sh`: edit and commit; branch create and switch; stash push and pop; rebase
+with conflicts recovered by `flash undo --yes`; `git clean -fdx` recovered by undo; `git reset --hard`
+recovered by undo; plain-script deletion recovered by `flash restore`. Result: **7/7 PASS**.
+
+### 4. Service
+
+- `service-pre.sh`: `linger=Linger=no`, `service_enabled=enabled`, `service_active=active`.
+- After `sudo reboot` and SSH login: `service_active=active`, daemon PID 872, `ActiveEnterTimestamp`
+  2026-12-20 14:02:06 UTC, `flash status` = `flash: protected`.
+- `kill -9` of the daemon: systemd restarted it as PID 1085; `is-active=active`. PASS.
+- Stopped changes: after stop/start, `while-stopped.txt` was captured (`auto` snapshot) and restored as
+  `while stopped`. `service-stopped.sh` captured and restored `while-stopped-2.txt` as
+  `while stopped two`. PASS.
+- Start-at-boot before login remains unverified (`Linger=no`); the service starts when the SSH login
+  starts the user manager.
+
+### 5. Failures
+
+| Test | Expected | Actual | Result |
+|---|---|---|---|
+| Unreadable file (`chmod 000 secret.txt`; guarded `git clean -fdx`) | blocked, untracked file remains | `BLOCKED`; file remained | PASS |
+| Continuously written file (background `dd` rewriting 64 MiB; guarded `git clean -fdx`) | blocked | `BLOCKED` | PASS |
+| Stale Git lock (`touch .git/index.lock`; guarded `git clean -fdx`) | blocked after 5 s | `BLOCKED` after 5 s | PASS |
+| Truly full disk (3 GiB ext4 loopback, `diskfull` user, filled to 0 bytes) | low disk, checkpoint fails, guard blocks, second `flash on` fails | `low disk space: 0 MiB free`; `not enough free space`; `BLOCKED`; `No space left on device` | PASS |
+| Interrupted checkpoint/restore (`kill -9` during checkpoint and in-place restore) | vault valid; retry and restores succeed | `log`/retry/restore exit 0; SHA-256 matched both snapshots | PASS |
+
+### 6. 300 MiB file and allow-once
+
+- 300 MiB file: `large-file.sh` failed on its own assumption: the newest snapshot after `flash on`
+  was an `auto` timeline snapshot, which skips files over 256 MiB, so restoring it to a directory
+  omitted `large.bin`. Restoring the `baseline` snapshot from `flash on` produced the same SHA-256
+  (`17a88af8...7692bf0`). `large-file-status.sh` reported `skipped files: 1` and `large.bin`. A fresh timed run (`large-file-timed`) had `flash on` complete in 4 s; restoring its `baseline` snapshot produced the same SHA-256.
+  (The scenario's restore passes when the baseline snapshot is selected; the script picked the newest
+  snapshot.)
+- Allow-once through a real PTY: `printf 'y\n' | script -qec 'flash allow-once' /dev/null` accepted
+  `y`; the first guarded `git clean -fdx` ran and removed the untracked file; a second attempt was
+  `BLOCKED` and kept the file. PASS.
+
+### 7. One-hour soak
+
+`soak.py` ran for 3600 s with only `~/projects/soak` protected and the daemon active, writing 10 files
+every 0.2 s plus a scratch file created and deleted every 5 iterations. It wrote 17,919 changes and
+sampled every 60 s.
+
+| Metric | Result |
+|---|---:|
+| Samples (60 s interval) | 61 |
+| Changes written | 17,919 |
+| RSS min / max / avg / last | 5,716 / 12,232 / 7,355.6 / 12,232 KiB |
+| CPU min / max / avg | 0.0% / 4.31% / 1.02% |
+| Vault size first / last / max | 35,336 B / 139,668,135 B / 153,824,827 B |
+| Free space first / last | 26,646,855,680 B / 26,459,570,176 B |
+| Snapshots first / last / max | 6 / 677 / 677 |
+
+Result: **PASS**. Memory stayed around 7.3 MiB average; a garbage-collection pass raised RSS to 12.2 MiB
+and reduced the vault from 153.8 MiB to 139.7 MiB at the end. CPU averaged 1.02%, and the vault grew
+to 139.7 MiB for 677 snapshots. The first soak attempt (finding 2) captured no snapshots because the
+harness recreated the workspace under a live watcher; the numbers above are from the rerun after
+restarting the service with a fresh watcher.
+
+### 8. Timings on ext4
+
+`~/real-tests/timings.sh`, 10,000 files in 100 directories, release build, service active, ext4 root:
+
+| Measure | 2026-12-17 rerun | 2026-12-20 rerun |
+|---|---:|---:|
+| First snapshot (`flash on`) | 143,544 ms | 11,491 ms |
+| Checkpoint, 10 changed files | 3,022 ms | 3,304 ms |
+| Undo (`flash undo --yes`) | 6,986 ms | 2,278 ms |
+| Wrapper overhead, median | 7.090 ms | 14.353 ms (wrapper 24.5135 ms vs real Git 10.1605 ms) |
+
+The 2026-12-20 wrapper overhead misses the <10 ms target. Repeat 30-sample runs in the same VM
+measured 11.1-17.0 ms with the daemon active and 12.4-13.0 ms with the daemon stopped; the earlier
+7.1 ms result is kept above.
+
+### Failures and findings (2026-12-20 rerun)
+
+1. **Ext4 wrapper overhead missed the 10 ms target**: 14.353 ms median (repeats 11.1-17.0 ms), vs
+   7.090 ms on 2026-12-17. Reported; not fixed here.
+2. **Watcher loses inotify coverage when a protected workspace directory is deleted and recreated
+   while the daemon runs**: the first soak attempt (the harness removed and recreated `~/projects/soak`
+   under a live watcher) captured 0 new snapshots for over 6 minutes; the daemon's inotify fd for that
+   vault had no watches, while `flash status` still said `protected` and its heartbeat updated. The
+   periodic rescan is 10 minutes, so event capture is lost until then or a restart. The soak was rerun
+   after stopping the service, recreating the workspace and starting a fresh watcher; the result is
+   above. Not fixed here.
+3. **`flash doctor` reports the clean-environment `sh -c` bypass** (1 problem) in every shell; this is
+   the honest current behaviour without `flash setup --system` or `flash run`. `bash -c`/`sh -c` from a
+   clean environment remain limitations.
+4. **`large-file.sh` picked the newest snapshot** (an `auto` timeline snapshot that skips >256 MiB)
+   instead of the `baseline`; the baseline restore matched SHA-256. Not a product failure; the script
+   assumption is recorded.
+5. **Start-at-boot before login** remains unverified (`Linger=no`).
+
+## Original run (2026-12-17, commit 27725e27)
+
 The VM was created with QEMU after Multipass was unavailable on the host. All destructive testing ran inside
 this disposable VM; nothing was run against the owner's real files.
 
