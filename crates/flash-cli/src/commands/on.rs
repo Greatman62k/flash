@@ -13,8 +13,8 @@ use crate::{enrolled, events, external_git, project, trust};
 /// `flash off`. `flash undo` reads it as the end of an unprotected period.
 pub(crate) const AFTER_OFF_LABEL: &str = "on (after off)";
 
-const DEFAULT_READY_WAIT_MS: u64 = 10_000;
-const MAX_READY_WAIT_MS: u64 = 60_000;
+const DEFAULT_READY_WAIT_MS: u64 = 120_000;
+const MAX_READY_WAIT_MS: u64 = 300_000;
 const DAEMON_FRESH_MS: u64 = 2_000;
 const WATCHER_FRESH_MS: u64 = 2_000;
 
@@ -54,6 +54,18 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
         // Do not let the daemon discover a half-enrolled vault before its
         // baseline exists; remove any stale marker first.
         project::clear_workspace(&vault_root)?;
+        ui.long_step("Saving baseline snapshot", || {
+            Ok(checkpoint(
+                &vault,
+                workspace,
+                SnapshotKind::Baseline,
+                Some("on".to_string()),
+            )?)
+        })?;
+    } else if !project::is_disabled(&vault_root) {
+        // The project may have been enrolled by its first guarded command.
+        // `flash on` is the explicit request to protect the current workspace,
+        // so capture everything now, including files the timeline skips.
         ui.long_step("Saving baseline snapshot", || {
             Ok(checkpoint(
                 &vault,
@@ -208,8 +220,11 @@ fn watcher_started_after(status: &WatcherStatus, request_ms: u64) -> bool {
 }
 
 fn ready_wait_ms() -> u64 {
-    std::env::var("FLASH_ON_WAIT_MS")
-        .ok()
+    ready_wait_ms_from(std::env::var("FLASH_ON_WAIT_MS").ok().as_deref())
+}
+
+fn ready_wait_ms_from(value: Option<&str>) -> u64 {
+    value
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value <= MAX_READY_WAIT_MS)
         .unwrap_or(DEFAULT_READY_WAIT_MS)
@@ -219,5 +234,22 @@ fn current_ms() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_watcher_readiness_wait_covers_large_initial_reconciliation() {
+        let default = ready_wait_ms_from(None);
+        assert!(
+            default >= 120_000,
+            "large repositories need more than {default} ms to reconcile"
+        );
+        assert_eq!(default, DEFAULT_READY_WAIT_MS);
+        assert_eq!(ready_wait_ms_from(Some("5000")), 5_000);
+        assert_eq!(ready_wait_ms_from(Some("999999999")), DEFAULT_READY_WAIT_MS);
     }
 }

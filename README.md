@@ -27,7 +27,7 @@ On an interactive terminal, `flash setup` shows each step as it runs. When outpu
 Open a new shell, then in your project:
 
 ```sh
-flash on             # save the first snapshot and confirm the watcher is active
+flash on             # save a baseline snapshot and confirm the watcher is active
 flash doctor         # check that protection is working
 ```
 
