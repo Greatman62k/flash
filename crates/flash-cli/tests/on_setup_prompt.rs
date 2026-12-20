@@ -22,11 +22,17 @@ fn write_executable(path: &Path, contents: &str) {
     fs::set_permissions(path, permissions).expect("chmod");
 }
 
+fn fake_service_managers(bin: &Path, exit_code: u8) {
+    let script = format!("#!/bin/sh\nexit {exit_code}\n");
+    write_executable(&bin.join("systemctl"), &script);
+    write_executable(&bin.join("launchctl"), &script);
+}
+
 #[test]
 fn on_when_not_set_up_interactive_yes_runs_setup_and_protects() {
     let m = machine();
     let fakebin = m.temp.path().join("fakebin");
-    write_executable(&fakebin.join("systemctl"), "#!/bin/sh\nexit 0\n");
+    fake_service_managers(&fakebin, 0);
 
     let out = m.flash_in_with(&m.workspace, "y\n", &["on"], |command| {
         command
@@ -112,7 +118,7 @@ fn on_when_setup_is_complete_does_not_prompt_or_run_setup() {
 fn on_when_setup_fails_does_not_save_a_baseline() {
     let m = machine();
     let fakebin = m.temp.path().join("fakebin");
-    write_executable(&fakebin.join("systemctl"), "#!/bin/sh\nexit 1\n");
+    fake_service_managers(&fakebin, 1);
 
     let out = m.flash_in_with(&m.workspace, "y\n", &["on"], |command| {
         command
