@@ -101,7 +101,7 @@ export FLASH_TRUST_DIR="$TRUST_DIR"
 export PATH="$DEMO_BIN:$SYSTEM_BIN:/usr/bin:/bin"
 
 say "Install Flash in a temporary home"
-"$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup --no-service failed"
+FLASH_TEST_TTY=none "$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup --no-service failed"
 [ -L "$FLASH_HOME_DIR/bin/git" ] || fail "setup did not install the Git wrapper"
 [ -f "$FLASH_HOME_DIR/env.sh" ] || fail "setup did not write env.sh"
 [ -L "$FLASH_HOME_DIR/run-bin/rm" ] || fail "setup did not install the run shims"

@@ -56,6 +56,11 @@ flash doctor         # check that protection is working
 `flash setup` writes shell startup files. An already-open shell keeps its old `PATH` until it is
 reloaded; `exec $SHELL -l` reloads in place without leaving the project directory.
 
+On an interactive terminal, `flash setup` also offers to run `flash on` when the current directory
+is inside a project (showing the detected project path) and to start a new login shell with
+`$SHELL -l` so the wrapper is active without typing the reload command. A child process cannot
+replace the shell that started it; exiting that new login shell returns to the previous one.
+
 If `flash on` runs before `flash setup`, an interactive terminal asks whether to run `flash setup` now
 or continue without setup. Without a terminal it continues with a warning; run `flash setup` for the
 Git wrapper, shell hooks, run shims and service.

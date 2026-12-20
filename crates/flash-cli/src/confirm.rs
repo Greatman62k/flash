@@ -63,6 +63,11 @@ fn is_yes(answer: &str) -> bool {
 /// stands for "no terminal", so a test run from a real terminal never prompts.
 #[cfg(feature = "test-seams")]
 fn test_answer() -> Result<Option<String>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // One test process can answer several prompts (setup offers `flash on` and
+    // a new shell); each call takes the next line from the answer file.
+    static NEXT_ANSWER: AtomicUsize = AtomicUsize::new(0);
     let Some(path) = std::env::var_os("FLASH_TEST_TTY").filter(|path| !path.is_empty()) else {
         return Ok(None);
     };
@@ -71,7 +76,10 @@ fn test_answer() -> Result<Option<String>> {
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|error| anyhow::anyhow!("read test answer {}: {error}", path.to_string_lossy()))?;
-    Ok(Some(text.lines().next().unwrap_or_default().to_string()))
+    let index = NEXT_ANSWER.fetch_add(1, Ordering::SeqCst);
+    Ok(Some(
+        text.lines().nth(index).unwrap_or_default().to_string(),
+    ))
 }
 
 #[cfg(unix)]

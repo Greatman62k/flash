@@ -1,7 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::confirm;
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::setup::{SetupPaths, home_dir, shell_files_for};
@@ -36,7 +37,96 @@ fn run_system_setup() -> Result<()> {
 fn run_setup(no_service: bool, system_home: bool) -> Result<()> {
     let mut ui = Ui::detect();
     let flash_home = project::flash_home()?;
-    run_setup_for_home(flash_home, no_service, system_home, &mut ui)
+    run_setup_for_home(flash_home.clone(), no_service, system_home, &mut ui)?;
+    finish_setup(&mut ui, &flash_home, system_home)
+}
+
+/// After a direct `flash setup`, offer the next steps on an interactive
+/// terminal: protect the current project folder and start a fresh login shell.
+fn finish_setup(ui: &mut Ui, flash_home: &Path, system_home: bool) -> Result<()> {
+    if !ui.is_interactive() {
+        return Ok(());
+    }
+    if !system_home && confirm::terminal_available() {
+        offer_next_steps(ui, flash_home)?;
+    }
+    print_next_hint(ui)
+}
+
+fn offer_next_steps(ui: &mut Ui, flash_home: &Path) -> Result<()> {
+    let current = std::env::current_dir().context("read current directory")?;
+    if let Ok(workspace) = project::find_workspace_from_vault(flash_home, &current) {
+        let prompt = project_prompt(&workspace);
+        if confirm::ask(&prompt).context("`flash on` after setup")? {
+            // `on` prints its own steps, warnings and errors; setup has already
+            // succeeded, so a watcher warning is not turned into a setup error.
+            let _ = crate::commands::on::run();
+        }
+    }
+    if let Some(shell) = login_shell_for_reload() {
+        let prompt = shell_prompt(&shell);
+        if confirm::ask(&prompt).context("start a new shell after setup")? {
+            let _ = ui.styled_line(
+                Tone::Muted,
+                format_args!("flash: starting a new login shell; exit it to return to this shell"),
+            )?;
+            if let Err(error) = exec_login_shell(&shell) {
+                let _ = ui.styled_line(
+                    Tone::Warn,
+                    format_args!(
+                        "flash: could not start {}: {error}; reload manually with `exec $SHELL -l`",
+                        shell.display()
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn project_prompt(workspace: &Path) -> String {
+    format!(
+        "This is the project folder: {}. Run `flash on` to protect it now? [y/N] ",
+        workspace.display()
+    )
+}
+
+fn shell_prompt(shell: &Path) -> String {
+    format!(
+        "Start a new login shell now with `{} -l` so the Flash wrapper is active? [y/N] ",
+        shell.display()
+    )
+}
+
+fn login_shell_for_reload() -> Option<PathBuf> {
+    let shell = std::env::var_os("SHELL")?;
+    let path = PathBuf::from(shell);
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    matches!(name, "bash" | "zsh").then_some(path)
+}
+
+#[cfg(unix)]
+fn exec_login_shell(shell: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let error = std::process::Command::new(shell).arg("-l").exec();
+    Err(anyhow::Error::new(error).context(format!("start {} -l", shell.display())))
+}
+
+#[cfg(not(unix))]
+fn exec_login_shell(_shell: &Path) -> Result<()> {
+    anyhow::bail!("starting a new shell is not supported on this platform")
+}
+
+fn print_next_hint(ui: &mut Ui) -> Result<()> {
+    let _ = ui.styled_line(
+        Tone::Muted,
+        format_args!("  next: reload this shell with `exec $SHELL -l` (or open a new terminal) so `git` uses the Flash wrapper, then run `flash on` in your project"),
+    )?;
+    Ok(())
 }
 
 /// Run setup for an already-resolved Flash home, using the caller's UI.
@@ -128,11 +218,21 @@ pub(crate) fn run_setup_for_home(
             ),
         )?;
     }
-    if ui.is_interactive() {
-        let _ = ui.styled_line(
-            Tone::Muted,
-            format_args!("  next: reload this shell with `exec $SHELL -l` (or open a new terminal) so `git` uses the Flash wrapper, then run `flash on` in your project"),
-        )?;
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_name_the_project_and_the_new_shell() {
+        let project = project_prompt(Path::new("/tmp/demo-codebase"));
+        assert!(project.contains("/tmp/demo-codebase"), "{project}");
+        assert!(project.contains("flash on"), "{project}");
+        assert!(project.contains("[y/N]"), "{project}");
+        let shell = shell_prompt(Path::new("/bin/zsh"));
+        assert!(shell.contains("/bin/zsh -l"), "{shell}");
+        assert!(shell.contains("[y/N]"), "{shell}");
+    }
 }

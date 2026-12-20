@@ -133,3 +133,38 @@ fn on_when_setup_fails_does_not_save_a_baseline() {
         "a failed setup must not leave a baseline: {text}"
     );
 }
+
+#[test]
+fn on_running_setup_does_not_offer_post_setup_steps() {
+    let m = machine();
+    let fakebin = m.temp.path().join("fakebin");
+    fake_service_managers(&fakebin, 0);
+    let marker = m.temp.path().join("shell-started");
+    let shell = m.temp.path().join("shellbin/zsh");
+    write_executable(
+        &shell,
+        &format!(
+            "#!/bin/sh\nprintf 'started\\n' > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    );
+    let answers = m.temp.path().join("answers");
+    fs::write(&answers, "y\ny\n").expect("write answers");
+
+    let out = m.flash_in_with(&m.workspace, "y\n", &["on"], |command| {
+        command
+            .env("FLASH_HOME", &m.home)
+            .env("PATH", format!("{}:/usr/bin:/bin", fakebin.display()))
+            .env("FLASH_TEST_UI_TTY", "1")
+            .env("FLASH_TEST_TTY", &answers)
+            .env("SHELL", &shell)
+            .env("NO_COLOR", "1");
+    });
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(m.home.join("SETUP").is_file(), "{text}");
+    assert!(m.vault_root().is_dir(), "{text}");
+    assert!(
+        !marker.exists(),
+        "flash on must not offer or start a new shell after its setup: {text}"
+    );
+}

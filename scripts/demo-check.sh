@@ -109,7 +109,7 @@ export FLASH_TRUST_DIR="$TRUST_DIR"
 export PATH="$DEMO_BIN:$SYSTEM_BIN:/usr/bin:/bin"
 
 say "Install with flash setup --no-service in an isolated temp home"
-"$FLASH_BIN" setup --no-service || fail "flash setup --no-service failed"
+FLASH_TEST_TTY=none "$FLASH_BIN" setup --no-service || fail "flash setup --no-service failed"
 [ -L "$FLASH_HOME_DIR/bin/git" ] || fail "setup did not install the Git wrapper"
 [ -f "$FLASH_HOME_DIR/env.sh" ] || fail "setup did not write env.sh"
 [ -L "$FLASH_HOME_DIR/run-bin/rm" ] || fail "setup did not install the run shims"
@@ -746,7 +746,7 @@ SYS_HOME="$TMP/sys-home"
 SYS_TRUST="$TMP/sys-trust"
 mkdir -p "$SYS_USER_HOME" "$SYS_HOME" "$SYS_TRUST"
 HOME="$SYS_USER_HOME" FLASH_TRUST_DIR="$SYS_TRUST" FLASH_SYSTEM_TRUST_DIR="$SYS_TRUST" \
-  FLASH_HOME="$SYS_HOME" "$FLASH_BIN" setup --no-service --system-home >/dev/null ||
+  FLASH_TEST_TTY=none FLASH_HOME="$SYS_HOME" "$FLASH_BIN" setup --no-service --system-home >/dev/null ||
   fail "flash setup --no-service --system-home failed"
 [ -f "$SYS_TRUST/HOME" ] && [ "$(cat "$SYS_TRUST/HOME")" = "$SYS_HOME" ] ||
   fail "setup --system-home did not pin the home"
@@ -864,7 +864,7 @@ if [ "$ui_expected" = 1 ]; then
 fi
 [ ! -e "$TMP/fake-flash" ] || fail "uninstall --binary left the throwaway executable"
 [ -x "$SEAM" ] || fail "uninstall --binary deleted the real test-seam binary"
-"$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup failed after uninstall"
+FLASH_TEST_TTY=none "$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup failed after uninstall"
 [ -L "$FLASH_HOME_DIR/bin/git" ] || fail "setup after uninstall did not recreate the wrapper"
 
 echo
