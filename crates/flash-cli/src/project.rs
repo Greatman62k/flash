@@ -2,10 +2,11 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use flash_engine::ObjectId;
@@ -217,15 +218,8 @@ pub fn find_real_git(flash_home: &Path) -> Result<PathBuf> {
     let current_exe = std::env::current_exe()
         .ok()
         .and_then(|path| fs::canonicalize(path).ok());
-    let saved = flash_home.join("real-git");
-    if let Ok(bytes) = fs::read(&saved) {
-        let trimmed = trim_newline(&bytes);
-        if !trimmed.is_empty()
-            && let Ok(path) = path_from_bytes(trimmed)
-            && let Some(valid) = validate_real_git(&path, &wrapper_dir, current_exe.as_deref())
-        {
-            return Ok(valid);
-        }
+    if let Some(valid) = validate_saved_real_git(flash_home, &wrapper_dir, current_exe.as_deref()) {
+        return Ok(valid);
     }
 
     let path_env = env::var_os("PATH").context("PATH is not set")?;
@@ -242,6 +236,106 @@ pub fn find_real_git(flash_home: &Path) -> Result<PathBuf> {
 }
 
 fn validate_real_git(
+    candidate: &Path,
+    wrapper_dir: &Path,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let canonical = locate_real_git(candidate, wrapper_dir, current_exe)?;
+    probe_is_git(&canonical).then_some(canonical)
+}
+
+/// How long `git --version` may take before the candidate is treated as unusable.
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Remembers that the saved executable already answered `git --version`.
+const REAL_GIT_STAMP: &str = "real-git.verified";
+
+/// The saved record, checked structurally and by asking the executable what it
+/// is. A passing answer is remembered against the executable's size and
+/// modification time, so the wrapper does not start a second Git process for
+/// every command; replacing or upgrading the executable asks again.
+fn validate_saved_real_git(
+    flash_home: &Path,
+    wrapper_dir: &Path,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let bytes = fs::read(flash_home.join("real-git")).ok()?;
+    let trimmed = trim_newline(&bytes);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = path_from_bytes(trimmed).ok()?;
+    let canonical = locate_real_git(&path, wrapper_dir, current_exe)?;
+    let stamp = executable_stamp(&canonical);
+    let stamp_file = flash_home.join(REAL_GIT_STAMP);
+    if stamp
+        .as_ref()
+        .is_some_and(|stamp| fs::read(&stamp_file).ok().as_ref() == Some(stamp))
+    {
+        return Some(canonical);
+    }
+    if !probe_is_git(&canonical) {
+        return None;
+    }
+    if let Some(stamp) = stamp {
+        // Best effort: without the stamp the next command simply asks again.
+        let _ = write_private_atomic(&stamp_file, &stamp);
+    }
+    Some(canonical)
+}
+
+fn executable_stamp(path: &Path) -> Option<Vec<u8>> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mut stamp = path_bytes(path);
+    stamp.extend_from_slice(format!("\n{} {}\n", modified.as_nanos(), metadata.len()).as_bytes());
+    Some(stamp)
+}
+
+/// Whether `path --version` answers like Git, within [`GIT_PROBE_TIMEOUT`].
+fn probe_is_git(path: &Path) -> bool {
+    probe_is_git_within(path, GIT_PROBE_TIMEOUT)
+}
+
+fn probe_is_git_within(path: &Path, timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut out = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(256).read_to_end(&mut out);
+                }
+                return out.starts_with(b"git version ");
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn locate_real_git(
     candidate: &Path,
     wrapper_dir: &Path,
     current_exe: Option<&Path>,
@@ -287,6 +381,16 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .map(|metadata| metadata.is_file())
         .unwrap_or(false)
+}
+
+/// Return whether the saved real-Git executable still exists and is not Flash's wrapper.
+/// The daemon uses this to warn before the next guarded command has to repair the record.
+pub(crate) fn saved_real_git_is_usable(flash_home: &Path) -> bool {
+    let Ok(executable) = env::current_exe() else {
+        return false;
+    };
+    let wrapper_dir = canonical_or_absolute(&flash_home.join("bin"));
+    validate_saved_real_git(flash_home, &wrapper_dir, Some(&executable)).is_some()
 }
 
 /// Whether protection is disabled for a project vault.
@@ -630,7 +734,11 @@ mod tests {
     use tempfile::tempdir;
 
     fn executable(path: &Path) {
-        fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write executable");
+        fs::write(
+            path,
+            b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'git version test'; exit 0; fi\nexit 0\n",
+        )
+        .expect("write executable");
         let mut permissions = fs::metadata(path).expect("metadata").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions).expect("chmod");
@@ -699,5 +807,42 @@ mod tests {
             error.to_string().contains("inside or around workspace"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_hanging_executable_is_not_waited_for() {
+        let temp = tempdir().expect("temp dir");
+        let slow = temp.path().join("git");
+        fs::write(&slow, b"#!/bin/sh\nexec sleep 30\n").expect("write slow executable");
+        let mut permissions = fs::metadata(&slow).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&slow, permissions).expect("chmod");
+        let started = Instant::now();
+        assert!(!probe_is_git_within(&slow, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_verified_real_git_is_remembered_until_the_executable_changes() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join("bin")).expect("create wrapper dir");
+        let real = temp.path().join("git");
+        executable(&real);
+        fs::write(home.join("real-git"), path_bytes(&real)).expect("write record");
+        let wrapper_dir = home.join("bin");
+        assert!(validate_saved_real_git(&home, &wrapper_dir, None).is_some());
+        assert!(home.join(REAL_GIT_STAMP).is_file(), "no stamp written");
+
+        // Same stamp, so the executable is not asked again.
+        assert!(validate_saved_real_git(&home, &wrapper_dir, None).is_some());
+
+        // A different executable (new size) is asked again and rejected.
+        fs::write(
+            &real,
+            b"#!/bin/sh\n# not git, and longer than before\nexit 0\n",
+        )
+        .expect("replace executable");
+        assert!(validate_saved_real_git(&home, &wrapper_dir, None).is_none());
     }
 }

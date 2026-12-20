@@ -130,6 +130,22 @@ fn a_redirected_flash_home_is_announced() {
 }
 
 #[test]
+fn a_stale_real_git_fallback_is_announced() {
+    let mut f = fixture();
+    f.tick();
+    events::record(
+        &f.home,
+        "real-git-fallback",
+        None,
+        "saved /old/git was unavailable; using /usr/bin/git",
+    )
+    .expect("event");
+    f.tick();
+    assert_eq!(f.titles(), ["Flash recovered the Git executable"]);
+    assert!(f.seen.borrow()[0].1.contains("/usr/bin/git"));
+}
+
+#[test]
 fn events_from_before_the_daemon_started_are_not_replayed() {
     let mut f = fixture();
     events::record(&f.home, "off", Some(&f.workspace), "").expect("old event");
@@ -188,4 +204,21 @@ fn a_missing_registration_is_announced() {
     f.alerts
         .tick(&f.home, Some(&trust), &projects, Instant::now());
     assert_eq!(f.titles().len(), 1, "same condition is not repeated");
+}
+
+#[test]
+fn daemon_detects_a_stale_saved_real_git_executable() {
+    let mut f = fixture();
+    f.tick();
+    std::fs::write(f.home.join("real-git"), b"/definitely/missing/git\n")
+        .expect("write stale Git path");
+    f.tick();
+    assert!(
+        f.seen
+            .borrow()
+            .iter()
+            .any(|(_, body)| body.contains("saved real Git executable")),
+        "expected a warning for the stale saved Git path: {:?}",
+        f.seen.borrow()
+    );
 }

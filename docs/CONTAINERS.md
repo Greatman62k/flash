@@ -36,7 +36,8 @@ to use their per-user registration.
 install a user service. `flash doctor` reports Background service as `skip` and explains that the
 daemon needs a supervisor while its heartbeat is absent; once the supervised daemon has a fresh
 heartbeat, the check reports it as healthy. This command does not stop an already-installed service; use the service
-manager to stop one that was installed previously.
+manager to stop one that was installed previously, or run `flash uninstall` to
+stop and remove it.
 
 ## Run the daemon under supervisord
 

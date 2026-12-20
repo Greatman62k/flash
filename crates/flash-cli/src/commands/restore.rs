@@ -15,6 +15,7 @@ use crate::time::parse_time_ms;
 use crate::trust;
 
 use super::prompt::{confirm, print_preview};
+use super::restore_note::paired_note;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -54,9 +55,11 @@ fn run_restore(
     })?;
 
     let (id, paths) = resolve_snapshot(&vault, targets, at)?;
+    let note = paired_note(&vault, id);
     match (to, in_place) {
         (Some(target), false) => {
             if !json_output {
+                print_note(&mut ui, note.as_deref())?;
                 ui.step("Restoring snapshot", || {
                     restore_to_new_dir_filtered(&vault, id, target, &paths)?;
                     Ok(())
@@ -74,6 +77,8 @@ fn run_restore(
                     "in_place": false,
                     "exact": exact,
                     "to": json::path_value(target),
+                    "paired": note.is_some(),
+                    "note": note,
                     "restored": null,
                     "removed": null,
                     "pre_restore_snapshot": null,
@@ -93,6 +98,8 @@ fn run_restore(
                         "in_place": true,
                         "exact": exact,
                         "to": null,
+                        "paired": note.is_some(),
+                        "note": note,
                         "nothing_to_restore": true,
                         "restored": [],
                         "removed": [],
@@ -117,6 +124,8 @@ fn run_restore(
                     "in_place": true,
                     "exact": exact,
                     "to": null,
+                    "paired": note.is_some(),
+                    "note": note,
                     "nothing_to_restore": false,
                     "restored": json::paths_value(&report.restored),
                     "removed": json::paths_value(&report.removed),
@@ -125,6 +134,7 @@ fn run_restore(
                 let _ = json::write_line(&value)?;
                 return Ok(());
             }
+            print_note(&mut ui, note.as_deref())?;
             if !print_preview(&preview)? {
                 return Ok(());
             }
@@ -146,6 +156,14 @@ fn run_restore(
                 ),
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Said before anything is changed, so a person confirming sees it first.
+fn print_note(ui: &mut Ui, note: Option<&str>) -> Result<()> {
+    if let Some(note) = note {
+        let _ = ui.styled_line(Tone::Warn, format_args!("flash: note: {note}"))?;
     }
     Ok(())
 }

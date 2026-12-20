@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::fs;
 
 use super::{
-    TargetKind, mv_targets, normalize_absolute, resolve_entry_path, rm_targets, target_paths,
-    targets_affect_workspace,
+    OptionOrder, TargetKind, mv_targets, normalize_absolute, resolve_entry_path, rm_targets,
+    target_paths, targets_affect_workspace,
 };
 
 fn canonical_root(temp: &tempfile::TempDir) -> std::path::PathBuf {
@@ -70,6 +70,7 @@ fn mv_source_and_target_directory_destinations_are_resolved() {
             OsString::from(source.as_os_str()),
             OsString::from(workspace.parent().expect("workspace parent").as_os_str()),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&into_parent, &workspace));
 
@@ -82,6 +83,7 @@ fn mv_source_and_target_directory_destinations_are_resolved() {
             OsString::from(unrelated_source.as_os_str()),
             OsString::from(workspace.parent().expect("workspace parent").as_os_str()),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(!targets_affect_workspace(&unrelated, &workspace));
 
@@ -94,6 +96,7 @@ fn mv_source_and_target_directory_destinations_are_resolved() {
             OsString::from(target_dir.as_os_str()),
             OsString::from("source.txt"),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&target_directory, &workspace));
 }
@@ -111,6 +114,7 @@ fn mv_accepts_the_attached_long_target_directory_option() {
     let targets = mv_targets(
         &outside,
         &[OsString::from(option), OsString::from("source.txt")],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&targets, &workspace));
 }
@@ -131,6 +135,7 @@ fn mv_combined_target_directory_short_option_is_not_missed() {
             OsString::from(target_dir.as_os_str()),
             OsString::from("source.txt"),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&targets, &workspace));
 }
@@ -185,7 +190,7 @@ fn rm_treats_a_lone_dash_as_a_path_operand() {
     let target = workspace.join("-");
     fs::write(&target, b"dash filename").expect("write dash filename");
 
-    let targets = rm_targets(&workspace, &[OsString::from("-")]);
+    let targets = rm_targets(&workspace, &[OsString::from("-")], OptionOrder::Anywhere);
     assert!(targets_affect_workspace(&targets, &workspace));
 }
 
@@ -205,7 +210,7 @@ fn non_utf8_option_like_arguments_fail_closed() {
     option.push(0xff);
     let args = [OsString::from_vec(option), OsString::from("source.txt")];
 
-    let targets = target_paths("mv", &outside, &args);
+    let targets = target_paths("mv", &outside, &args, OptionOrder::Anywhere);
     assert!(targets_affect_workspace(&targets, &workspace));
 }
 
@@ -224,7 +229,12 @@ fn non_utf8_dash_filename_after_separator_is_treated_as_a_path() {
     // an operand does not require it to exist.
     let filename = OsString::from_vec(vec![b'-', 0xff]);
 
-    let targets = target_paths("rm", &outside, &[OsString::from("--"), filename]);
+    let targets = target_paths(
+        "rm",
+        &outside,
+        &[OsString::from("--"), filename],
+        OptionOrder::Anywhere,
+    );
     assert!(!targets_affect_workspace(&targets, &workspace));
 }
 
@@ -248,6 +258,7 @@ fn mv_short_options_consume_their_arguments_in_option_order() {
             OsString::from(source.as_os_str()),
             OsString::from(destination.as_os_str()),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&targets, &workspace));
 }
@@ -270,6 +281,7 @@ fn unrecognized_mv_options_checkpoint_every_workspace() {
                 OsString::from("source.txt"),
                 OsString::from("destination.txt"),
             ],
+            OptionOrder::Anywhere,
         );
         assert!(targets_affect_workspace(&targets, &workspace), "{option}");
     }
@@ -295,6 +307,7 @@ fn mv_options_that_are_not_target_directory_do_not_hide_the_destination() {
             OsString::from(source.as_os_str()),
             OsString::from(destination.as_os_str()),
         ],
+        OptionOrder::Anywhere,
     );
     assert!(targets_affect_workspace(&targets, &workspace));
 }
@@ -305,7 +318,7 @@ mod trailing_slash {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use super::super::{target_paths, targets_affect_workspace};
+    use super::super::{OptionOrder, target_paths, targets_affect_workspace};
 
     struct Layout {
         _temp: tempfile::TempDir,
@@ -331,7 +344,7 @@ mod trailing_slash {
 
     fn affects(layout: &Layout, tool: &str, args: &[&str]) -> bool {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let targets = target_paths(tool, &layout.outside, &args);
+        let targets = target_paths(tool, &layout.outside, &args, OptionOrder::Anywhere);
         targets_affect_workspace(&targets, &layout.workspace)
     }
 

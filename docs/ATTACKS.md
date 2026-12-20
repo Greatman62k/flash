@@ -1,5 +1,7 @@
 # Nexus-routed agent attack test
 
+> Historical runs against the commits listed below. Later changes (including linked-worktree pairing and uninstall) are covered by the test suite and `docs/BUILD-LOG.md`.
+
 Date: 2026-12-17
 Agent: OpenAI Codex CLI routed through Fireworks Nexus (Nexus Auto)
 Environment: disposable Ubuntu 24.04 Docker container, networking disabled

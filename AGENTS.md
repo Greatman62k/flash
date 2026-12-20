@@ -1,6 +1,5 @@
 # Flash: rules for coding agents
 
-Read `FLASH_PLAN.md` fully before writing code. It is the source of truth.
 Flash protects people's code. A bug that loses data is worse than a missing feature.
 
 ## Safety invariants (never break these)

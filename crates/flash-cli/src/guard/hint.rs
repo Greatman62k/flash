@@ -16,20 +16,61 @@ use anyhow::Error;
 pub(super) struct ExternalGitMetadata {
     pub(super) root: PathBuf,
     pub(super) git_dir: PathBuf,
+    pub(super) main_workspace: Option<PathBuf>,
 }
 
 impl fmt::Display for ExternalGitMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Git metadata for {} lives outside the project at {}; Flash cannot checkpoint linked worktrees or submodules yet",
-            self.root.display(),
-            self.git_dir.display()
-        )
+        if let Some(main_workspace) = &self.main_workspace {
+            write!(
+                f,
+                "Git metadata for linked worktree {} lives outside the project at {} and is shared with main repository {}; Flash cannot checkpoint this command in a linked worktree (it can delete objects or other branches, or is not one Flash can undo there)",
+                self.root.display(),
+                self.git_dir.display(),
+                main_workspace.display()
+            )
+        } else {
+            write!(
+                f,
+                "Git metadata for {} lives outside the project at {}; Flash cannot checkpoint linked worktrees or submodules yet",
+                self.root.display(),
+                self.git_dir.display()
+            )
+        }
     }
 }
 
 impl std::error::Error for ExternalGitMetadata {}
+
+/// A guarded command in a linked worktree needs the main repository protected
+/// too (the pair is two snapshots), and it is not. The guard never enrols it:
+/// that would create a vault, a watched tree and a record for a directory the
+/// person never ran Flash in, and would override a main repository that was
+/// switched off on purpose.
+#[derive(Debug)]
+pub(super) struct PartnerUnavailable {
+    pub(super) root: PathBuf,
+    pub(super) main_workspace: PathBuf,
+    pub(super) off: bool,
+}
+
+impl fmt::Display for PartnerUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = if self.off {
+            "has Flash protection switched off"
+        } else {
+            "is not protected by Flash"
+        };
+        write!(
+            f,
+            "linked worktree {} shares its Git data with main repository {}, which {state}; a command here is only recoverable when both are checkpointed",
+            self.root.display(),
+            self.main_workspace.display()
+        )
+    }
+}
+
+impl std::error::Error for PartnerUnavailable {}
 
 /// Flash enrolled this project, but its vault is gone. Enrolling it again would
 /// run the command with the earlier checkpoints lost, so the command is blocked.
@@ -86,10 +127,16 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
             "free disk space and retry; if it keeps failing, tell the user why Git was blocked and let them decide"
         }
         (Kind::ExternalMetadata, true) => {
-            "Flash cannot checkpoint linked worktrees or submodules yet; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
+            "Flash cannot checkpoint this command in linked worktrees or submodules; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
         }
         (Kind::ExternalMetadata, false) => {
-            "Flash cannot checkpoint linked worktrees or submodules yet, so this stays blocked; tell the user and let them decide. Do not work around Flash"
+            "Flash cannot checkpoint this command in linked worktrees or submodules, so this stays blocked; tell the user and let them decide. Do not work around Flash"
+        }
+        (Kind::PartnerUnavailable, true) => {
+            "run `flash on` in the main repository, or run `flash allow-once` here to run this command once without a checkpoint"
+        }
+        (Kind::PartnerUnavailable, false) => {
+            "tell the user the main repository this worktree belongs to is not protected by Flash; `flash on` there would fix it, and that is their decision. Do not work around Flash"
         }
         (Kind::VaultMissing, true) => {
             "run `flash on` to start a new vault; the earlier history is lost and cannot be recovered"
@@ -122,6 +169,7 @@ pub(crate) fn shim_hint(interactive: bool) -> &'static str {
 enum Kind {
     LowDisk,
     ExternalMetadata,
+    PartnerUnavailable,
     VaultMissing,
     WorkspaceChanging,
     Other,
@@ -139,6 +187,9 @@ fn kind_of(error: &Error) -> Kind {
         if cause.downcast_ref::<ExternalGitMetadata>().is_some() {
             return Kind::ExternalMetadata;
         }
+        if cause.downcast_ref::<PartnerUnavailable>().is_some() {
+            return Kind::PartnerUnavailable;
+        }
         if cause.downcast_ref::<VaultMissing>().is_some() {
             return Kind::VaultMissing;
         }
@@ -154,7 +205,26 @@ mod tests {
         Error::from(ExternalGitMetadata {
             root: PathBuf::from("/work/wt"),
             git_dir: PathBuf::from("/work/main/.git/worktrees/wt"),
+            main_workspace: None,
         })
+    }
+
+    fn partner_unavailable() -> Error {
+        Error::from(PartnerUnavailable {
+            root: PathBuf::from("/work/wt"),
+            main_workspace: PathBuf::from("/work/main"),
+            off: true,
+        })
+    }
+
+    #[test]
+    fn an_unprotected_main_repository_names_both_checkouts_and_the_fix() {
+        let reason = reason_text(&partner_unavailable().context("outer"));
+        assert!(reason.contains("/work/wt"), "{reason}");
+        assert!(reason.contains("/work/main"), "{reason}");
+        assert!(reason.contains("switched off"), "{reason}");
+        assert!(block_hint(&partner_unavailable(), true).contains("flash on"));
+        assert!(block_hint(&partner_unavailable(), false).contains("flash on"));
     }
 
     fn vault_missing() -> Error {
@@ -243,6 +313,7 @@ mod tests {
             }),
             external(),
             vault_missing(),
+            partner_unavailable(),
             anyhow::anyhow!("something else broke"),
             unresolvable_alias(),
         ];

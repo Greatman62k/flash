@@ -8,6 +8,7 @@ use super::{UninstallReport, remove_empty_dirs};
 const PURGE_FILES: &[&str] = &[
     "env.sh",
     "real-git",
+    "real-git.verified",
     "SERVICE_SKIPPED",
     "events.log",
     "DAEMON",

@@ -16,6 +16,6 @@ mod verified;
 mod verified_tests;
 
 pub use cache::StatCache;
-pub use gc::{DEFAULT_RETENTION_MS, GcReport, collect_garbage};
+pub use gc::{DEFAULT_RETENTION_MS, GcReport, collect_garbage, collect_garbage_keeping};
 pub use objects::{ObjectKind, SnapshotPin, Vault, VaultLock};
 pub use tree::{EntryKind, Tree, TreeEntry};

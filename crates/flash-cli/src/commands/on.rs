@@ -39,7 +39,7 @@ fn run_on() -> Result<bool> {
     // their guarded Git commands stay blocked. Say so after whatever was said
     // above, so "protecting" is never the last word. The exit status is not
     // changed: the vault is useful and `git worktree remove` relies on it.
-    if let Some(warning) = external_git::warning_for(&workspace) {
+    if let Some(warning) = external_git::warning_for(&home, &workspace) {
         let _ = ui.styled_line(Tone::Warn, format_args!("flash: {warning}"))?;
     }
     Ok(started)
@@ -154,7 +154,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
         )?;
         return Ok(false);
     }
-    if external_git::warning_for(workspace).is_some() {
+    if external_git::warning_for(home, workspace).is_some() {
         let _ = ui.styled_line(
             Tone::Warn,
             format_args!("flash: timeline only: guarded Git commands are blocked in this checkout"),

@@ -12,6 +12,7 @@ use crate::time::format_age_ms;
 use crate::trust;
 
 use super::prompt::{confirm, print_preview};
+use super::undo_pair::{PairedUndo, SharedReport};
 use super::undo_snapshot::{GuardInfo, stale_message, unprotected_boundary};
 
 /// Guarded commands this close together are treated as one burst worth pointing out.
@@ -42,8 +43,12 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
         latest_guard_snapshot(&vault)?.context("no guarded command is available to undo")?;
     let now_ms = now_ms();
     let info = GuardInfo::read(&vault, guard, now_ms)?;
+    // A guard snapshot taken in a linked worktree has a partner in the main
+    // repository's vault. Planning refuses (or, with --force, records what it
+    // skips) before anything is changed.
+    let paired = PairedUndo::plan(&home, &vault, &workspace, guard, force)?;
     let preview = preview_restore(&vault, guard, &workspace, true)?;
-    if preview.changes.is_empty() {
+    if preview.changes.is_empty() && paired.as_ref().is_none_or(PairedUndo::is_noop) {
         if json_output {
             let mut value = json!({
                 "version": 1,
@@ -55,6 +60,9 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
                 "pre_restore_snapshot": null,
             });
             info.add_to_json(&mut value);
+            if let Some(paired) = &paired {
+                paired.add_to_json(&mut value, None);
+            }
             let _ = json::write_line(&value)?;
         } else {
             let _ = ui.styled_line(Tone::Normal, format_args!("flash: nothing to undo"))?;
@@ -81,7 +89,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
         if !yes {
             bail!("undo with --json requires --yes");
         }
-        let report = restore_in_place(&vault, guard, &workspace, true)?;
+        let (report, shared) = restore_both(&vault, guard, &workspace, paired.as_ref())?;
         let mut value = json!({
             "version": 1,
             "ok": true,
@@ -92,6 +100,9 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             "pre_restore_snapshot": report.pre_restore_snapshot.to_hex(),
         });
         info.add_to_json(&mut value);
+        if let Some(paired) = &paired {
+            paired.add_to_json(&mut value, shared.as_ref());
+        }
         let _ = json::write_line(&value)?;
         return Ok(());
     }
@@ -101,6 +112,9 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
         Tone::Normal,
         format_args!("flash: undoing {}", info.summary()),
     )?;
+    if let Some(paired) = &paired {
+        print_pair_plan(&mut ui, paired)?;
+    }
     if !print_preview(&preview)? {
         return Ok(());
     }
@@ -108,8 +122,8 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: undo cancelled"))?;
         return Ok(());
     }
-    let report = ui.step("Restoring guard snapshot", || {
-        Ok(restore_in_place(&vault, guard, &workspace, true)?)
+    let (report, shared) = ui.step("Restoring guard snapshot", || {
+        restore_both(&vault, guard, &workspace, paired.as_ref())
     })?;
     let _ = ui.styled_line(
         Tone::Ok,
@@ -119,7 +133,67 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             report.pre_restore_snapshot
         ),
     )?;
+    if let Some(shared) = &shared {
+        let _ = ui.styled_line(
+            Tone::Ok,
+            format_args!(
+                "flash: also put back {} branch head(s) and {} path(s) of the main repository's record of this worktree{}",
+                shared.refs.len(),
+                shared.admin_restored + shared.admin_removed,
+                shared
+                    .partner_pre_restore
+                    .map(|id| format!("; main repository pre-restore snapshot {id}"))
+                    .unwrap_or_default()
+            ),
+        )?;
+    }
     print_earlier_guard_hint(&mut ui, &vault, guard);
+    Ok(())
+}
+
+/// Restore the shared side of a pair (branch heads, the main repository's
+/// record of the worktree), then this worktree's files. Two operations, not
+/// one: a failure of the second says the first was done.
+fn restore_both(
+    vault: &Vault,
+    guard: ObjectId,
+    workspace: &std::path::Path,
+    paired: Option<&PairedUndo>,
+) -> Result<(flash_engine::RestoreReport, Option<SharedReport>)> {
+    let shared = paired.map(PairedUndo::restore_shared_side).transpose()?;
+    match restore_in_place(vault, guard, workspace, true) {
+        Ok(report) => Ok((report, shared)),
+        Err(error) => match &shared {
+            None => Err(error.into()),
+            Some(shared) => Err(anyhow::Error::new(error).context(format!(
+                "this worktree's files were not restored, but the shared side already was ({} branch head(s), {} path(s) of the main repository's record{}); the two checkouts may now disagree",
+                shared.refs.len(),
+                shared.admin_restored + shared.admin_removed,
+                shared
+                    .partner_pre_restore
+                    .map(|id| format!("; main repository pre-restore snapshot {id}"))
+                    .unwrap_or_default()
+            ))),
+        },
+    }
+}
+
+fn print_pair_plan(ui: &mut Ui, paired: &PairedUndo) -> Result<()> {
+    if let Some(partner) = paired.partner_snapshot() {
+        let _ = ui.styled_line(
+            Tone::Muted,
+            format_args!(
+                "  paired with main repository snapshot {partner}: {} path(s) of this worktree's Git state",
+                paired.admin_change_count()
+            ),
+        )?;
+    }
+    for line in paired.ref_lines() {
+        let _ = ui.styled_line(Tone::Muted, format_args!("  branch {line}"))?;
+    }
+    for skipped in &paired.skipped {
+        let _ = ui.styled_line(Tone::Warn, format_args!("  not restored: {skipped}"))?;
+    }
     Ok(())
 }
 

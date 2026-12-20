@@ -1193,6 +1193,54 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_restore_names_a_command_whose_snapshot_survives_garbage_collection() {
+        let (_temp, workspace, vault, snapshot) = edited_workspace();
+        let blob = vault.object_path(ObjectKind::Blob, ObjectId::from_content(b"b"));
+        set_after_prepare_hook(Some(Box::new(move || {
+            std::fs::write(&blob, b"torn").expect("corrupt blob");
+        })));
+        let result = restore_in_place(&vault, snapshot, &workspace, true);
+        set_after_prepare_hook(None);
+        let error = result.expect_err("the write fails");
+        let Error::RestoreFailed {
+            pre_restore_snapshot,
+            ..
+        } = &error
+        else {
+            panic!("expected RestoreFailed, got {error:?}");
+        };
+        let pre_restore_snapshot = *pre_restore_snapshot;
+
+        // The message carries the whole recovery command, with the full id
+        // that `flash restore` parses.
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("`flash restore {pre_restore_snapshot} --yes`")),
+            "{message}"
+        );
+        assert!(message.contains("partially modified"), "{message}");
+
+        // The person keeps working, so a newer snapshot follows and the
+        // pre-restore snapshot is no longer the latest one. A garbage
+        // collection pass inside the retention window still keeps it and every
+        // blob it needs; only the window protects it now.
+        std::fs::write(workspace.join("later.txt"), b"later").expect("later edit");
+        checkpoint(&vault, &workspace, SnapshotKind::Manual, None).expect("later checkpoint");
+        let time_ms = vault
+            .read_snapshot(pre_restore_snapshot)
+            .expect("read the pre-restore snapshot")
+            .time_ms;
+        crate::collect_garbage(&vault, time_ms + 1_000, crate::vault::DEFAULT_RETENTION_MS)
+            .expect("collect garbage");
+        restore_in_place(&vault, pre_restore_snapshot, &workspace, true)
+            .expect("recover after the collection pass");
+        let read = |name: &str| std::fs::read(workspace.join(name)).expect("read");
+        assert_eq!(read("a.txt"), b"edited a");
+        assert_eq!(read("b.txt"), b"edited b");
+        assert_eq!(read("extra.txt"), b"extra");
+    }
+
+    #[test]
     fn deletions_follow_the_writes_but_conflicts_clear_the_way_first() {
         let temp = tempfile::tempdir().expect("temp dir");
         let workspace = temp.path().join("workspace");

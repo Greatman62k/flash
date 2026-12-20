@@ -10,6 +10,8 @@
 
 use std::ffi::OsString;
 
+use super::option_order::OptionOrder;
+
 /// What the operands of one `mv` command line say about where it writes.
 #[derive(Default)]
 pub(super) struct MvArgs {
@@ -104,7 +106,7 @@ fn match_long(name: &str) -> LongMatch {
     }
 }
 
-pub(super) fn parse(args: &[OsString]) -> MvArgs {
+pub(super) fn parse(args: &[OsString], order: OptionOrder) -> MvArgs {
     let mut parsed = MvArgs::default();
     let mut options_done = false;
     let mut index = 0;
@@ -120,6 +122,7 @@ pub(super) fn parse(args: &[OsString]) -> MvArgs {
                 parsed.unrecognized_option = true;
             } else {
                 parsed.sources.push(arg.clone());
+                options_done |= order.ends_at_first_operand();
             }
             continue;
         };
@@ -133,6 +136,7 @@ pub(super) fn parse(args: &[OsString]) -> MvArgs {
             parse_short_cluster(cluster, next, &mut parsed)
         } else {
             parsed.sources.push(arg.clone());
+            options_done |= order.ends_at_first_operand();
             false
         };
         if consumed_next {

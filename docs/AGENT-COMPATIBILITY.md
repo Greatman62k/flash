@@ -17,16 +17,18 @@ quoted, idempotent guard:
 ```sh
 export FLASH_HOME='...'
 _flash_bin='...'
-case ":${PATH:-}:" in
-  *":${_flash_bin}:"*) ;;
+case "${PATH:-}" in
+  "${_flash_bin}"|"${_flash_bin}:"*) ;;
   *) export PATH="${_flash_bin}${PATH:+:${PATH}}" ;;
 esac
 unset _flash_bin
 ```
 
-The expansion in the case pattern is quoted so glob characters in the path are
-literal. Tests cover repeated sourcing, nested `bash -c`, `bash -lc`, and a
-wrapper path containing glob characters.
+The case pattern is quoted so glob characters in the path are literal. If the
+wrapper is already first on `PATH`, repeated sourcing does not stack it; if a
+later profile reordered `PATH` (macOS `path_helper`), it is prepended again so
+real Git cannot win. Tests cover repeated sourcing, nested `bash -c`, `bash -lc`,
+and a wrapper path containing glob characters.
 
 ### 1b. zsh login shells
 
@@ -38,8 +40,9 @@ to `shell_files_for` so the hook runs after the system profile.
 
 Replace the single "Git on PATH" verdict with separate checks. Each probe runs
 under a sanitized environment (`env_clear`, real `HOME`, the current `PATH` with
-the user's Flash wrapper directory removed, no inherited `BASH_ENV` or
-`FLASH_HOME`), with stdin null, stderr discarded and a 2 second timeout:
+the user's Flash wrapper directory removed, no `FLASH_HOME`; `BASH_ENV` is
+inherited from the current environment so the probe reports whether it is set),
+with stdin null, stderr discarded and a 2 second timeout:
 
 - `bash -c`
 - `bash -lc`
@@ -179,9 +182,10 @@ Add `--json` to `status`, `log`, `restore`, `undo`, and `doctor`:
 
 Implemented and tested on Linux:
 
-- `env.sh` prepends the wrapper directory when it is missing or not first, so
-  nested shells do not stack `PATH` and macOS `path_helper` reordering does not
-  leave real Git first. `.zprofile` is installed for zsh login shells.
+- `env.sh` leaves `PATH` alone when the wrapper directory is already first and
+  prepends it when it is missing or was reordered (macOS `path_helper`), so
+  repeated sourcing with the wrapper first does not stack `PATH` and real Git
+  does not win after a reorder. `.zprofile` is installed for zsh login shells.
 - `flash doctor` runs separate fresh-environment probes for `bash -c`,
   `bash -lc`, `bash -ic`, `sh -c`, `zsh -c` and `zsh -lc`, reports missing
   shells as skipped, warns when `BASH_ENV` is not set in the current

@@ -38,6 +38,23 @@ pub struct GcReport {
 /// Guard by following parent links from HEAD, so pruning an intermediate
 /// snapshot would make `flash undo` lose its recovery point.
 pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<GcReport> {
+    collect_garbage_keeping(vault, now_ms, retention_ms, &[])
+}
+
+/// [`collect_garbage`], also retaining every snapshot in `keep` with its
+/// trees and blobs, whether or not it is still in the HEAD chain.
+///
+/// A linked worktree's guarded command saves a partner snapshot in the main
+/// repository's vault and records its id in the worktree's vault; that vault
+/// cannot see the record, so the caller passes the ids here. An id that is
+/// missing or damaged is skipped, as a stale pin is, rather than failing the
+/// pass: the caller's record can outlive a snapshot that was already removed.
+pub fn collect_garbage_keeping(
+    vault: &Vault,
+    now_ms: u64,
+    retention_ms: u64,
+    keep: &[ObjectId],
+) -> Result<GcReport> {
     let _lock = vault.lock()?;
     let entries = history(vault)?;
     let latest_guard = entries
@@ -60,6 +77,15 @@ pub fn collect_garbage(vault: &Vault, now_ms: u64, retention_ms: u64) -> Result<
         }
         marked.insert((ObjectKind::Snapshot, entry.id));
         mark_tree(vault, entry.snapshot.root, &mut marked)?;
+    }
+
+    for id in keep {
+        if kept.contains(id) {
+            continue;
+        }
+        if mark_pinned_snapshot(vault, *id, &entries, &mut marked)? {
+            kept.insert(*id);
+        }
     }
 
     let mut pin_paths: HashMap<ObjectId, Vec<PathBuf>> = HashMap::new();

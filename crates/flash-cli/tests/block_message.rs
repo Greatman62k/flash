@@ -185,15 +185,19 @@ fn a_linked_worktree_block_says_what_is_unsupported() {
     fs::create_dir_all(&home).expect("create flash home");
     fs::write(home.join("real-git"), find_git().as_os_str().as_bytes()).expect("write real git");
 
-    let output = guarded(&home, &worktree, &["clean", "-fdx"]);
+    let output = guarded(&home, &worktree, &["gc", "--prune=now"]);
 
     assert!(!output.status.success());
     let stderr = stderr_of(&output);
     assert!(
-        stderr.contains("linked worktrees or submodules"),
+        stderr.contains("linked-worktree command blocked"),
         "{stderr}"
     );
-    assert!(stderr.contains("cannot checkpoint"), "{stderr}");
+    assert!(
+        stderr.contains("outside the linked-worktree paired-operation allowlist"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Git was not run"), "{stderr}");
     assert!(!stderr.contains("does not guard"), "{stderr}");
     assert!(
         !stderr.contains("run inside the main repository"),

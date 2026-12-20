@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::mv_args::{self, MvArgs};
+use super::option_order::OptionOrder;
 
 #[derive(Clone, Copy)]
 pub(super) enum TargetKind {
@@ -27,7 +28,12 @@ fn unknown_target() -> Vec<TargetPath> {
     }]
 }
 
-pub(super) fn target_paths(tool: &str, current: &Path, args: &[OsString]) -> Vec<TargetPath> {
+pub(super) fn target_paths(
+    tool: &str,
+    current: &Path,
+    args: &[OsString],
+    order: OptionOrder,
+) -> Vec<TargetPath> {
     if has_ambiguous_non_utf8_option(args) {
         // An option-like argument with non-UTF-8 bytes may be an attached
         // target-directory or another value-taking option. Do not guess where
@@ -36,8 +42,8 @@ pub(super) fn target_paths(tool: &str, current: &Path, args: &[OsString]) -> Vec
     }
 
     match tool {
-        "rm" => rm_targets(current, args),
-        "mv" => mv_targets(current, args),
+        "rm" => rm_targets(current, args, order),
+        "mv" => mv_targets(current, args, order),
         _ => Vec::new(),
     }
 }
@@ -56,21 +62,24 @@ fn has_ambiguous_non_utf8_option(args: &[OsString]) -> bool {
     false
 }
 
-fn rm_targets(current: &Path, args: &[OsString]) -> Vec<TargetPath> {
+fn rm_targets(current: &Path, args: &[OsString], order: OptionOrder) -> Vec<TargetPath> {
     let mut targets = Vec::new();
-    let mut after_separator = false;
+    let mut options_done = false;
     for arg in args {
-        if !after_separator && arg == "--" {
-            after_separator = true;
+        if !options_done && arg == "--" {
+            options_done = true;
             continue;
         }
-        if !after_separator
+        if !options_done
             && arg
                 .to_str()
                 .is_some_and(|value| value.starts_with('-') && value != "-")
         {
             continue;
         }
+        // Under `POSIXLY_CORRECT` this operand ends the options, so a later
+        // `-rf` or `--` is the name of a file.
+        options_done |= order.ends_at_first_operand();
         targets.extend(
             operand_paths(current, arg)
                 .into_iter()
@@ -83,8 +92,8 @@ fn rm_targets(current: &Path, args: &[OsString]) -> Vec<TargetPath> {
     targets
 }
 
-fn mv_targets(current: &Path, args: &[OsString]) -> Vec<TargetPath> {
-    let parsed = mv_args::parse(args);
+fn mv_targets(current: &Path, args: &[OsString], order: OptionOrder) -> Vec<TargetPath> {
+    let parsed = mv_args::parse(args, order);
     if parsed.unrecognized_option {
         return unknown_target();
     }
@@ -260,3 +269,7 @@ fn normalize_absolute(path: &Path) -> PathBuf {
 #[cfg(test)]
 #[path = "targets_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "targets_posix_tests.rs"]
+mod posix_tests;

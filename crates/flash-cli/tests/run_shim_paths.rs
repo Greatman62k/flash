@@ -78,12 +78,18 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn run(&self, args: &[String]) -> std::process::Output {
+        self.run_with(&self.outside, &[], args)
+    }
+
+    /// `flash run -- args` from `dir` with extra environment variables.
+    fn run_with(&self, dir: &Path, env: &[(&str, &str)], args: &[String]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_flash"))
-            .current_dir(&self.outside)
+            .current_dir(dir)
             .env_clear()
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .env("FLASH_HOME", &self.flash_home)
+            .envs(env.iter().copied())
             .arg("run")
             .arg("--")
             .args(args)
@@ -275,4 +281,86 @@ fn rm_of_the_symlink_itself_does_not_checkpoint_the_workspace() {
         !fixture.has_guard_snapshot(),
         "removing only a symlink must not take a Guard snapshot"
     );
+}
+
+// ---- POSIXLY_CORRECT ---------------------------------------------------------
+//
+// With `POSIXLY_CORRECT` set, GNU tools stop reading options at the first
+// operand, so `rm other -rf` removes a file named `-rf`. The commands below run
+// in the workspace and name only paths outside it, so the one thing inside is
+// reachable only through an argument that looks like an option.
+
+const POSIX: &[(&str, &str)] = &[("POSIXLY_CORRECT", "1")];
+
+fn rm_after_operand(fixture: &Fixture, env: &[(&str, &str)]) -> (PathBuf, std::process::Output) {
+    let dashed = fixture.workspace.join("-rf");
+    fs::write(&dashed, b"precious").expect("write the dash-named file");
+    let elsewhere = fixture.outside.join("x.txt");
+    fs::write(&elsewhere, b"x").expect("write x");
+    let args = ["rm".into(), text(&elsewhere), "-rf".into()];
+    (dashed, fixture.run_with(&fixture.workspace, env, &args))
+}
+
+#[test]
+fn rm_of_a_dash_named_file_after_an_operand_is_checkpointed_under_posixly_correct() {
+    let fixture = fixture();
+    let (dashed, output) = rm_after_operand(&fixture, POSIX);
+
+    assert_success(&output);
+    assert!(
+        !dashed.exists(),
+        "rm should have removed the file named -rf"
+    );
+    assert!(
+        fixture.has_guard_snapshot(),
+        "no Guard snapshot before rm removed an enrolled file"
+    );
+    fixture.undo();
+    assert_eq!(fs::read(&dashed).expect("read restored"), b"precious");
+}
+
+#[test]
+fn the_same_rm_without_posixly_correct_reads_the_option_and_touches_nothing_inside() {
+    // The control: this is why the variable matters, and that the checkpoint
+    // is not simply taken whenever an option follows an operand.
+    let fixture = fixture();
+    let (dashed, output) = rm_after_operand(&fixture, &[]);
+
+    assert_success(&output);
+    assert_eq!(fs::read(&dashed).expect("read kept"), b"precious");
+    assert!(!fixture.has_guard_snapshot());
+}
+
+#[test]
+fn mv_of_a_dash_named_file_after_an_operand_is_checkpointed_under_posixly_correct() {
+    let fixture = fixture();
+    let dashed = fixture.workspace.join("-f");
+    fs::write(&dashed, b"precious").expect("write the dash-named file");
+    let source = fixture.outside.join("a.txt");
+    fs::write(&source, b"a").expect("write a");
+    let directory = fixture.outside.join("dir");
+    fs::create_dir_all(&directory).expect("create dir");
+
+    // POSIX order: operands `a.txt` and `-f` go into the last one, `dir`.
+    let args = ["mv".into(), text(&source), "-f".into(), text(&directory)];
+    let output = fixture.run_with(&fixture.workspace, POSIX, &args);
+
+    assert_success(&output);
+    assert!(!dashed.exists(), "mv should have moved the file named -f");
+    assert!(fixture.has_guard_snapshot());
+    fixture.undo();
+    assert_eq!(fs::read(&dashed).expect("read restored"), b"precious");
+}
+
+#[test]
+fn posixly_correct_alone_does_not_checkpoint_a_command_that_names_nothing_inside() {
+    let fixture = fixture();
+    let elsewhere = fixture.outside.join("x.txt");
+    fs::write(&elsewhere, b"x").expect("write x");
+
+    let output = fixture.run_with(&fixture.outside, POSIX, &["rm".into(), text(&elsewhere)]);
+
+    assert_success(&output);
+    assert!(!elsewhere.exists());
+    assert!(!fixture.has_guard_snapshot());
 }

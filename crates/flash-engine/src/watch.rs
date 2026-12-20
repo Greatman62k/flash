@@ -940,6 +940,22 @@ mod tests {
         })
     }
 
+    /// Make every write of a new object fail, whoever runs the test: the blob
+    /// directory is replaced by a plain file. Permission bits would not do,
+    /// because root writes into a `0500` directory anyway.
+    fn break_blob_dir(vault: &Vault) {
+        let blob = vault.root().join("objects/blob");
+        fs::rename(&blob, vault.root().join("objects/blob.broken")).expect("move blob dir");
+        fs::write(&blob, b"not a directory").expect("replace blob dir");
+    }
+
+    /// Undo [`break_blob_dir`].
+    fn repair_blob_dir(vault: &Vault) {
+        let blob = vault.root().join("objects/blob");
+        fs::remove_file(&blob).expect("remove the stand-in file");
+        fs::rename(vault.root().join("objects/blob.broken"), &blob).expect("restore blob dir");
+    }
+
     #[test]
     fn async_watcher_error_degrades_until_successful_reconciliation() {
         let temp = tempdir().expect("temp dir");
@@ -951,13 +967,7 @@ mod tests {
         assert!(state.save_and_report(true, &[]));
 
         fs::write(workspace.join("new.txt"), b"new").expect("write new");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let blob_dir = vault.root().join("objects/blob");
-            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500))
-                .expect("lock blob dir");
-        }
+        break_blob_dir(&vault);
 
         assert!(state.handle(Message::Event(Err(notify::Error::generic(
             "simulated backend failure"
@@ -981,13 +991,7 @@ mod tests {
             "{project:?}"
         );
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let blob_dir = vault.root().join("objects/blob");
-            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700))
-                .expect("unlock blob dir");
-        }
+        repair_blob_dir(&vault);
         state.retry_at = None;
         assert!(state.handle(Message::Rescan));
         let recovered = WatcherStatus::read(vault.root())
@@ -1085,26 +1089,14 @@ mod tests {
         fs::write(workspace.join("file.txt"), b"content").expect("write file");
         let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
         let mut state = test_state(&workspace, &vault);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let blob_dir = vault.root().join("objects/blob");
-            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o500))
-                .expect("lock blob dir");
-        }
+        break_blob_dir(&vault);
         assert!(!state.save_and_report(true, &[]));
         assert!(state.pending);
         assert!(state.retry_at.is_some());
         assert!(state.oldest_pending_ms.is_some());
         assert!(state.last_error.lock().expect("lock").is_some());
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let blob_dir = vault.root().join("objects/blob");
-            fs::set_permissions(&blob_dir, fs::Permissions::from_mode(0o700))
-                .expect("unlock blob dir");
-        }
+        repair_blob_dir(&vault);
         state.retry_at = Some(Instant::now() - Duration::from_secs(1));
         state.maybe_save(Instant::now());
         assert!(!state.pending, "retry should clear pending after success");

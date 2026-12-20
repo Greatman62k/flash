@@ -17,6 +17,8 @@ use flash_engine::Vault;
 use flash_engine::history::{HistoryEntry, history};
 use tempfile::{TempDir, tempdir};
 
+pub mod linked;
+
 pub fn find_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
     let current_exe = fs::canonicalize(env!("CARGO_BIN_EXE_flash")).ok();
@@ -62,8 +64,15 @@ pub struct Machine {
 
 /// A repository with one commit, no vault and no enrolment record.
 pub fn new_repo(dir: &Path) {
+    new_repo_with(dir, &[]);
+}
+
+/// Like [`new_repo`], with extra `git init` options (`--object-format=sha256`).
+pub fn new_repo_with(dir: &Path, init_args: &[&str]) {
     fs::create_dir_all(dir).expect("create repo");
-    git(dir, &["init", "-b", "main"]);
+    let mut args = vec!["init", "-b", "main"];
+    args.extend_from_slice(init_args);
+    git(dir, &args);
     git(dir, &["config", "user.email", "flash@example.com"]);
     git(dir, &["config", "user.name", "Flash Test"]);
     fs::write(dir.join("tracked.txt"), b"tracked").expect("write tracked");
@@ -73,13 +82,18 @@ pub fn new_repo(dir: &Path) {
 
 /// A registered home and a project enrolled the way `flash on` does it.
 pub fn machine() -> Machine {
+    machine_with(&[])
+}
+
+/// Like [`machine`], with extra `git init` options for the project.
+pub fn machine_with(init_args: &[&str]) -> Machine {
     let temp = tempdir().expect("temp dir");
     let base = fs::canonicalize(temp.path()).expect("canonical temp dir");
     let home = base.join("user-data").join("flash");
     fs::create_dir_all(&home).expect("create home");
     fs::write(home.join("real-git"), find_git().as_os_str().as_bytes()).expect("write real-git");
     let workspace = base.join("repo");
-    new_repo(&workspace);
+    new_repo_with(&workspace, init_args);
     let vault_root = vault_path(&home, &workspace).expect("vault path");
     Vault::create(&vault_root).expect("create vault");
     project::write_workspace(&vault_root, &workspace).expect("write workspace");

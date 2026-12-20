@@ -1,13 +1,13 @@
 use std::ffi::OsString;
 
-use super::{LongMatch, MvArgs, match_long, parse};
+use super::{LongMatch, MvArgs, OptionOrder, match_long, parse};
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
 
 fn parsed(values: &[&str]) -> MvArgs {
-    parse(&args(values))
+    parse(&args(values), OptionOrder::Anywhere)
 }
 
 fn sources(parsed: &MvArgs) -> Vec<&str> {
@@ -228,4 +228,40 @@ fn a_missing_option_value_leaves_the_target_unset() {
         assert_eq!(target(&result), None, "{command:?}");
         assert_eq!(sources(&result), ["a"], "{command:?}");
     }
+}
+
+fn parsed_posix(values: &[&str]) -> MvArgs {
+    parse(&args(values), OptionOrder::UntilFirstOperand)
+}
+
+#[test]
+fn posixly_correct_makes_everything_after_the_first_operand_a_source() {
+    let parsed = parsed_posix(&["a", "-f", "--", "-t", "dir"]);
+
+    assert_eq!(sources(&parsed), ["a", "-f", "--", "-t", "dir"]);
+    assert_eq!(parsed.target_directory, None);
+    assert!(!parsed.unrecognized_option);
+}
+
+#[test]
+fn without_posixly_correct_the_same_arguments_are_options() {
+    let parsed = parsed(&["a", "-f", "--", "-t", "dir"]);
+
+    assert_eq!(sources(&parsed), ["a", "-t", "dir"]);
+}
+
+#[test]
+fn posixly_correct_still_reads_options_before_the_first_operand() {
+    let parsed = parsed_posix(&["-v", "--target-directory=dir", "a", "-T"]);
+
+    assert_eq!(sources(&parsed), ["a", "-T"]);
+    assert_eq!(parsed.target_directory, Some(OsString::from("dir")));
+    assert!(!parsed.no_target_directory);
+}
+
+#[test]
+fn posixly_correct_does_not_hide_an_unknown_option_before_the_first_operand() {
+    let parsed = parsed_posix(&["--bogus", "a", "b"]);
+
+    assert!(parsed.unrecognized_option);
 }

@@ -50,7 +50,7 @@ fn run_status(json_output: bool) -> Result<u8> {
     }
     let vault = Vault::open(&vault_root)?;
     let status = project_status(&vault, current_ms(), 5_000)?;
-    let guard_blocked = external_git::git_dir_outside(&workspace).is_some();
+    let guard_blocked = external_git::warning_for(&home, &workspace).is_some();
     let guard_installed = crate::setup::guard_wrapper_is_installed(&home);
     let daemon_running = crate::service::daemon_is_fresh(&home);
     let headline = headline(
@@ -62,7 +62,9 @@ fn run_status(json_output: bool) -> Result<u8> {
     );
     // The warning stays under the headline: it says what is blocked and what
     // the vault still covers.
-    let warnings: Vec<&str> = external_git::warning_for(&workspace).into_iter().collect();
+    let warnings: Vec<&str> = external_git::warning_for(&home, &workspace)
+        .into_iter()
+        .collect();
     if json_output {
         let value = status_json(&status, &headline, guard_blocked, &workspace, &warnings);
         if !json::write_line(&value)? {

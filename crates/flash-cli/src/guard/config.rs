@@ -29,7 +29,7 @@ pub struct GitConfig {
 /// or write trace files before the user command has been classified and
 /// checkpointed. The guard inspects these variables in its own process and
 /// refuses the user invocation when they are active.
-pub(super) fn sanitize_git_probe(command: &mut Command) {
+pub(crate) fn sanitize_git_probe(command: &mut Command) {
     for name in [
         "GIT_EXTERNAL_DIFF",
         "GIT_SSH",
@@ -163,6 +163,19 @@ impl GitConfig {
             aliases.insert(OsString::from(name), expansion);
         }
         aliases
+    }
+
+    /// Whether supported commands would recursively update submodules by default.
+    /// Paired worktree undo does not yet restore submodule administrative state.
+    pub fn submodule_recurse_enabled(&self) -> bool {
+        self.is_bool_true("submodule.recurse")
+    }
+
+    /// Whether a rebase updates local branches beyond the branch checked out in
+    /// this worktree. The pair record deliberately scopes undo to the checked-out
+    /// branch, so `--update-refs` must remain blocked there.
+    pub fn rebase_update_refs_enabled(&self) -> bool {
+        self.is_bool_true("rebase.updaterefs")
     }
 
     /// Return a reason when effective fetch configuration can prune or force.

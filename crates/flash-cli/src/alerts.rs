@@ -143,6 +143,7 @@ impl Alerts {
                     event.detail
                 ),
             ),
+            "real-git-fallback" => (self.sink)("Flash recovered the Git executable", &event.detail),
             _ => {}
         }
     }
@@ -210,8 +211,8 @@ impl Alerts {
         if std::fs::symlink_metadata(home.join("bin/git")).is_err() {
             missing.push("the Git wrapper");
         }
-        if !home.join("real-git").is_file() {
-            missing.push("the real-git record");
+        if !project::saved_real_git_is_usable(home) {
+            missing.push("the saved real Git executable");
         }
         let wrapper = (!missing.is_empty()).then(|| {
             format!(

@@ -13,7 +13,9 @@ use crate::project::{self, EnrolledProject};
 use crate::trust;
 
 mod mv_args;
+mod option_order;
 mod targets;
+use option_order::OptionOrder;
 use targets::{target_paths, targets_affect_workspace};
 
 pub fn run(args: Vec<OsString>) -> u8 {
@@ -50,10 +52,17 @@ fn checkpoint_if_needed(tool: &str, args: &[OsString]) -> Result<()> {
     // The registered home, not whatever `FLASH_HOME` says: see `trust`.
     let trusted = trust::trusted_home()?;
     trusted.announce_ignored();
-    checkpoint_for_home(tool, args, &current, &trusted.path)
+    let orders = OptionOrder::possible_from_environment();
+    checkpoint_for_home(tool, args, &current, &trusted.path, orders)
 }
 
-fn checkpoint_for_home(tool: &str, args: &[OsString], current: &Path, home: &Path) -> Result<()> {
+fn checkpoint_for_home(
+    tool: &str,
+    args: &[OsString],
+    current: &Path,
+    home: &Path,
+    orders: &[OptionOrder],
+) -> Result<()> {
     let enrolled = project::enrolled_projects_report(home)?;
     if !enrolled.errors.is_empty() {
         bail!(
@@ -62,7 +71,12 @@ fn checkpoint_for_home(tool: &str, args: &[OsString], current: &Path, home: &Pat
         );
     }
 
-    let targets = target_paths(tool, current, args);
+    // One reading of the command line per order the real tool may use; the
+    // command counts as touching what any of them says it touches.
+    let targets: Vec<_> = orders
+        .iter()
+        .flat_map(|order| target_paths(tool, current, args, *order))
+        .collect();
 
     // The vault directory is also where the daemon discovers WORKSPACE. Once
     // it is deleted, it disappears from that listing, but the separate
@@ -245,11 +259,13 @@ mod tests {
         let rm_args = [target.clone()];
         let mv_args = [target, temp.path().join("moved.txt").into_os_string()];
 
-        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
-            .expect_err("missing vault must block rm shim");
+        let error =
+            checkpoint_for_home("rm", &rm_args, &workspace, &home, &[OptionOrder::Anywhere])
+                .expect_err("missing vault must block rm shim");
         assert!(error.to_string().contains("vault is missing"), "{error:#}");
-        let error = checkpoint_for_home("mv", &mv_args, &workspace, &home)
-            .expect_err("missing vault must block mv shim");
+        let error =
+            checkpoint_for_home("mv", &mv_args, &workspace, &home, &[OptionOrder::Anywhere])
+                .expect_err("missing vault must block mv shim");
         assert!(error.to_string().contains("vault is missing"), "{error:#}");
     }
 
@@ -267,8 +283,9 @@ mod tests {
         fs::remove_file(vault.join("WORKSPACE")).expect("remove workspace marker");
 
         let rm_args = [workspace.join("important.txt").into_os_string()];
-        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
-            .expect_err("incomplete vault must block rm shim");
+        let error =
+            checkpoint_for_home("rm", &rm_args, &workspace, &home, &[OptionOrder::Anywhere])
+                .expect_err("incomplete vault must block rm shim");
         assert!(
             error.to_string().contains("vault is missing or incomplete"),
             "{error:#}"
@@ -290,8 +307,9 @@ mod tests {
         crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
 
         let rm_args = [workspace.join("important.txt").into_os_string()];
-        let error = checkpoint_for_home("rm", &rm_args, &workspace, &home)
-            .expect_err("mismatched vault must block rm shim");
+        let error =
+            checkpoint_for_home("rm", &rm_args, &workspace, &home, &[OptionOrder::Anywhere])
+                .expect_err("mismatched vault must block rm shim");
         assert!(
             error.to_string().contains("vault is missing or incomplete"),
             "{error:#}"
@@ -312,13 +330,41 @@ mod tests {
         fs::remove_dir_all(&vault).expect("delete vault");
 
         let rm_args = [outside.clone().into_os_string()];
-        checkpoint_for_home("rm", &rm_args, temp.path(), &home)
+        checkpoint_for_home("rm", &rm_args, temp.path(), &home, &[OptionOrder::Anywhere])
             .expect("unrelated rm target should not be blocked");
         let mv_args = [
             outside.into_os_string(),
             temp.path().join("destination.txt").into_os_string(),
         ];
-        checkpoint_for_home("mv", &mv_args, temp.path(), &home)
+        checkpoint_for_home("mv", &mv_args, temp.path(), &home, &[OptionOrder::Anywhere])
             .expect("unrelated mv target should not be blocked");
+    }
+
+    #[test]
+    fn a_command_is_checked_under_every_order_the_real_tool_may_read_it_in() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("repo");
+        let outside = temp.path().join("outside.txt");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&home).expect("create Flash home");
+        let vault = project::vault_path(&home, &workspace).expect("vault path");
+        fs::create_dir_all(&vault).expect("create vault");
+        crate::enrolled::refresh(&home, &workspace).expect("write enrolment record");
+        fs::remove_dir_all(&vault).expect("delete vault");
+
+        // From inside the workspace, `rm OUTSIDE -rf` names nothing inside it
+        // if `-rf` is an option, and a file named `-rf` inside it if not. A
+        // vanished vault makes "touches the workspace" an error we can see.
+        let args = [outside.into_os_string(), "-rf".into()];
+        let anywhere = [OptionOrder::Anywhere];
+        let until_operand = [OptionOrder::UntilFirstOperand];
+        let both = [OptionOrder::Anywhere, OptionOrder::UntilFirstOperand];
+        let run =
+            |orders: &[OptionOrder]| checkpoint_for_home("rm", &args, &workspace, &home, orders);
+
+        run(&anywhere).expect("`-rf` is an option: nothing inside is named");
+        assert!(run(&until_operand).is_err(), "`-rf` is a file inside");
+        assert!(run(&both).is_err(), "either reading is enough to block");
     }
 }

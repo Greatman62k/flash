@@ -18,8 +18,8 @@ use flash_engine::Vault;
 use flash_engine::watch::WatcherStatus;
 
 const BLOCKED_WARNING: &str = "Guarded Git commands inside this checkout stay blocked";
-const WHAT_IT_CANNOT_DO: &str =
-    "Flash can't checkpoint linked worktrees, submodules or separate Git directories yet";
+const WHAT_IT_CANNOT_DO: &str = "Flash can't checkpoint submodules or separate Git directories yet";
+const MAIN_UNPROTECTED: &str = "until the main repository it belongs to is protected by Flash";
 const WHAT_IT_COVERS: &str = "This vault covers the timeline";
 const WORKTREE_REMOVE: &str = "git worktree remove";
 
@@ -30,7 +30,17 @@ fn base(m: &Machine) -> PathBuf {
         .to_path_buf()
 }
 
+/// A linked worktree whose main repository is switched off, so the guard
+/// blocks there. (With the main repository protected the guard accepts the
+/// commands `pair::command_is_supported` lists; see `protected_linked_worktree`.)
 fn linked_worktree(m: &Machine) -> PathBuf {
+    let path = protected_linked_worktree(m);
+    project::disable(&m.vault_root()).expect("switch the main repository off");
+    path
+}
+
+/// A linked worktree whose main repository is enrolled and on.
+fn protected_linked_worktree(m: &Machine) -> PathBuf {
     let path = base(m).join("wt");
     git(
         &m.workspace,
@@ -96,7 +106,10 @@ fn ready_watcher(m: &Machine, workspace: &Path) {
 
 fn assert_warns(out: &str) {
     assert!(out.contains(BLOCKED_WARNING), "{out}");
-    assert!(out.contains(WHAT_IT_CANNOT_DO), "{out}");
+    assert!(
+        out.contains(WHAT_IT_CANNOT_DO) || out.contains(MAIN_UNPROTECTED),
+        "{out}"
+    );
     assert!(out.contains(WHAT_IT_COVERS), "{out}");
     assert!(out.contains(WORKTREE_REMOVE), "{out}");
 }
@@ -446,4 +459,39 @@ fn status_in_a_blocked_checkout_changes_nothing() {
     assert_eq!(head(&vault_root), before, "status must not take a snapshot");
     assert!(!vault_root.join("DISABLED").exists());
     assert!(!vault_root.join("ALLOW_ONCE").exists());
+}
+
+#[test]
+fn a_linked_worktree_of_a_protected_main_repository_is_not_warned_about() {
+    let m = machine();
+    let wt = protected_linked_worktree(&m);
+    healthy_watcher(&m, &wt);
+
+    let on = m.flash_in(&wt, "none", &["on"]);
+    assert_success(&on);
+    let out = stdout(&on);
+    assert!(out.contains("flash: protecting"), "{out}");
+    assert!(!out.contains(BLOCKED_WARNING), "{out}");
+    assert!(!out.contains("timeline only"), "{out}");
+
+    let text = status(&m, &wt, false);
+    assert!(text.status.success(), "{}", stdout(&text));
+    assert_eq!(first_line(&stdout(&text)), "flash: protected");
+    assert!(!stdout(&text).contains("warning:"), "{}", stdout(&text));
+}
+
+#[test]
+fn a_linked_worktree_whose_main_repository_is_off_says_what_to_do() {
+    let m = machine();
+    let wt = linked_worktree(&m);
+    healthy_watcher(&m, &wt);
+    assert_success(&m.flash_in(&wt, "none", &["on"]));
+
+    let text = stdout(&status(&m, &wt, false));
+    assert_eq!(
+        first_line(&text),
+        "flash: timeline only: guarded Git commands are blocked in this checkout"
+    );
+    assert!(text.contains("flash on"), "{text}");
+    assert_guard_blocks(&m, &wt);
 }

@@ -210,7 +210,8 @@ fn run_doctor() -> Result<DoctorReport> {
             match Vault::open(&vault_root) {
                 Ok(vault) => match project_status(&vault, current_ms(), 5_000) {
                     Ok(status) => {
-                        let guard_blocked = external_git::git_dir_outside(&workspace).is_some();
+                        let guard_blocked =
+                            external_git::warning_for(&flash_home, &workspace).is_some();
                         let state = project_protection_diagnostic(
                             &status,
                             false,
@@ -247,7 +248,7 @@ fn run_doctor() -> Result<DoctorReport> {
             // non-OK; make the ordinary protected case visible as an OK row.
             report.add("Project protection", Vec::new());
         }
-        if let Some(warning) = external_git::warning_for(&workspace) {
+        if let Some(warning) = external_git::warning_for(&flash_home, &workspace) {
             report.add_state(
                 "Git metadata location",
                 DoctorCheckState::Warn,
@@ -255,6 +256,7 @@ fn run_doctor() -> Result<DoctorReport> {
             );
         }
     }
+    crate::pair::add_to_report(&mut report, &flash_home);
     Ok(report)
 }
 

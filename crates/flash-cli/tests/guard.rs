@@ -168,10 +168,31 @@ fn successful_guard_warns_when_daemon_is_not_running() {
     );
 }
 
+/// Whether a file with mode 000 can still be read by this process, as it can
+/// by root (and by anyone holding `CAP_DAC_OVERRIDE`). Permission bits cannot
+/// make a file unreadable for such a process, so a test that needs one has
+/// nothing to test.
+#[cfg(unix)]
+fn mode_000_does_not_bind(dir: &Path) -> bool {
+    let probe = dir.join("mode-000-probe");
+    fs::write(&probe, b"probe").expect("write probe");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).expect("make probe unreadable");
+    let readable = fs::read(&probe).is_ok();
+    let _ = fs::set_permissions(&probe, fs::Permissions::from_mode(0o600));
+    readable
+}
+
 #[cfg(unix)]
 #[test]
 fn s6_unreadable_file_blocks_guarded_command() {
     let temp = tempdir().expect("temp dir");
+    if mode_000_does_not_bind(temp.path()) {
+        eprintln!(
+            "skipped: this process reads files of mode 000 (root, or CAP_DAC_OVERRIDE), \
+             so it cannot make a file unreadable by permissions"
+        );
+        return;
+    }
     let workspace = temp.path().join("repo");
     init_repo(&workspace);
     fs::write(workspace.join("keep.txt"), b"keep").expect("write keep");
@@ -344,13 +365,20 @@ fn s6_linked_worktree_is_blocked() {
     let (home, _git_path) = setup_home(&temp);
 
     let output = guarded_command(&home, &worktree)
-        .args(["clean", "-fdx"])
+        .args(["gc", "--prune=now"])
         .output()
         .expect("run guarded git");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("BLOCKED"), "{stderr}");
-    assert!(stderr.contains("outside the project"), "{stderr}");
+    assert!(
+        stderr.contains("linked-worktree command blocked"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("outside the linked-worktree paired-operation allowlist"),
+        "{stderr}"
+    );
     assert!(worktree.join("keep.txt").exists());
 }
 
@@ -933,7 +961,7 @@ fn ordinary_detached_worktree_add_is_guarded_and_external_destination_is_rejecte
 }
 
 #[test]
-fn real_git_path_must_be_absolute_and_not_the_wrapper() {
+fn invalid_real_git_record_falls_back_and_is_repaired() {
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("repo");
     init_repo(&workspace);
@@ -943,13 +971,19 @@ fn real_git_path_must_be_absolute_and_not_the_wrapper() {
     let output = guarded_command(&home, &workspace)
         .args(["status"])
         .output()
-        .expect("run guarded status");
-    assert!(!output.status.success());
+        .expect("run guarded status with relative record");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("not absolute"),
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("record was updated"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = fs::read_to_string(home.join("real-git")).expect("read repaired record");
+    assert!(Path::new(saved.trim()).is_absolute(), "{saved}");
 
     let bin = home.join("bin");
     fs::create_dir_all(&bin).expect("create wrapper bin");
@@ -959,13 +993,20 @@ fn real_git_path_must_be_absolute_and_not_the_wrapper() {
     let output = guarded_command(&home, &workspace)
         .args(["status"])
         .output()
-        .expect("run guarded status");
-    assert!(!output.status.success());
+        .expect("run guarded status with wrapper record");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("wrapper"),
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("record was updated"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = fs::read_to_string(home.join("real-git")).expect("read repaired wrapper record");
+    assert_ne!(saved.trim(), wrapper.to_string_lossy());
+    assert!(Path::new(saved.trim()).is_absolute(), "{saved}");
 }
 
 fn repo_with_victim_branch(workspace: &Path) {
@@ -1068,10 +1109,14 @@ fn linked_worktree_admin_gitdir_destination_fails_closed() {
         "push escaped linked-worktree guard"
     );
     assert_eq!(git_text(&main, &["rev-parse", "victim"]), old_tip);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("linked worktrees"),
-        "unexpected error: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("linked-worktree command blocked"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("outside the linked-worktree paired-operation allowlist"),
+        "{stderr}"
     );
 }
 

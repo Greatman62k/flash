@@ -15,6 +15,7 @@ pub mod guard;
 mod json;
 mod notify;
 mod output;
+pub mod pair;
 pub mod project;
 pub mod service;
 pub mod setup;

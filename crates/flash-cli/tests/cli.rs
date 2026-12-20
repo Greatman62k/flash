@@ -47,8 +47,11 @@ fn git_argv0_selects_the_guard() {
         .expect("run as git");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("BLOCKED"));
-    assert!(stderr.contains("run `flash setup`"));
+    assert!(
+        stderr.contains("saved real Git path missing or invalid was unavailable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("the record was updated"), "{stderr}");
 }
 
 #[test]

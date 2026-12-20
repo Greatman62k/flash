@@ -6,10 +6,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use flash_engine::{
-    DEFAULT_RETENTION_MS, GcReport, Vault, WatchConfig, WatcherHandle, collect_garbage,
+    DEFAULT_RETENTION_MS, GcReport, Vault, WatchConfig, WatcherHandle, collect_garbage_keeping,
 };
 
 use crate::alerts::Alerts;
+use crate::pair;
 use crate::project;
 use crate::trust;
 
@@ -157,7 +158,7 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         if gc_due(state.last_gc.get(&vault_root).copied(), now)
             && !state.gc_runs.contains_key(&vault_root)
         {
-            spawn_gc(state, &vault_root, now);
+            spawn_gc(state, home, &vault_root, now);
         }
     }
     let inactive: Vec<PathBuf> = state
@@ -243,17 +244,30 @@ fn gc_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.duration_since(last) >= GC_INTERVAL)
 }
 
-fn spawn_gc(state: &mut DaemonState, vault_root: &Path, now: Instant) {
+fn spawn_gc(state: &mut DaemonState, home: &Path, vault_root: &Path, now: Instant) {
     let (tx, rx) = mpsc::channel();
     let root = vault_root.to_path_buf();
+    let home = home.to_path_buf();
     thread::spawn(move || {
-        let result = Vault::open(&root)
-            .and_then(|vault| collect_garbage(&vault, current_time_ms(), DEFAULT_RETENTION_MS))
-            .map_err(|error| error.to_string());
-        let _ = tx.send(result);
+        let _ = tx.send(collect_with_pair_roots(&home, &root));
     });
     state.gc_runs.insert(vault_root.to_path_buf(), rx);
     state.last_gc.insert(vault_root.to_path_buf(), now);
+}
+
+/// Collect one vault, keeping the partner snapshots that pair records in
+/// other vaults name, then drop this vault's own records whose snapshot is
+/// gone. If the pair records cannot be read the pass is skipped: collecting
+/// without them could remove a snapshot a worktree undo needs.
+fn collect_with_pair_roots(home: &Path, root: &Path) -> Result<GcReport, String> {
+    let keep = pair::partner_snapshots_for(home, root).map_err(|error| {
+        format!("could not read pair records, so nothing was collected: {error:#}")
+    })?;
+    let vault = Vault::open(root).map_err(|error| error.to_string())?;
+    let report = collect_garbage_keeping(&vault, current_time_ms(), DEFAULT_RETENTION_MS, &keep)
+        .map_err(|error| error.to_string())?;
+    pair::prune_records(root).map_err(|error| format!("{error:#}"))?;
+    Ok(report)
 }
 
 fn current_time_ms() -> u64 {
@@ -342,6 +356,21 @@ mod tests {
         let _first = project::acquire_daemon_lock(&home).expect("first lock");
         let second = project::acquire_daemon_lock(&home);
         assert!(second.is_err(), "second daemon lock should fail");
+    }
+
+    #[test]
+    fn collection_is_skipped_when_a_pair_record_cannot_be_read() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let main_vault = home.join("projects").join("aaaa");
+        let worktree_pairs = home.join("projects").join("bbbb").join(pair::DIR);
+        fs::create_dir_all(&worktree_pairs).expect("pair dir");
+        Vault::create(&main_vault).expect("create vault");
+        fs::write(worktree_pairs.join("c".repeat(64)), b"{ damaged").expect("damaged record");
+
+        let error = collect_with_pair_roots(&home, &main_vault).expect_err("must not collect");
+        assert!(error.contains("nothing was collected"), "{error}");
+        assert!(error.contains("pair record"), "{error}");
     }
 
     #[test]

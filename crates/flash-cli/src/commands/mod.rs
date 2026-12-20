@@ -15,11 +15,13 @@ pub mod off;
 pub mod on;
 mod prompt;
 pub mod restore;
+mod restore_note;
 pub mod run;
 pub mod setup;
 pub mod status;
 mod status_headline;
 pub mod undo;
+mod undo_pair;
 mod undo_snapshot;
 pub mod uninstall;
 

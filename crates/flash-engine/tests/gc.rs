@@ -291,3 +291,31 @@ fn old_owner_named_pin_is_not_covered_by_the_legacy_grace() {
     assert!(!abandoned.exists());
     assert!(vault.read_snapshot(older).is_err());
 }
+
+#[test]
+fn gc_keeping_retains_listed_snapshots_even_outside_the_retained_chain() {
+    use flash_engine::vault::gc::collect_garbage_keeping;
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+
+    fs::write(workspace.join("file.txt"), b"A").expect("write A");
+    let listed = checkpoint(&vault, &workspace, SnapshotKind::Manual, None).expect("listed");
+    fs::write(workspace.join("file.txt"), b"B").expect("write B");
+    let unlisted = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("unlisted");
+    fs::write(workspace.join("file.txt"), b"C").expect("write C");
+    let head = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("head");
+
+    // A missing id in the list is tolerated and does not fail the pass.
+    let missing = flash_engine::ObjectId::from_content(b"not a snapshot");
+    collect_garbage_keeping(&vault, u64::MAX, 0, &[listed, missing]).expect("gc keeping");
+    assert!(vault.read_snapshot(head).is_ok());
+    assert!(vault.read_snapshot(unlisted).is_err());
+    assert!(vault.read_snapshot(listed).is_ok());
+
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, listed, &restored).expect("restore listed");
+    assert_eq!(fs::read(restored.join("file.txt")).expect("read"), b"A");
+}

@@ -1,21 +1,41 @@
 # Demo
 
-## Safe local demo
+## Presentation demo
 
 ```sh
 ./scripts/demo.sh
 ```
 
-The script runs Flash the way it is installed and used. It builds the CLI with
-the `test-seams` feature so it can point `FLASH_TRUST_DIR` at a temporary
-directory and never touch your real Flash registration. It creates an isolated
-`HOME`, `FLASH_HOME` and trust directory, runs `flash setup --no-service`, opens
-a new shell by sourcing the generated `env.sh`, and starts a real `flash daemon`
-with fake `notify-send` and `osascript` recorders so desktop notifications can
-be checked. The real PATH, shell files and user services are not changed, and
-the temporary directory is removed on exit.
+Both demo scripts run Flash the way it is installed and used. They build the CLI
+with the `test-seams` feature so they can point `FLASH_TRUST_DIR` at a temporary
+directory and never touch your real Flash registration. They create an isolated
+`HOME`, `FLASH_HOME` and trust directory, run `flash setup --no-service`, open a
+new shell by sourcing the generated `env.sh`, and start a real `flash daemon`.
+The real PATH, shell files and user services are not changed, and the temporary
+directory is removed on exit.
 
-It demonstrates:
+`scripts/demo.sh` is the short presentation. It prints the actual file contents
+before and after each loss and rescue:
+
+1. A guarded `git reset --hard` loses uncommitted work; `flash undo` brings it back.
+2. A plain `rm` deletes a file; `flash restore` brings it back.
+3. An agent runs `git reset --hard` then `git clean -fdx`; `flash undo` restores
+   the last checkpoint only and prints the earlier checkpoint's restore command
+   (`flash restore`), and running that command brings the rest back.
+4. An agent with no terminal tries `flash off` and `flash allow-once`; both are
+   refused and protection stays on.
+
+It uses plain language for viewers ("checkpoint", not internal terms) and does
+not print JSON, vault paths, FIFOs or a deliberately failing partial restore.
+
+## Full end-to-end check
+
+```sh
+./scripts/demo-check.sh
+```
+
+The full check uses fake `notify-send` and `osascript` recorders and covers all
+of the following:
 
 1. `flash setup --no-service` installs the Git wrapper, `env.sh`, run shims,
    registration and `SERVICE_SKIPPED`; a new shell resolves `git` to the
@@ -55,9 +75,10 @@ It demonstrates:
     original snapshot remains restorable.
 14. `git branch -m`, a `git config` write, and a `git worktree add` destination
     outside the project are guarded or blocked as expected.
-15. A linked worktree gets a vault, but `flash status --json` reports
-    `timeline_only`, exit 5 and `guard_blocked: true`; a guarded command there
-    is blocked with the limitation.
+15. A linked worktree of a protected repository is protected (`flash status
+    --json` exits 0 with `guard_blocked: false`). `git clean -fd` there takes a
+    paired checkpoint and `flash undo --yes` restores the file; `git gc
+    --prune=now` is blocked with the limitation.
 16. `flash setup --no-service --system-home` pins a system home. `flash doctor`
     reports the wrapper, registration, running daemon, `BASH_ENV` and
     `bash -c` as healthy and reports each shell probe honestly (on Linux without
@@ -71,10 +92,10 @@ It demonstrates:
     works again afterwards.
 
 `flash undo` also prints the command it is reversing, with its UTC time and age,
-before it restores (checked by the undo tests rather than by this script).
+before it restores (checked by the undo tests rather than by these scripts).
 
-The script exits non-zero with `demo failed: ...` if any step does not behave as
-described. Scenarios that need a pseudo terminal (`script`) or Python 3 (to
+Both scripts exit non-zero with `demo failed: ...` if any step does not behave
+as described. Scenarios that need a pseudo terminal (`script`) or Python 3 (to
 create a Unix socket) are skipped and listed in the final line.
 
 ## Manual walkthrough

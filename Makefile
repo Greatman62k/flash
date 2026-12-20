@@ -23,3 +23,5 @@ bench:
 		cargo test --release --locked -p flash-engine --test bench_suite $$name -- --ignored --nocapture || exit 1; \
 	done
 	cargo test --release --locked -p flash-engine --test bench_restore -- --ignored --nocapture
+	cargo test --release --locked -p flash-cli --test bench_paired -- --ignored --nocapture
+	cargo test --release --locked -p flash-cli --test bench_doctor_pairs -- --ignored --nocapture

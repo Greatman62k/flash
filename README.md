@@ -94,6 +94,8 @@ This machine uses Flash to protect the workspace.
 ```
 
 `flash undo --json` also reports `snapshot_label`, `snapshot_time_ms`, `snapshot_time` (UTC) and `snapshot_age_ms`.
+`flash restore --json` adds `paired` (true when the snapshot is half of a linked-worktree pair) and `note`
+(the text above, or null).
 `flash status --json`, `flash log --json`, `flash restore --json`, `flash undo --json` and
 `flash doctor --json` emit machine-readable output with no ANSI codes. `log --json` prints one
 JSON object per line; errors are a single `{"version":1,"ok":false,"error":"..."}` object with a
@@ -136,7 +138,7 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash uninstall --system` | Remove only the `/usr/local/bin/git` wrapper installed by `setup --system` (run with sudo) |
 | `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo) |
 
-`flash off` and `flash allow-once` read the answer from `/dev/tty` and refuse when there is no terminal. Each is appended to `events.log` in the Flash home before it takes effect, together with `flash on`, a vault created by a guarded command (`auto-enroll`), the use of an allow-once approval, and every `FLASH_HOME` the guard ignored. While protection is off, every guarded command prints `protection is OFF`. The background service raises a desktop notification (`notify-send` on Linux, `osascript` on macOS) when a project's `DISABLED` or `ALLOW_ONCE` marker appears, a vault is deleted, the Git wrapper or `real-git` goes missing, the home registration is missing or points elsewhere, or a redirected `FLASH_HOME` is ignored. A successful guarded Git command also warns on stderr when the daemon heartbeat is stale: that command was checkpointed, but ordinary filesystem changes are not being captured. Flash also keeps a record of each enrolled project outside its vault (`enrolled/<project-id>` in the Flash home). If a project is on record but its vault has vanished, a guarded command is **blocked** with a message naming the vault path instead of quietly starting a new vault with the earlier history gone; `flash on` creates the new vault and says the history was lost. A project Flash has never seen is still enrolled by its first guarded command, and a project enrolled by an older version gets its record on its next guarded command. `rm` and `mv` under `flash run` also consult the durable records and fail closed for affected targets when a recorded vault has vanished. A same-user process can still fake a terminal or edit those files, so this is friction and a tripwire, not a lock.
+`flash off` and `flash allow-once` read the answer from `/dev/tty` and refuse when there is no terminal. Each is appended to `events.log` in the Flash home before it takes effect, together with `flash on`, a vault created by a guarded command (`auto-enroll`), the use of an allow-once approval, and every `FLASH_HOME` the guard ignored. While protection is off, every guarded command prints `protection is OFF`. The background service raises a desktop notification (`notify-send` on Linux, `osascript` on macOS) when a project's `DISABLED` or `ALLOW_ONCE` marker appears, a vault is deleted, the Git wrapper or the saved real Git executable is missing or unusable, the home registration is missing or points elsewhere, or a redirected `FLASH_HOME` is ignored. A successful guarded Git command also warns on stderr when the daemon heartbeat is stale: that command was checkpointed, but ordinary filesystem changes are not being captured. Flash also keeps a record of each enrolled project outside its vault (`enrolled/<project-id>` in the Flash home). If a project is on record but its vault has vanished, a guarded command is **blocked** with a message naming the vault path instead of quietly starting a new vault with the earlier history gone; `flash on` creates the new vault and says the history was lost. A project Flash has never seen is still enrolled by its first guarded command, and a project enrolled by an older version gets its record on its next guarded command. `rm` and `mv` under `flash run` also consult the durable records and fail closed for affected targets when a recorded vault has vanished. A same-user process can still fake a terminal or edit those files, so this is friction and a tripwire, not a lock.
 
 ## Uninstall
 
@@ -152,7 +154,7 @@ empty. Purge refuses while a `flash daemon` is still running; stop it first.
 
 `sudo flash uninstall --system` removes `/usr/local/bin/git` when it is a Flash wrapper, and
 `sudo flash uninstall --system-home` removes the `/etc/flash/HOME` pin. Both refuse to remove a
-symlink or pointer that does not name this Flash home. `flash setup` can be run again afterwards.
+wrapper or pointer that does not name the Flash home being uninstalled. `flash setup` can be run again afterwards.
 
 ## Containers and supervised daemons
 
@@ -185,13 +187,49 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 
 - Calling `/usr/bin/git` or using a Git library skips the guard.
 - Non-interactive bash (`bash -c`) does not read shell startup files and bypasses the wrapper unless `BASH_ENV` is inherited, a system wrapper exists, or the command runs under `flash run`. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
-- `rm` and scripts: under `flash run`, `rm` and `mv` resolve to shims that take a Guard checkpoint for each affected enrolled workspace before the real command runs, including absolute target paths from an external working directory, a symlink operand that ends in `/` (which the kernel follows into the workspace), and GNU long-option abbreviations such as `mv --target-dir=DIR`. An `mv` option Flash cannot identify checkpoints every enrolled workspace. Flash does not model `POSIXLY_CORRECT`, which makes GNU tools stop option parsing at the first operand. If a durable enrolment record exists but its vault has vanished or lost its `WORKSPACE` marker, the shim fails closed for affected targets instead of silently omitting that project; run `flash on` there to recreate it (earlier history may be lost). Outside `flash run`, or when a script calls `/bin/rm` directly or uses a non-shell API, they are covered by the timeline only: you get the last saved version. `undo` restores enrolled workspace contents; it does not reverse side effects on paths outside that workspace when a move crosses the boundary.
+- `rm` and scripts: under `flash run`, `rm` and `mv` resolve to shims that take a Guard checkpoint for each affected enrolled workspace before the real command runs, including absolute target paths from an external working directory, a symlink operand that ends in `/` (which the kernel follows into the workspace), and GNU long-option abbreviations such as `mv --target-dir=DIR`. An `mv` option Flash cannot identify checkpoints every enrolled workspace. If a durable enrolment record exists but its vault has vanished or lost its `WORKSPACE` marker, the shim fails closed for affected targets instead of silently omitting that project; run `flash on` there to recreate it (earlier history may be lost). Outside `flash run`, or when a script calls `/bin/rm` directly or uses a non-shell API, they are covered by the timeline only: you get the last saved version. `undo` restores enrolled workspace contents; it does not reverse side effects on paths outside that workspace when a move crosses the boundary.
 - A change made and destroyed before it is saved is lost.
+- Chained commands get one checkpoint per guarded command. `git reset --hard && git clean -fdx` is
+  two commands, so `flash undo` reverses only the last one (`git clean -fdx`); the earlier checkpoint
+  is still saved and `flash undo` prints its `flash restore <id>` command. Use `flash undo` for the
+  last command and `flash restore` to reach earlier ones.
 - The timeline skips `.git`, `node_modules`, `target`, similar build folders and files over 256 MiB.
   Tracked files inside skipped folders are still included. Guard checkpoints include them. Unix sockets and FIFOs are also skipped (and left untouched by restore) only under Flash's built-in excluded directories; elsewhere they remain unsupported and block a checkpoint. The status skipped-file count includes these tolerated special files.
 - `flash on` exits non-zero and prints `baseline saved; watcher not active` when the daemon has not
   reconciled the project yet.
-- Guarded commands are blocked in linked worktrees, submodules and checkouts with a separate Git directory.
+- **Linked worktrees.** A guarded command in a linked worktree takes a *paired* checkpoint: a snapshot of the
+  worktree's files in its own vault, and a snapshot of the main repository in the main repository's vault,
+  tied together by a record in the worktree's vault. The main repository must already be protected (`flash on`
+  there); Flash never enrols or switches it on, and blocks the command, naming the main repository, when it
+  is off or has no vault. These commands are supported: `reset`, `clean`, `checkout`, `switch`, `restore`,
+  `rm`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am` and `commit`. Everything else that the guard
+  would checkpoint (`gc`, `prune`, `reflog expire`, `update-ref`, `branch -D`, `stash`, `push`, `fetch`, `worktree`,
+  ...) stays blocked there, because it can delete objects or other branches, or touches shared state Flash
+  cannot put back. `flash undo` in the worktree reverses both sides: the worktree's files, the worktree's `HEAD`,
+  index and rebase state, and the branches the worktree's `HEAD` pointed at before and after the command
+  (moved, created or deleted by it). A command that also moves some other branch, such as
+  `git pull origin a:b`, does not have that other branch reverted.
+  Branch heads are put back with Git's compare-and-swap, in one transaction, only if they are still where the
+  command left them; if one moved since, `flash undo` refuses and names it (`--force` leaves it alone and
+  restores the rest, saying what it skipped). Other branches, and the main repository's own files, are never
+  touched. A missing pair record, an unavailable main repository, or a command that never finished recording
+  its branch heads also refuse until `--force`. The main repository's `flash undo` never sees these
+  partner snapshots. Garbage collection keeps a partner snapshot while a worktree's record names it.
+  Limits: stash is not supported. Git's own `gc` may prune objects a command made unreachable after its
+  expiry (two weeks by default); undo then fails without changing any branch, because the compare-and-swap
+  transaction is all-or-nothing (tested with a real Git). A pair record written before branch scoping existed has no
+  recorded branch scope and keeps the old unscoped behaviour. A main repository marked `core.bare` is blocked, as is a
+  worktree of a bare repository. SHA-256 repositories, `extensions.worktreeConfig`, and two worktrees
+  running guarded commands at once are tested.
+  `flash restore <id>` on one half of a pair puts back only that worktree's files, prints a `note:` saying
+  so before it changes anything, and points to `flash undo`, which covers both sides but only for the latest
+  guarded command.
+  `flash doctor` adds a `Worktree pairs` row when any pair record exists. It warns about a record whose
+  main repository's vault or partner snapshot is gone, or whose protection is off (`flash undo` of it would
+  fail), and about a damaged record or stray file in a `pairs/` directory, which makes garbage collection of
+  every other vault collect nothing until it is repaired or removed. It only reports; it deletes nothing.
+- Guarded commands are blocked in submodules, checkouts with a separate Git directory, and linked worktrees
+  whose main repository is not protected.
   `flash on` there still saves a vault (the timeline, and `git worktree remove` of a linked worktree
   checkpoints it first). With a healthy watcher, `flash on` says `timeline only` rather than `protecting`,
   and prints a warning; without a watcher it keeps its watcher-not-active message and warning. `flash doctor`
@@ -207,14 +245,17 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 - Unknown or external `git-*` helpers are checkpointed before running. To run one without the guard,
   a person can call the real Git binary directly or turn protection off with `flash off` (which requires
   a terminal).
-- Force push is not guarded. Flash protects the local workspace, not remote history.
+- Force push to a remote is not guarded. Flash protects the local workspace, not remote history.
 - The guard is not a complete parser of every Git command or option; anything it cannot classify is checkpointed or blocked, and unguarded filesystem changes are covered by the timeline. Recognized output-writing options across diff/log/show, diff-files/index/tree, whatchanged, blame/annotate, reflog, stash, range-diff, shortlog and rev-list are checkpointed, as are archive output, bundle creation, and file-writing format-patch invocations. Local-repository pushes, push upstream configuration, branch-creating or forced/locked worktree adds, metadata-redirection forms of `git init`, and Git options or configuration that invoke external helpers are also checkpointed. Worktree adds are only passed through when explicitly detached, non-forced, and without lock/tracking/orphan options.
 - `restore --to` refuses a symlinked target or a symlinked parent component. Top-level system symlinks
   such as `/var` and `/tmp` on macOS are allowed.
 - Restore preserves Unix permission bits for files and non-root directories. Ownership, ACLs, and macOS
-  extended attributes and file flags are not preserved.
+  extended attributes and file flags are not preserved (an accepted limit: it would change the vault
+  format).
 - If an in-place restore fails partway, Flash reports the pre-restore snapshot ID and says the
-  workspace may be partially modified; it does not roll back automatically.
+  workspace may be partially modified. It does not roll back automatically, by design; the error
+  names the exact `flash restore <id> --yes` command that returns the workspace to its state
+  before the restore.
 - `flash setup` registers one Flash home per user. Once registered, the guard, shims and CLI ignore a different `FLASH_HOME` and use the registered home; moving it requires deleting the registration pointer and running `flash setup` again. A missing registration after setup makes guarded commands fail closed until `flash setup` is rerun.
 - Flash is not a backup against disk failure, or a security boundary against a hostile agent.
 
@@ -231,13 +272,30 @@ install/setup, shell matrix, small/django/linux SHA-256 recovery, agent session,
 stopped changes, full disk, unreadable/unstable/locked files, interrupted checkpoint/restore, a 300 MiB
 file, allow-once through a PTY, a 1-hour soak and ext4 timings. Those VM tests ran on commit `27725e27`;
 later changes are covered by local and CI tests, not by a second full VM run.
-Non-interactive bash and start-at-boot before login remain limitations. Try `./scripts/demo.sh`, which
-only touches temporary folders.
+Non-interactive bash and start-at-boot before login remain limitations. Try `./scripts/demo.sh` for a
+short presentation, or `./scripts/demo-check.sh` for the full end-to-end check; both only touch
+temporary folders.
 
 ## Built with
 
 Built during the Fireworks Ultra-fast Buildathon (December 2026) using **OpenAI Codex CLI routed through
 Fireworks Nexus** (Nexus Auto). Nexus was used to build Flash; Flash itself does not call any model.
+
+## Linked-worktree coverage boundary
+
+Flash can create paired checkpoints for a restricted set of guarded operations in a standard linked worktree when the main repository is protected (the worktree vault is created by `flash on` or by its first guarded command). This is not general support for every Git command in every worktree layout. Commands outside the paired-operation allowlist remain blocked. In particular, `rebase --update-refs` (including configured and abbreviated forms), `GIT_NAMESPACE` or `--namespace`, and recursive submodule updates are refused because the current pair record cannot safely restore sibling refs, namespace context, or nested submodule administration. Direct submodule operations and separate-Git-dir layouts remain fail-closed.
+
+For guarded operations, an explicitly configured `GIT_INDEX_FILE` or `GIT_OBJECT_DIRECTORY` must resolve inside the workspace checkpoint or the linked worktree's own paired Git-admin directory (a relative path is checked both from the current directory and from the worktree's top level, because Git uses either depending on the command). External state paths are refused; a normal workspace snapshot does not cover them.
+
+The Bash setup hook is placed before the common non-interactive early-return block in stock `.bashrc` files. This does not make PATH interception universal: `env -i`, shells that do not source the hook, absolute Git paths, GUI/IDE invocations, and Git libraries can still bypass a PATH wrapper. Flash is an accident-recovery layer for supported launch paths, not a security boundary against a process running as the same user.
+
+## Remote Git operations
+
+Flash checkpoints local workspaces and supported local Git state; it cannot roll back a change already accepted by a remote Git host. Do not run `git push --force`, `git push --force-with-lease`, `git push --delete`, or `git push --mirror` unless the user explicitly asks for that remote-history change. Treat fetches that alter shallow history as a separate repository-history operation; local `flash undo` is not a remote recovery mechanism.
+
+## Agent incident response
+
+If an agent deletes or overwrites work by mistake, it may run `flash undo --yes` as the agent instructions above say; `flash undo` always saves a pre-restore snapshot first. For anything else — damage it did not cause, a checkpoint it cannot identify, or changes already accepted by a remote Git host — it should stop making changes and show the user `flash status` and `flash log`, leaving recovery to the user. Agents must not call `flash off`, create `DISABLED`/`ALLOW_ONCE` markers, or use `flash allow-once` to get past a block. A local checkpoint cannot recover remote Git-host changes or writes that never reached the timeline.
 
 ## License
 

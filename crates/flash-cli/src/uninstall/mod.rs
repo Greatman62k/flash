@@ -88,7 +88,7 @@ pub fn apply(
     };
     remove_shell_hooks(&paths.shell_files, &mut report)?;
     remove_wrappers(paths, &mut report)?;
-    for name in ["env.sh", "real-git", "SERVICE_SKIPPED"] {
+    for name in ["env.sh", "real-git", "real-git.verified", "SERVICE_SKIPPED"] {
         let path = home.join(name);
         if remove_file_if_exists(&path)? {
             report.wrappers.push(path);

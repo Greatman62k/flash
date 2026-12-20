@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use flash_engine::{SnapshotKind, Vault, checkpoint};
+use flash_engine::{ObjectId, SnapshotKind, Vault, checkpoint};
 
 use crate::enrolled;
 use crate::events;
@@ -17,8 +17,10 @@ use crate::guard::classify::{
     worktree_remove_target_resolved,
 };
 use crate::guard::config::{os_string_from_bytes, sanitize_git_probe};
-use crate::guard::hint::{self, ExternalGitMetadata, VaultMissing};
-use crate::guard::locks::wait_for_git_locks;
+use crate::guard::hint::{self, ExternalGitMetadata, PartnerUnavailable, VaultMissing};
+use crate::guard::linked_worktree::{self, GitMetadataLayout};
+use crate::guard::locks::{wait_for_git_locks, wait_for_pair_locks};
+use crate::pair::{self, PairRecord};
 use crate::project;
 use crate::trust;
 
@@ -100,15 +102,51 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
     match guarded_steps(
         &home,
         &real_git,
+        &config,
         &globals,
         &resolved_args,
         &root,
         &vault_path,
         git_args,
     ) {
-        Ok(()) => exec_real_git(&real_git, git_args),
+        Ok(pending) => {
+            let code = exec_real_git(&real_git, git_args);
+            if let Some(pending) = pending {
+                finish_pair(&pending, &real_git, &globals);
+            }
+            code
+        }
         Err(error) => allow_once_or_block(&home, &root, &vault_path, &real_git, git_args, error),
     }
+}
+
+/// A paired checkpoint waiting for the command to finish so the branch heads
+/// it left behind can be recorded.
+struct PendingPair {
+    vault_root: PathBuf,
+    snapshot: ObjectId,
+}
+
+/// Record what the command did to shared branch heads. Best effort: the
+/// command already ran, so a failure here only costs `flash undo` its ability
+/// to put branches back, and it says so.
+fn finish_pair(pending: &PendingPair, real_git: &Path, globals: &[OsString]) {
+    let recorded = pair::snapshot_refs(real_git, globals).and_then(|after| {
+        let head = pair::snapshot_head_branch(real_git, globals)?;
+        pair::finish(&pending.vault_root, pending.snapshot, after, head)
+    });
+    if let Err(error) = recorded {
+        eprintln!(
+            "flash: warning: could not record the branch heads this command left ({error:#}); `flash undo` will not put branches back without --force"
+        );
+    }
+}
+
+/// The main repository's side of a paired checkpoint.
+struct LinkedContext {
+    main_workspace: PathBuf,
+    main_vault: Vault,
+    admin_dir: PathBuf,
 }
 
 /// Global `--bare` changes Git's repository interpretation, but `git --bare init`
@@ -164,15 +202,17 @@ fn resolve_with_config(
     Ok((config, resolution, commands))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn guarded_steps(
     home: &Path,
     real_git: &Path,
+    config: &GitConfig,
     globals: &[OsString],
     resolved_args: &[OsString],
     root: &Path,
     vault_path: &Path,
     git_args: &[OsString],
-) -> Result<()> {
+) -> Result<Option<PendingPair>> {
     let remove_target = worktree_remove_target_resolved(resolved_args);
     let add_target = worktree_add_target_resolved(resolved_args);
     if let Some(target) = add_target.as_deref() {
@@ -199,10 +239,42 @@ fn guarded_steps(
         if let Some(target) = remove_target {
             checkpoint_worktree_target(home, globals, &target)?;
         }
-        return Ok(());
+        return Ok(None);
     }
-    let git_dir = git_dir_inside_project(real_git, globals, root)?;
-    wait_for_git_locks(&git_dir)?;
+    let linked = match linked_worktree::inspect(real_git, globals, root)? {
+        GitMetadataLayout::InProject { git_dir } => {
+            wait_for_git_locks(&git_dir)?;
+            None
+        }
+        GitMetadataLayout::LinkedWorktree {
+            git_dir,
+            main_workspace,
+            common_dir,
+            ..
+        } if pair::command_is_supported(resolved_args, config) => {
+            // Before anything is saved: an unprotected main repository blocks
+            // the command and leaves no snapshot behind.
+            let main_vault = open_partner(home, root, &main_workspace)?;
+            wait_for_pair_locks(&git_dir, &common_dir)?;
+            Some(LinkedContext {
+                main_workspace,
+                main_vault,
+                admin_dir: git_dir,
+            })
+        }
+        GitMetadataLayout::LinkedWorktree { main_workspace, .. } => {
+            let reason = pair::unsupported_reason(resolved_args, config)
+                .unwrap_or("this Git command is not supported for linked-worktree recovery");
+            bail!(
+                "linked-worktree command blocked: {reason}; linked worktree {} shares its Git data with main repository {}, so Flash cannot undo this command from here; Git was not run",
+                root.display(),
+                main_workspace.display()
+            );
+        }
+        other => return Err(external_metadata_error(other, root)),
+    };
+    let paired_admin = linked.as_ref().map(|linked| linked.admin_dir.as_path());
+    ensure_git_state_paths_are_covered(root, paired_admin, globals)?;
     if let Some(target) = remove_target {
         checkpoint_worktree_target(home, globals, &target)?;
     }
@@ -231,15 +303,113 @@ fn guarded_steps(
         events::record_best_effort(home, "auto-enroll", Some(root), &command_text(git_args));
         vault
     };
-    let label = Some(format!("guard: {}", command_text(git_args)));
-    checkpoint(&vault, root, SnapshotKind::Guard, label)
+    let command = command_text(git_args);
+    let mut pending = None;
+    if let Some(linked) = linked {
+        let refs_before = pair::snapshot_refs(real_git, globals)
+            .context("could not read the branch heads; Git was not run")?;
+        let head_before = pair::snapshot_head_branch(real_git, globals)
+            .context("could not read which branch HEAD is on; Git was not run")?;
+        let partner_snapshot = checkpoint(
+            &linked.main_vault,
+            &linked.main_workspace,
+            SnapshotKind::Manual,
+            Some(format!(
+                "{}guard: {command} in {}",
+                pair::PARTNER_LABEL_PREFIX,
+                root.display()
+            )),
+        )
+        .context("checkpoint of the main repository failed; Git was not run")?;
+        let snapshot = checkpoint(
+            &vault,
+            root,
+            SnapshotKind::Guard,
+            Some(format!("guard: {command}{}", pair::PAIRED_SUFFIX)),
+        )
         .context("checkpoint failed; Git was not run")?;
+        let admin_name = linked
+            .admin_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("the worktree's Git directory name is not valid UTF-8; Git was not run")?
+            .to_string();
+        pair::write(
+            vault.root(),
+            &PairRecord {
+                worktree_snapshot: snapshot,
+                partner_snapshot,
+                partner_workspace: linked.main_workspace,
+                admin_name,
+                command: command.clone(),
+                time_ms: now_ms(),
+                refs_before,
+                refs_after: None,
+                scope: Some(head_before.into_iter().collect()),
+            },
+        )
+        .context("could not record the pair of snapshots; Git was not run")?;
+        pending = Some(PendingPair {
+            vault_root: vault.root().to_path_buf(),
+            snapshot,
+        });
+    } else {
+        checkpoint(
+            &vault,
+            root,
+            SnapshotKind::Guard,
+            Some(format!("guard: {command}")),
+        )
+        .context("checkpoint failed; Git was not run")?;
+    }
     if !crate::service::daemon_is_fresh(home) {
         eprintln!(
             "flash: warning: the background watcher is not running; this Git command is checkpointed, but ordinary filesystem changes are not being captured. Start `flash daemon` under a supervisor or run `flash setup` to install the service"
         );
     }
-    Ok(())
+    Ok(pending)
+}
+
+/// The main repository's vault, for the second half of a paired checkpoint.
+/// It must already exist and be on: the guard never enrols or enables it.
+fn open_partner(home: &Path, root: &Path, main_workspace: &Path) -> Result<Vault> {
+    let vault_path = project::vault_path(home, main_workspace)?;
+    if !vault_path.is_dir() {
+        if enrolled::exists(home, main_workspace)? {
+            return Err(VaultMissing {
+                root: main_workspace.to_path_buf(),
+                vault: vault_path,
+            }
+            .into());
+        }
+        return Err(PartnerUnavailable {
+            root: root.to_path_buf(),
+            main_workspace: main_workspace.to_path_buf(),
+            off: false,
+        }
+        .into());
+    }
+    if project::is_disabled(&vault_path) {
+        return Err(PartnerUnavailable {
+            root: root.to_path_buf(),
+            main_workspace: main_workspace.to_path_buf(),
+            off: true,
+        }
+        .into());
+    }
+    Vault::open(&vault_path).with_context(|| {
+        format!(
+            "main repository {} is not protected; run `flash on` there",
+            main_workspace.display()
+        )
+    })
+}
+
+fn now_ms() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
 }
 
 fn is_init_command(args: &[OsString]) -> bool {
@@ -444,6 +614,78 @@ fn allow_once_or_block(
     Err(error)
 }
 
+fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
+    let user_home = project::home_dir()?;
+    if root == user_home || root == Path::new("/") {
+        bail!("refusing to auto-enroll home or root; run `flash on` inside a project");
+    }
+    let available = project::available_bytes(home)?;
+    if available < project::FREE_SPACE_FLOOR {
+        bail!("not enough free space to protect this project; free at least 2 GiB and retry");
+    }
+    let vault = Vault::create(vault_path).context("auto-enroll vault")?;
+    project::write_workspace(vault_path, root)?;
+    Ok(vault)
+}
+
+fn ensure_git_state_paths_are_covered(
+    workspace: &Path,
+    paired_git_admin: Option<&Path>,
+    globals: &[OsString],
+) -> Result<()> {
+    let namespace_option = globals.iter().any(|arg| {
+        let bytes = arg.as_encoded_bytes();
+        bytes == b"--namespace" || bytes.starts_with(b"--namespace=")
+    });
+    if paired_git_admin.is_some()
+        && (namespace_option || std::env::var_os("GIT_NAMESPACE").is_some())
+    {
+        bail!(
+            "GIT_NAMESPACE (or --namespace) changes which shared refs are visible, but linked-worktree undo does not persist the namespace context; Git was not run"
+        );
+    }
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("resolve workspace {}", workspace.display()))?;
+    let mut covered_roots = vec![workspace];
+    if let Some(git_admin) = paired_git_admin {
+        covered_roots.push(fs::canonicalize(git_admin).with_context(|| {
+            format!("resolve linked-worktree Git admin {}", git_admin.display())
+        })?);
+    }
+    let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
+
+    for variable in ["GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
+        let Some(value) = std::env::var_os(variable) else {
+            continue;
+        };
+        let value = PathBuf::from(value);
+        if value.as_os_str().is_empty() {
+            bail!(
+                "{variable} is empty; Flash cannot identify the Git state path, so Git was not run"
+            );
+        }
+        // Git resolves a relative path from the directory it runs in, or from
+        // the work tree's top level once it has changed into it, depending on
+        // the command. Both readings must stay covered.
+        let candidates = if value.is_absolute() {
+            vec![value]
+        } else {
+            vec![cwd.join(&value), covered_roots[0].join(&value)]
+        };
+        for absolute in candidates {
+            let resolved = resolve_git_state_path(&absolute)
+                .with_context(|| format!("resolve {variable} path {}", absolute.display()))?;
+            if !covered_roots.iter().any(|root| resolved.starts_with(root)) {
+                bail!(
+                    "{variable} points outside Flash's checkpoint coverage ({}); unset {variable} or move it inside the workspace, because Git was not run",
+                    resolved.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn checkpoint_worktree_target(home: &Path, globals: &[OsString], target: &OsStr) -> Result<()> {
     let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
     let target_path = Path::new(target);
@@ -485,52 +727,74 @@ fn checkpoint_worktree_target(home: &Path, globals: &[OsString], target: &OsStr)
     Ok(())
 }
 
-fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
-    let user_home = project::home_dir()?;
-    if root == user_home || root == Path::new("/") {
-        bail!("refusing to auto-enroll home or root; run `flash on` inside a project");
+fn resolve_git_state_path(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            return fs::canonicalize(path)
+                .with_context(|| format!("resolve Git state path {}", path.display()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect Git state path {}", path.display()));
+        }
     }
-    let available = project::available_bytes(home)?;
-    if available < project::FREE_SPACE_FLOOR {
-        bail!("not enough free space to protect this project; free at least 2 GiB and retry");
-    }
-    let vault = Vault::create(vault_path).context("auto-enroll vault")?;
-    project::write_workspace(vault_path, root)?;
-    Ok(vault)
+    let parent = path
+        .parent()
+        .context("Git state path has no parent directory")?;
+    let name = path
+        .file_name()
+        .context("Git state path has no file name")?;
+    Ok(fs::canonicalize(parent)
+        .with_context(|| format!("resolve parent of Git state path {}", path.display()))?
+        .join(name))
 }
 
-fn read_real_git(home: &Path) -> Result<PathBuf> {
-    let path = home.join("real-git");
-    let bytes = fs::read(&path)
-        .with_context(|| format!("read real Git path {}; run `flash setup`", path.display()))?;
-    let bytes = trim_line_ending(&bytes);
-    if bytes.is_empty() {
-        bail!(
-            "real Git path {} is empty; run `flash setup`",
-            path.display()
-        );
+pub(crate) fn read_real_git(home: &Path) -> Result<PathBuf> {
+    let record = home.join("real-git");
+    let saved_bytes = fs::read(&record).ok();
+    let saved_path = saved_bytes
+        .as_deref()
+        .map(trim_line_ending)
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(|bytes| path_from_bytes(bytes).ok());
+
+    // find_real_git validates the saved path (including executable and wrapper
+    // identity) and falls back to the next real Git on PATH if it went stale.
+    let real_git = project::find_real_git(home).with_context(|| {
+        format!(
+            "saved real Git path {} is missing or unusable; run `flash setup`",
+            record.display()
+        )
+    })?;
+    let saved_is_current = saved_path.as_ref().is_some_and(|saved| {
+        saved.is_absolute() && fs::canonicalize(saved).ok().as_ref() == Some(&real_git)
+    });
+    if saved_is_current {
+        return Ok(real_git);
     }
-    let real_git = path_from_bytes(bytes)
-        .with_context(|| format!("decode real Git path {}", path.display()))?;
-    if !real_git.is_absolute() {
-        bail!(
-            "saved real Git path {} is not absolute; run `flash setup`",
-            real_git.display()
-        );
-    }
-    if real_git.starts_with(home.join("bin")) {
-        bail!(
-            "saved real Git path {} is inside the Flash wrapper directory; run `flash setup`",
-            real_git.display()
-        );
-    }
-    if let Ok(canonical) = fs::canonicalize(&real_git)
-        && canonical.file_stem().is_some_and(|name| name == "flash")
-    {
-        bail!(
-            "saved real Git path {} points at the Flash wrapper; run `flash setup`",
-            real_git.display()
-        );
+
+    // A package-manager upgrade can move Git while the wrapper's absolute
+    // record still names the old path. Resolve the next real Git on PATH,
+    // skipping Flash's own wrapper, so even read-only commands keep working.
+    let previous = saved_path
+        .as_deref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "missing or invalid".to_string());
+    let detail = format!(
+        "saved real Git path {previous} was unavailable; using {}",
+        real_git.display()
+    );
+    events::record_best_effort(home, "real-git-fallback", None, &detail);
+
+    let mut replacement = project::path_bytes(&real_git);
+    replacement.push(b'\n');
+    match project::write_private_atomic(&record, &replacement) {
+        Ok(()) => eprintln!("flash: warning: {detail}; the record was updated"),
+        Err(error) => eprintln!(
+            "flash: warning: {detail}; could not update {}: {error:#}",
+            record.display()
+        ),
     }
     Ok(real_git)
 }
@@ -584,35 +848,29 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
         .unwrap_or(1)
 }
 
-fn git_dir_inside_project(real_git: &Path, globals: &[OsString], root: &Path) -> Result<PathBuf> {
-    let mut command = Command::new(real_git);
-    sanitize_git_probe(&mut command);
-    let output = command
-        .args(globals)
-        .args(["rev-parse", "--absolute-git-dir"])
-        .output()
-        .with_context(|| format!("run real Git at {}", real_git.display()))?;
-    if !output.status.success() {
-        bail!(
-            "cannot locate Git metadata for {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let git_dir =
-        path_from_bytes(trim_line_ending(&output.stdout)).context("decode Git metadata path")?;
-    let canonical_root = fs::canonicalize(root)
-        .with_context(|| format!("canonicalize project {}", root.display()))?;
-    let canonical_git = fs::canonicalize(&git_dir)
-        .with_context(|| format!("canonicalize Git metadata {}", git_dir.display()))?;
-    if !canonical_git.starts_with(canonical_root.join(".git")) {
-        return Err(ExternalGitMetadata {
-            root: root.to_path_buf(),
-            git_dir: canonical_git,
+/// The block for a checkout whose Git data is not covered by its own project.
+fn external_metadata_error(layout: GitMetadataLayout, root: &Path) -> anyhow::Error {
+    match layout {
+        GitMetadataLayout::InProject { .. } => {
+            anyhow::anyhow!("internal error: project-local Git metadata is not external")
         }
-        .into());
+        GitMetadataLayout::LinkedWorktree {
+            git_dir,
+            main_workspace,
+            ..
+        } => ExternalGitMetadata {
+            root: root.to_path_buf(),
+            git_dir,
+            main_workspace: Some(main_workspace),
+        }
+        .into(),
+        GitMetadataLayout::External { git_dir } => ExternalGitMetadata {
+            root: root.to_path_buf(),
+            git_dir,
+            main_workspace: None,
+        }
+        .into(),
     }
-    Ok(canonical_git)
 }
 
 fn command_text(args: &[OsString]) -> String {

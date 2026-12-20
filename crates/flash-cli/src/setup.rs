@@ -325,7 +325,7 @@ fn install_managed_block(file: &Path, block: &[u8]) -> Result<()> {
             .unwrap_or(false);
         if symlink {
             // Preserve symlinked dotfiles by writing through the link.
-            fs::write(file, updated).with_context(|| format!("write {}", file.display()))?;
+            fs::write(file, &updated).with_context(|| format!("write {}", file.display()))?;
         } else {
             crate::project::write_private_atomic(file, &updated)?;
         }
@@ -334,26 +334,49 @@ fn install_managed_block(file: &Path, block: &[u8]) -> Result<()> {
 }
 
 fn replace_or_append(existing: &[u8], block: &[u8]) -> Result<Vec<u8>> {
-    match find_block(existing)? {
-        Some((start, end)) => {
-            let mut out = Vec::with_capacity(existing.len() + block.len());
-            out.extend_from_slice(&existing[..start]);
-            out.extend_from_slice(block);
-            out.extend_from_slice(&existing[end..]);
-            Ok(out)
-        }
-        None => {
-            let mut out = existing.to_vec();
-            if !out.is_empty() && !out.ends_with(b"\n") {
-                out.push(b'\n');
+    // Replace an existing managed block without decoding the user's shell file:
+    // dotfiles are byte sequences and may contain non-UTF-8 bytes.
+    let mut without_old = match find_block(existing)? {
+        Some((start, marker_end)) => {
+            let mut end = marker_end;
+            if existing[end..].starts_with(b"\r\n") {
+                end += 2;
+            } else if existing[end..].starts_with(b"\n") {
+                end += 1;
             }
-            out.extend_from_slice(block);
-            out.push(b'\n');
-            Ok(out)
+            let mut bytes = Vec::with_capacity(existing.len().saturating_sub(end - start));
+            bytes.extend_from_slice(&existing[..start]);
+            bytes.extend_from_slice(&existing[end..]);
+            bytes
         }
+        None => existing.to_vec(),
+    };
+    let block = trim_ascii_end(block);
+
+    if let Some(position) = bash_non_interactive_guard_start(&without_old) {
+        let mut updated = Vec::with_capacity(without_old.len() + block.len() + 2);
+        updated.extend_from_slice(&without_old[..position]);
+        if !updated.is_empty() && !updated.ends_with(b"\n") {
+            updated.push(b'\n');
+        }
+        updated.extend_from_slice(block);
+        updated.push(b'\n');
+        updated.extend_from_slice(&without_old[position..]);
+        return Ok(updated);
     }
+
+    // Add only the line terminator required to keep the managed block on its
+    // own line. A second separator newline cannot be distinguished from the
+    // user's original trailing blank line when uninstall removes this block.
+    if !without_old.is_empty() && !without_old.ends_with(b"\n") {
+        without_old.push(b'\n');
+    }
+    without_old.extend_from_slice(block);
+    without_old.push(b'\n');
+    Ok(without_old)
 }
 
+/// Find Flash's managed block in a shell file.
 pub(crate) fn find_block(bytes: &[u8]) -> Result<Option<(usize, usize)>> {
     let starts = find_all(bytes, MARKER_START.as_bytes());
     let ends = find_all(bytes, MARKER_END.as_bytes());
@@ -362,6 +385,70 @@ pub(crate) fn find_block(bytes: &[u8]) -> Result<Option<(usize, usize)>> {
         ([start], [end]) if end >= start => Ok(Some((*start, end + MARKER_END.len()))),
         _ => bail!("managed Flash block is malformed; remove the block manually"),
     }
+}
+
+/// Return the byte offset of the common stock Bash non-interactive return block.
+fn bash_non_interactive_guard_start(existing: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in existing.split_inclusive(|byte| *byte == b'\n') {
+        let trimmed = trim_ascii(line);
+        if is_single_line_interactive_guard(trimmed) {
+            return Some(offset);
+        }
+        if trimmed.starts_with(b"case") && contains_bytes(trimmed, b"$-") {
+            let remaining = &existing[offset..];
+            if let Some(end) = find_subslice(remaining, b"esac") {
+                let block = &remaining[..end + b"esac".len()];
+                if contains_bytes(block, b"*i*") && contains_bytes(block, b"return") {
+                    return Some(offset);
+                }
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// `[[ $- != *i* ]] && return` (Arch) and `[ -z "$PS1" ] && return` (older Debian).
+fn is_single_line_interactive_guard(line: &[u8]) -> bool {
+    if !line.starts_with(b"[") || !contains_bytes(line, b"&& return") {
+        return false;
+    }
+    (contains_bytes(line, b"$-") && contains_bytes(line, b"*i*"))
+        || contains_bytes(line, b"-z \"$PS1\"")
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(start, |index| index + 1);
+    &bytes[start..end]
+}
+
+fn trim_ascii_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+        .map_or(0, |index| index + 1);
+    &bytes[..end]
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice(haystack, needle).is_some()
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
@@ -546,4 +633,73 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     String::from_utf8(bytes.to_vec())
         .map(PathBuf::from)
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod bashrc_hook_tests {
+    use super::replace_or_append;
+
+    const STOCK_BASHRC: &str = "# ~/.bashrc\n# If not running interactively, don't do anything\ncase $- in\n    *i*) ;;\n      *) return;;\nesac\n\n# User aliases follow\n";
+    const FLASH_BLOCK: &str = "# >>> flash >>>\nexport PATH=\"/flash/bin:$PATH\"\n# <<< flash <<<";
+
+    #[test]
+    fn installs_flash_block_before_stock_non_interactive_return() {
+        let updated = String::from_utf8(
+            replace_or_append(STOCK_BASHRC.as_bytes(), FLASH_BLOCK.as_bytes())
+                .expect("update block"),
+        )
+        .expect("UTF-8 test fixture");
+        let block = updated.find("# >>> flash >>>").expect("Flash block");
+        let early_return = updated.find("case $- in").expect("stock guard");
+        assert!(
+            block < early_return,
+            "Flash block must execute before the early return"
+        );
+        assert_eq!(updated.matches("# >>> flash >>>").count(), 1);
+    }
+
+    #[test]
+    fn moves_an_existing_late_flash_block_before_the_early_return() {
+        let existing = format!("{STOCK_BASHRC}\n{FLASH_BLOCK}\n");
+        let updated = String::from_utf8(
+            replace_or_append(existing.as_bytes(), FLASH_BLOCK.as_bytes()).expect("update block"),
+        )
+        .expect("UTF-8 test fixture");
+        let block = updated.find("# >>> flash >>>").expect("Flash block");
+        let early_return = updated.find("case $- in").expect("stock guard");
+        assert!(block < early_return, "reinstall must migrate the old block");
+        assert_eq!(updated.matches("# >>> flash >>>").count(), 1);
+    }
+
+    #[test]
+    fn installs_before_single_line_early_returns() {
+        for guard in ["[[ $- != *i* ]] && return", "[ -z \"$PS1\" ] && return"] {
+            let existing = format!("# ~/.bashrc\n{guard}\nalias ll='ls -l'\n");
+            let updated = String::from_utf8(
+                replace_or_append(existing.as_bytes(), FLASH_BLOCK.as_bytes()).expect("update"),
+            )
+            .expect("UTF-8 test fixture");
+            let block = updated.find("# >>> flash >>>").expect("Flash block");
+            assert!(block < updated.find(guard).expect("guard"), "{guard}");
+            assert_eq!(updated.matches("# >>> flash >>>").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_commented_guard_is_not_mistaken_for_one() {
+        let existing = "# [[ $- != *i* ]] && return\nalias a=b\n";
+        let updated = String::from_utf8(
+            replace_or_append(existing.as_bytes(), FLASH_BLOCK.as_bytes()).expect("update"),
+        )
+        .expect("UTF-8 test fixture");
+        assert!(updated.starts_with("# [[ $-"), "{updated}");
+    }
+
+    #[test]
+    fn install_is_idempotent_before_the_stock_guard() {
+        let once = replace_or_append(STOCK_BASHRC.as_bytes(), FLASH_BLOCK.as_bytes())
+            .expect("first install");
+        let twice = replace_or_append(&once, FLASH_BLOCK.as_bytes()).expect("second install");
+        assert_eq!(once, twice);
+    }
 }

@@ -70,6 +70,105 @@ it inside the code. That is how the pre-restore check was measured: about 1 ms w
 and about 51 ms with all 2,000.
 
 
+## Paired checkpoint benchmark (CLI)
+
+`crates/flash-cli/tests/bench_paired.rs` times what a guarded command in a linked worktree costs, through
+the real binary and a real Git. It is in `flash-cli`, not in `bench_suite`, because the paired path
+(`guard/run.rs`, `pair.rs`) is in that crate. It is `#[ignore]`d and `make bench` runs it after the engine benchmarks.
+
+```
+cargo test --release -p flash-cli --test bench_paired -- --ignored --nocapture
+BENCH_FILES=50000 BENCH_OUT=results.txt cargo test --release -p flash-cli --test bench_paired -- --ignored --nocapture
+```
+
+It commits `BENCH_FILES` small files (about 1 KiB each, 100 to a directory) in a main repository, then
+adds a linked worktree, a full checkout of the same files. The command is `git reset --hard`, run after
+`BENCH_MODIFIED` files were rewritten in the checkout it runs in:
+
+- `main_cold_ms`, `paired_cold_ms`: the first guarded command in the main repository, and in the worktree
+  (an empty vault, so a full scan; the main repository's half is already warm by then).
+- `plain_*`: the guarded command in the main repository. One vault is checkpointed.
+- `paired_*`: the guarded command in the linked worktree. Two vaults are checkpointed (the worktree's, with
+  the changed files, and the main repository's, unchanged), then the refs are snapshotted and the pair
+  record is written.
+- `git_p50_ms`: the same command in plain Git, for what Git itself costs.
+- `paired_over_plain`: `paired_p50_ms / plain_p50_ms`. Two full scans with the work on one side would be
+  about 2; much above 2 would mean the main repository's half costs more than a scan.
+- `main_snapshots`, `worktree_snapshots`, `*_vault_mib`: what the run left in the two vaults. The main
+  vault also holds the partner snapshots.
+
+The run fails if the worktree's newest guard snapshot is not paired.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `BENCH_FILES` | 20,000 | Tracked files in the main repository (and in the worktree) |
+| `BENCH_MODIFIED` | 10 | Files rewritten before each timed command |
+| `BENCH_ITERS` | 5 | Timed commands per case; the median and the maximum are printed |
+| `BENCH_OUT` | unset | File to append the `BENCH` line to |
+| `TMPDIR` | system temp dir | Where the repositories and vaults go. Set it to the disk you want to measure |
+
+Measured 2026-12-20 (Linux x86_64 sandbox, 2 cpus, release, fixtures in `/tmp` on a virtual disk, Git
+2.43.0, one run per size, so differences under 20% are noise):
+
+| Files | Guarded, one vault (median / max) | Guarded, paired (median / max) | Paired over plain | Plain Git |
+|---:|---:|---:|---:|---:|
+| 20,000 | 309.1 / 357.6 ms | 398.0 / 469.3 ms | 1.29 | 38.7 ms |
+| 50,000 | 594.0 / 822.7 ms | 1,002.5 / 1,076.1 ms | 1.69 | 95.3 ms |
+
+The first guarded command in each checkout took 1.4 s (main) and 1.6 s (worktree) at 20,000 files, and 5.1 s
+and 4.1 s at 50,000.
+
+What this shows, and what it does not: a paired checkpoint cost 1.3 to 1.7 times a one-vault checkpoint, under
+2, so the main repository's half behaves like one more warm scan and not like a cold one. At 50,000 files it
+is about 1 s per guarded command here. It does not show: a real disk with expensive fsync, a macOS run, a
+main repository that has been idle long enough for its stat cache to be stale (the daemon normally keeps it
+warm; this run has no daemon and warms it with its own earlier checkpoints), or large files (the fixture is
+small files only). It was not compared with a narrowed partner snapshot, because none exists.
+
+## Pair records benchmark (CLI)
+
+`crates/flash-cli/tests/bench_doctor_pairs.rs` times what `flash doctor`'s `Worktree pairs` row and the
+garbage collector's partner scan (`pair::partner_snapshots_for`) cost when a Flash home holds many pair
+records. `#[ignore]`d; `make bench` runs it after the paired benchmark.
+
+```
+cargo test --release -p flash-cli --test bench_doctor_pairs -- --ignored --nocapture
+BENCH_FILES=10000 BENCH_RECORDS=10000 BENCH_OUT=results.txt cargo test --release -p flash-cli --test bench_doctor_pairs -- --ignored --nocapture
+```
+
+One record is real (a guarded command in a linked worktree). The others copy it under other worktree
+snapshot ids, each backed by an empty object file, so every record takes the longest path through the check.
+It prints a line at 1, `BENCH_RECORDS / 4` and `BENCH_RECORDS` records:
+
+- `row_ms`: the `Worktree pairs` row alone, in-process; the run fails if it is not `ok`.
+- `partners_ms`: `partner_snapshots_for` for the main vault, what a garbage collection pass asks first.
+- `doctor_ms`: the whole `flash doctor --json` through the real binary.
+- `main_vault_objects`: files in the main vault's `objects/`, which is what opening a vault walks.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `BENCH_FILES` | 2,000 | Tracked files in the main repository (and so the size of both vaults) |
+| `BENCH_RECORDS` | 2,000 | The largest record count |
+| `BENCH_OUT` | unset | File to append the `BENCH` lines to |
+| `TMPDIR` | system temp dir | Where the fixtures go |
+
+Measured 2026-12-20 (Linux x86_64 sandbox, 1 cpu, Git 2.43.0, fixtures on a virtual disk, one run each).
+Before the fix every record opened the worktree vault and, for the doctor, the main vault again, and opening
+a vault walks all of it, so the cost was records times objects. Now each vault is opened once per pass.
+
+Debug build, 2,000 files (4,350 objects in the main vault):
+
+| Records | `row_ms` before | after | `partners_ms` before | after | `doctor_ms` before | after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 5,056 | 38.6 | 1,858 | 23.8 | 4,989 | 88.9 |
+| 2,000 | 29,809 | 119.0 | 14,818 | 87.6 | 31,202 | 168.2 |
+
+After the fix only, 10,000 files (10,161 objects), 10,000 records: debug `row_ms` 588.5, `partners_ms` 456.2,
+`doctor_ms` 642.5; release `row_ms` 254.7, `partners_ms` 159.3, `doctor_ms` 303.0. The growth is linear, about
+0.02 to 0.06 ms per record. Not measured: the unfixed code in a release build or at 10,000 records (it would
+take hours), a real disk with slow metadata, a cold file cache, macOS, and records spread over many vaults
+(here all records are in one worktree vault, which is the worst case for the old code).
+
 ## Workspace-scale benchmarks (engine)
 
 `crates/flash-engine/tests/bench_suite/` holds five benchmarks at workspace scale. All are `#[ignore]`d, so
@@ -77,7 +176,7 @@ and about 51 ms with all 2,000.
 before and after a change, or against another tool.
 
 ```
-make bench                                   # all five, then bench_restore; one process each
+make bench                                   # engine benchmarks, then bench_restore, bench_paired and bench_doctor_pairs; one process each
 BENCH_FILES=20000 cargo test --release -p flash-engine --test bench_suite bench_cold_scan -- --ignored --nocapture
 ```
 
