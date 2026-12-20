@@ -194,3 +194,24 @@ fn a_guarded_reset_does_not_hide_a_later_unguarded_reset() {
     );
     assert!(text.contains("reset"), "{text}");
 }
+
+#[test]
+fn an_unrelated_guarded_config_does_not_hide_an_unguarded_reset() {
+    let m = machine();
+    ready_watcher(&m);
+    baseline(&m);
+    add_second_commit(&m);
+
+    // A guarded `git config` leaves a Guard snapshot in the vault. Its label
+    // starts with "git config", not with the reset that follows.
+    assert_success(&m.guard(&["config", "user.name", "Someone"]));
+    git(&m.workspace, &["reset", "--hard", "HEAD~1"]);
+
+    let text = status_text(&m);
+    assert!(text.contains("flash: protected"), "{text}");
+    assert!(
+        text.contains("warning:"),
+        "an unrelated guarded command must not hide the unguarded reset: {text}"
+    );
+    assert!(text.contains("reset"), "{text}");
+}

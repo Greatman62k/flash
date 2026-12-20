@@ -199,20 +199,27 @@ fn label_can_cover(op: Op, label: &str) -> bool {
 
 fn guard_subcommand(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace();
-    while let Some(word) = words.next() {
+    let mut word = words.next()?;
+    // Guard labels come from `command_text`, which prefixes the invocation
+    // with "git" (for example `guard: git reset --hard`).
+    if word == "git" {
+        word = words.next()?;
+    }
+    loop {
         if matches!(
             word,
             "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
         ) {
-            let _ = words.next();
+            let _ = words.next()?;
+            word = words.next()?;
             continue;
         }
         if word.starts_with('-') {
+            word = words.next()?;
             continue;
         }
         return Some(word);
     }
-    None
 }
 
 fn warning_text(entry: &Entry) -> String {
@@ -277,22 +284,26 @@ mod tests {
 
     #[test]
     fn a_guard_label_covers_only_matching_commands_or_aliases() {
-        assert!(label_can_cover(Op::Reset, "guard: reset --hard"));
-        assert!(label_can_cover(Op::Reset, "guard: stash push"));
-        assert!(label_can_cover(Op::Checkout, "guard: switch other"));
-        assert!(label_can_cover(Op::Checkout, "guard: checkout other"));
+        assert!(label_can_cover(Op::Reset, "guard: git reset --hard"));
+        assert!(label_can_cover(Op::Reset, "guard: git stash push"));
+        assert!(label_can_cover(Op::Checkout, "guard: git switch other"));
+        assert!(label_can_cover(Op::Checkout, "guard: git checkout other"));
         assert!(label_can_cover(
             Op::Rebase,
-            "guard: pull --rebase origin main"
+            "guard: git pull --rebase origin main"
         ));
-        assert!(label_can_cover(Op::Merge, "guard: pull origin main"));
+        assert!(label_can_cover(Op::Merge, "guard: git pull origin main"));
         assert!(label_can_cover(
             Op::Reset,
-            "guard: -c core.autocrlf=false reset --hard"
+            "guard: git -c core.autocrlf=false reset --hard"
         ));
-        assert!(label_can_cover(Op::Reset, "guard: nuke --hard"));
-        assert!(!label_can_cover(Op::Reset, "guard: clean -fdx"));
-        assert!(!label_can_cover(Op::Checkout, "guard: rm file"));
+        assert!(label_can_cover(Op::Reset, "guard: git nuke --hard"));
+        assert!(!label_can_cover(
+            Op::Reset,
+            "guard: git config user.name Tester"
+        ));
+        assert!(!label_can_cover(Op::Reset, "guard: git clean -fdx"));
+        assert!(!label_can_cover(Op::Checkout, "guard: git rm file"));
         assert!(!label_can_cover(Op::Reset, "not a guard label"));
     }
 
