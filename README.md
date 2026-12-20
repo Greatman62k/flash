@@ -46,6 +46,10 @@ flash on             # save a baseline snapshot and confirm the watcher is activ
 flash doctor         # check that protection is working
 ```
 
+If `flash on` runs before `flash setup`, an interactive terminal asks whether to run `flash setup` now
+or continue without setup. Without a terminal it continues with a warning; run `flash setup` for the
+Git wrapper, shell hooks, run shims and service.
+
 ## Get your work back
 
 ```sh

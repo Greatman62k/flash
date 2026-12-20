@@ -430,6 +430,32 @@ fn setup_was_run(dir: &Path) -> bool {
         || dir.join("env.sh").is_file()
 }
 
+/// Whether `flash setup` has run for this user and Flash home.
+///
+/// Test builds without a trust directory keep the old behaviour (no prompt):
+/// the trust directory is how production knows whether setup ran.
+pub fn setup_complete(flash_home: &Path) -> bool {
+    let Ok(trust_dir) = trust_dir() else {
+        return false;
+    };
+    let Some(dir) = trust_dir else {
+        return true;
+    };
+    if setup_was_run(&dir) {
+        return true;
+    }
+    if let Ok(Some(registered)) = registered_home(Some(&dir))
+        && (registered.join("bin/git").exists()
+            || registered.join("env.sh").is_file()
+            || registered.join(SETUP_MARKER).is_file())
+    {
+        return true;
+    }
+    flash_home.join("bin/git").exists()
+        || flash_home.join("env.sh").is_file()
+        || flash_home.join(SETUP_MARKER).is_file()
+}
+
 /// The registered home, if this machine has one.
 pub fn registered_home(trust_dir: Option<&Path>) -> Result<Option<PathBuf>> {
     let Some(dir) = trust_dir else {

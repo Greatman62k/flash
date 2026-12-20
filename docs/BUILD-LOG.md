@@ -196,3 +196,7 @@ Tests first: `scripts/test-install.sh` was written before `install.sh` and faile
 ## 2026-12-20 — CI for the prebuilt installer
 
 CI run `50654211528` for `1f658c0` passed all jobs, including `install.sh (ubuntu-latest)`, `install.sh (macos-latest)` and `install.sh (macos-15-intel)` running `scripts/test-install.sh`. Not verified: the tag-triggered release workflow and the published-release `verify-install` job, because no `v*` tag was pushed and no GitHub release exists.
+
+## 2026-12-20 — Ask to run setup from `flash on`
+
+Tests first: added `tests/on_setup_prompt.rs` (5 binary tests) and saw 3 fail before the change. Added `trust::setup_complete` and `commands::setup::run_setup_for_home`, and `on::ensure_setup`: when setup has not run, an interactive terminal asks `Flash is not set up on this machine. Run \`flash setup\` now? [y/N] (n proceeds without setup)`; yes runs setup for the resolved home and then protects the project, no continues without setup with a warning, and no terminal continues with a warning. A failed setup prints the error and saves no baseline. `flash setup` with `--no-service`/normal setup counts as complete; `--system` alone does not. `make check` passes locally; `scripts/demo-check.sh` passes (setup runs first, so no prompt). Not verified: macOS (CI), a real systemd service start after choosing setup in a terminal (the manual PTY check used a fake systemctl and showed the setup steps, baseline saved and `watcher not active`).

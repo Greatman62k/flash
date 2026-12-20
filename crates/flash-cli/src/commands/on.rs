@@ -7,7 +7,7 @@ use flash_engine::watch::WatcherStatus;
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::output::{Tone, Ui};
-use crate::{enrolled, events, external_git, project, trust};
+use crate::{confirm, enrolled, events, external_git, project, trust};
 
 /// Label of the Baseline snapshot saved when protection comes back on after
 /// `flash off`. `flash undo` reads it as the end of an unprotected period.
@@ -34,6 +34,9 @@ fn run_on() -> Result<bool> {
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
+    if !ensure_setup(&mut ui, &home)? {
+        return Ok(false);
+    }
     let started = start_protection(&mut ui, &home, &workspace)?;
     // Linked worktrees, submodules and separate Git directories get a vault, but
     // their guarded Git commands stay blocked. Say so after whatever was said
@@ -43,6 +46,44 @@ fn run_on() -> Result<bool> {
         let _ = ui.styled_line(Tone::Warn, format_args!("flash: {warning}"))?;
     }
     Ok(started)
+}
+
+/// If setup has not run, ask an interactive caller whether to run it now.
+/// A caller without a terminal cannot be asked; it continues with a warning,
+/// preserving the old behaviour for scripts and tests.
+fn ensure_setup(ui: &mut Ui, home: &Path) -> Result<bool> {
+    if trust::setup_complete(home) {
+        return Ok(true);
+    }
+    if confirm::terminal_available() {
+        let prompt = "Flash is not set up on this machine. Run `flash setup` now? [y/N] (n proceeds without setup) ";
+        if confirm::ask(prompt)? {
+            match crate::commands::setup::run_setup_for_home(home.to_path_buf(), false, false, ui) {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    let _ = ui.error_line(
+                        Tone::Fail,
+                        format_args!("flash: setup failed; project was not protected: {error:#}"),
+                    )?;
+                    return Ok(false);
+                }
+            }
+        }
+        let _ = ui.styled_line(
+            Tone::Warn,
+            format_args!(
+                "flash: continuing without setup; run `flash setup` for the Git wrapper, shell hooks, run shims and service"
+            ),
+        )?;
+        return Ok(true);
+    }
+    let _ = ui.styled_line(
+        Tone::Warn,
+        format_args!(
+            "flash: Flash is not set up on this machine; continuing without setup (run `flash setup` for the Git wrapper, shell hooks, run shims and service)"
+        ),
+    )?;
+    Ok(true)
 }
 
 fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> {

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 
 use crate::output::{Tone, Ui};
@@ -32,13 +34,23 @@ fn run_system_setup() -> Result<()> {
 }
 
 fn run_setup(no_service: bool, system_home: bool) -> Result<()> {
+    let mut ui = Ui::detect();
+    let flash_home = project::flash_home()?;
+    run_setup_for_home(flash_home, no_service, system_home, &mut ui)
+}
+
+/// Run setup for an already-resolved Flash home, using the caller's UI.
+pub(crate) fn run_setup_for_home(
+    flash_home: PathBuf,
+    no_service: bool,
+    system_home: bool,
+    ui: &mut Ui,
+) -> Result<()> {
     if system_home && !no_service {
         anyhow::bail!(
             "`--system-home` is intended for container setup; combine it with `--no-service`"
         );
     }
-    let mut ui = Ui::detect();
-    let flash_home = project::flash_home()?;
     // Refuse before changing anything if another home is already registered.
     let trust_dir = trust::trust_dir()?;
     let system_registration = trust::is_system_trust_directory(trust_dir.as_deref());
