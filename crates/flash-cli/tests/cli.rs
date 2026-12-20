@@ -151,7 +151,8 @@ fn help_subcommand_shows_each_commands_options() {
     let help = flash().arg("help").output().expect("run flash help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("Commands:"), "{stdout}");
+    assert!(stdout.contains("flash setup:"), "{stdout}");
+    assert!(stdout.contains("flash uninstall:"), "{stdout}");
 
     for command in [
         "setup",
@@ -205,5 +206,45 @@ fn help_subcommand_shows_each_commands_options() {
     let restore_text = String::from_utf8_lossy(&restore.stdout);
     for flag in ["--at", "--to", "--in-place", "--exact", "--json"] {
         assert!(restore_text.contains(flag), "{restore_text}");
+    }
+}
+
+#[test]
+fn main_help_lists_each_commands_flags() {
+    let help = flash().arg("--help").output().expect("run flash --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--system",
+        "--no-service",
+        "--system-home",
+        "--at",
+        "--to",
+        "--in-place",
+        "--exact",
+        "--yes",
+        "--json",
+        "--force",
+        "--purge",
+        "--binary",
+    ] {
+        assert!(
+            stdout.contains(flag),
+            "main help must list {flag} in:\n{stdout}"
+        );
+    }
+    for command in [
+        "setup:",
+        "restore:",
+        "undo:",
+        "log:",
+        "status:",
+        "doctor:",
+        "uninstall:",
+    ] {
+        assert!(
+            stdout.contains(command),
+            "main help must show the {command} section in:\n{stdout}"
+        );
     }
 }
