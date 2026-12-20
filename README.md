@@ -139,28 +139,43 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash allow-once` | Let one blocked command run without a checkpoint (a person must confirm at the terminal) |
 | `flash doctor` | Diagnose wrapper, shell probes, service, home registration, disk and project protection (`--json` available) |
 | `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
-| `flash uninstall` | Stop and remove the service, wrapper, shell hooks, run shims and home registration; snapshots stay in the Flash home |
-| `flash uninstall --purge` | Also delete all Flash snapshots and history (asks first; `--yes` for scripts) |
+| `flash uninstall` | Stop and remove the service, wrapper, shell hooks, run shims and home registration; asks at the terminal; snapshots stay in the Flash home |
+| `flash uninstall --purge` | Also delete all Flash snapshots and history (asks at the terminal; `--yes` skips the prompt only with a terminal) |
+| `flash uninstall --binary` | Also remove the Flash executable (`cargo uninstall flash-cli` for a Cargo install; otherwise a user-owned file; never system paths) |
 | `flash uninstall --system` | Remove only the `/usr/local/bin/git` wrapper installed by `setup --system` (run with sudo) |
-| `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo) |
+| `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo; asks at the terminal) |
 
 `flash off` and `flash allow-once` read the answer from `/dev/tty` and refuse when there is no terminal. Each is appended to `events.log` in the Flash home before it takes effect, together with `flash on`, a vault created by a guarded command (`auto-enroll`), the use of an allow-once approval, and every `FLASH_HOME` the guard ignored. While protection is off, every guarded command prints `protection is OFF`. The background service raises a desktop notification (`notify-send` on Linux, `osascript` on macOS) when a project's `DISABLED` or `ALLOW_ONCE` marker appears, a vault is deleted, the Git wrapper or the saved real Git executable is missing or unusable, the home registration is missing or points elsewhere, or a redirected `FLASH_HOME` is ignored. A successful guarded Git command also warns on stderr when the daemon heartbeat is stale: that command was checkpointed, but ordinary filesystem changes are not being captured. Flash also keeps a record of each enrolled project outside its vault (`enrolled/<project-id>` in the Flash home). If a project is on record but its vault has vanished, a guarded command is **blocked** with a message naming the vault path instead of quietly starting a new vault with the earlier history gone; `flash on` creates the new vault and says the history was lost. A project Flash has never seen is still enrolled by its first guarded command, and a project enrolled by an older version gets its record on its next guarded command. `rm` and `mv` under `flash run` also consult the durable records and fail closed for affected targets when a recorded vault has vanished. A same-user process can still fake a terminal or edit those files, so this is friction and a tripwire, not a lock.
 
 ## Uninstall
 
+`flash uninstall` and `flash uninstall --purge` read the answer from `/dev/tty` and refuse when there
+is no terminal, like `flash off`. Saying no cancels without changing anything. On an interactive
+terminal, uninstall shows each step as it runs, like `flash setup`.
+
 `flash uninstall` stops and removes the background service, shell hooks, Git wrapper, run shims,
 `env.sh`, `real-git` and the home registration. Snapshots and history stay in the Flash home so you
-can still recover them; project files are not modified. Open a new shell afterwards to drop the old
-`PATH` entry.
+can still recover them; project files are not modified. It finishes with:
+
+    Flash is still installed. Run `flash uninstall --binary` or `cargo uninstall flash-cli` to remove the program.
+
+`flash uninstall --binary` also removes the Flash executable. If Cargo installed it (the executable is
+in a Cargo home's `bin/` directory and Cargo's `.crates2.json` or `.crates.toml` records `flash-cli`
+with the `flash` binary), Flash runs `cargo uninstall flash-cli` using that Cargo home. Otherwise it
+deletes the executable only when it is a regular file in a folder you own and not in a system-owned
+path (`/bin`, `/sbin`, `/usr`, `/opt`, `/System`, `/Library`, `/Applications`); it never touches
+system-owned paths. If it cannot remove the executable, it says exactly why and prints the command to
+run. It prints `flash: uninstalled` only when everything requested is gone.
 
 `flash uninstall --purge` also deletes Flash's own data (vaults, enrolment records and the events log)
-from the Flash home. It asks at the terminal first; pass `--yes` for a non-interactive script.
-Unrelated files in that directory are left alone, and the directory itself is removed only when it is
-empty. Purge refuses while a `flash daemon` is still running; stop it first.
+from the Flash home. It asks at the terminal first; `--yes` skips the prompt only when a terminal is
+present. Unrelated files in that directory are left alone, and the directory itself is removed only
+when it is empty. Purge refuses while a `flash daemon` is still running; stop it first.
 
 `sudo flash uninstall --system` removes `/usr/local/bin/git` when it is a Flash wrapper, and
-`sudo flash uninstall --system-home` removes the `/etc/flash/HOME` pin. Both refuse to remove a
-wrapper or pointer that does not name the Flash home being uninstalled. `flash setup` can be run again afterwards.
+`sudo flash uninstall --system-home` removes the `/etc/flash/HOME` pin (it also asks at the terminal).
+Both refuse to remove a wrapper or pointer that does not name the Flash home being uninstalled.
+`flash setup` can be run again afterwards.
 
 ## Containers and supervised daemons
 
