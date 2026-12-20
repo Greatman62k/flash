@@ -172,3 +172,23 @@ fn choosing_setup_from_on_shows_both_setup_and_project_loading_headers() {
     assert!(text.contains("✓ Installing background service"), "{text}");
     assert!(text.contains("✓ Saving baseline snapshot"), "{text}");
 }
+
+#[test]
+fn setup_next_hint_explains_reloading_the_current_shell() {
+    let (out, _temp) = run_setup(true);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("reload this shell with `exec $SHELL -l`"),
+        "setup must explain how to reload in place:\n{text}"
+    );
+    assert!(
+        text.contains("open a new terminal"),
+        "setup must offer opening a new terminal too:\n{text}"
+    );
+}

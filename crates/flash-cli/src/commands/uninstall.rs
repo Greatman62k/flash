@@ -237,7 +237,7 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
     if shell_uses_wrapper(home) {
         let _ = ui.styled_line(
             Tone::Muted,
-            format_args!("flash: open a new shell to stop using the Flash wrapper in this session"),
+            format_args!("flash: reload this shell with `exec $SHELL -l` (or open a new terminal) to stop using the Flash wrapper in this session"),
         )?;
     }
     Ok(())

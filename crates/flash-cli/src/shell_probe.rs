@@ -132,7 +132,7 @@ fn check_current_bash_env(paths: &SetupPaths, report: &mut DoctorReport) {
                     name,
                     DoctorCheckState::Warn,
                     vec![format!(
-                        "BASH_ENV points to {}, not {}; run `flash setup` in a new shell or use `flash run -- <agent>`",
+                        "BASH_ENV points to {}, not {}; reload the shell (`exec $SHELL -l`) or use `flash run -- <agent>`",
                         configured.display(),
                         env_path.display()
                     )],

@@ -131,7 +131,7 @@ pub(crate) fn run_setup_for_home(
     if ui.is_interactive() {
         let _ = ui.styled_line(
             Tone::Muted,
-            format_args!("  next: open a new shell, then run `flash on` in a project"),
+            format_args!("  next: reload this shell with `exec $SHELL -l` (or open a new terminal) so `git` uses the Flash wrapper, then run `flash on` in your project"),
         )?;
     }
     Ok(())

@@ -45,12 +45,16 @@ running line and a `✓` completed line for each step. `flash on` does the same 
 through to another command, or run as a service. When output is piped or `TERM=dumb`, everything
 stays plain for scripts and CI.
 
-Open a new shell, then in your project:
+Reload your shell with `exec $SHELL -l` (or open a new terminal) so the Git wrapper is active,
+then in your project:
 
 ```sh
 flash on             # save a baseline snapshot and confirm the watcher is active
 flash doctor         # check that protection is working
 ```
+
+`flash setup` writes shell startup files. An already-open shell keeps its old `PATH` until it is
+reloaded; `exec $SHELL -l` reloads in place without leaving the project directory.
 
 If `flash on` runs before `flash setup`, an interactive terminal asks whether to run `flash setup` now
 or continue without setup. Without a terminal it continues with a warning; run `flash setup` for the
