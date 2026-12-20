@@ -1,5 +1,35 @@
 # Real-world tests
 
+## Rerun — 2026-12-20 (build `b67e1aa`)
+
+Environment: QEMU/KVM Ubuntu 24.04, 4 vCPUs, 6 GiB RAM (the host has 7.6 GiB total),
+40 GiB qcow2 disk. The VM disk was an overlay of the prior Ubuntu 24.04 test VM
+because Rust 1.100.1 and the Cargo cache were already installed there. Before
+testing, the old Flash installation was removed with `flash uninstall --purge --yes` and old `~/projects` and `~/real-tests` were deleted. This was not a
+pristine base-image VM.
+
+Installed from GitHub `main` with `cargo install --locked --git
+https://github.com/Greatman62k/flash.git` (`b67e1aab`), 2m05s.
+
+| Test | Result |
+|---|---|
+| `flash setup`, wrapper, active service, shell matrix (bash/zsh login/interactive/non-interactive) | PASS; all eight modes resolved the wrapper and `flash` |
+| `flash doctor` | `POSIX sh (sh -c)` reported as a problem (expected without a system wrapper); a transient `watcher is behind` appeared right after `flash on` on the shell-test project, then cleared |
+| Small repo: `reset --hard` and `clean -fdx` recovery, full SHA-256 manifest | PASS |
+| `django/django` shallow clone (`75c3564`, 7,109 files): same recovery | PASS |
+| `torvalds/linux` shallow clone (`db76e4b3b`, 97,399 files, 2.2 GiB): `flash on`, `reset --hard`, `clean -fdx`, full SHA-256 manifest | PASS for recovery. `flash on` baseline took 3m31s and exited 1 with `baseline saved; watcher not active`; `flash status` became `protected` about a minute later |
+| Agent session: edit/commit, branch, stash, rebase conflict, clean, reset, script deletion | 7/7 PASS |
+| Service: reboot/login start, `kill -9` restart, stopped-period changes | Reboot/login active (Linger=no); `kill -9` restarted; the old `service-post.sh` hit a race immediately after restart (`flash log` before the auto snapshot existed), then `service-stopped.sh` recovered `while stopped two` PASS |
+| Failures: unreadable file, continuous writer, stale Git lock, full 3 GiB ext4 filesystem, interrupted checkpoint and restore | PASS |
+| 300 MiB file | First run failed because guarded `git config` auto-enrolled the repo before `flash on`; `flash on` saw an existing head and did not take a baseline, and the timeline skipped `large.bin` (>256 MiB), so the newest snapshot lacked it. `flash checkpoint` captured it and the restored SHA-256 matched (`17a88af8...7692bf0`) |
+| `flash allow-once` through a real PTY | PASS; first blocked command ran, second was `BLOCKED` and kept the file |
+| Timings (10,000 files, ext4, service active) | first snapshot 9,889 ms; 10-change checkpoint 3,111 ms; undo 2,257 ms; wrapper overhead median 17.48 ms |
+| Linked worktree of a protected main repo | PASS: `flash on` protected; paired `reset --hard` + `flash undo` restored the file; `git gc --prune=now` blocked; `flash doctor` reported `Worktree pairs` ok. Creating the worktree outside the project with the wrapper was blocked; it was created with the saved real Git |
+| `flash uninstall` and `flash uninstall --purge --yes` | PASS: default removed service, hooks, wrapper and registration and kept snapshots; purge removed the empty home and data; service inactive |
+
+Not run on this build: the 1-hour soak, the demo scripts inside the VM, `flash setup --system`/root systemd installation, and a pristine base-image VM run.
+
+
 Date: 2026-12-17
 
 > These VM tests ran on commit `27725e27`. The engineering-review fixes made after that commit
