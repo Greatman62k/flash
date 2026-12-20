@@ -813,10 +813,22 @@ kill "$DAEMON_PID" 2>/dev/null || true
 wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=""
 printf 'user file\n' > "$FLASH_HOME_DIR/keep-user-file"
-uninstall_out=$("$FLASH_BIN" uninstall 2>&1) || fail "flash uninstall failed: $uninstall_out"
+ui_expected=1
+if [ "${TERM:-}" = dumb ] || [ -n "${CI:-}" ]; then
+  ui_expected=0
+fi
+uninstall_out=$(on_pty y "$FLASH_BIN" uninstall 2>&1) || fail "flash uninstall failed: $uninstall_out"
 printf '%s\n' "$uninstall_out"
-json_has "$uninstall_out" "uninstalled" || fail "uninstall did not report completion"
+json_has "$uninstall_out" "Flash is still installed." || fail "uninstall did not say Flash is still installed"
+json_has "$uninstall_out" "flash uninstall --binary" || fail "uninstall did not name --binary"
 json_has "$uninstall_out" "snapshots kept" || fail "uninstall did not say snapshots were kept"
+if [ "$ui_expected" = 1 ]; then
+  json_has "$uninstall_out" "Removing background service" || fail "uninstall did not show the inline progress step"
+  json_has "$uninstall_out" "Removing shell hooks" || fail "uninstall did not show the shell hook step"
+fi
+if printf '%s\n' "$uninstall_out" | grep -q "uninstalled"; then
+  fail "uninstall claimed it was uninstalled without --binary"
+fi
 [ ! -e "$FLASH_HOME_DIR/bin/git" ] || fail "uninstall left the Git wrapper"
 [ ! -e "$FLASH_HOME_DIR/env.sh" ] || fail "uninstall left env.sh"
 [ ! -e "$FLASH_HOME_DIR/run-bin/rm" ] || fail "uninstall left the run shims"
@@ -828,13 +840,30 @@ if grep -q '# >>> flash >>>' "$DEMO_HOME/.bashrc" "$DEMO_HOME/.zshrc" "$DEMO_HOM
 fi
 [ -d "$FLASH_HOME_DIR/projects" ] || fail "default uninstall removed snapshots"
 
-purge_out=$("$FLASH_BIN" uninstall --purge --yes 2>&1) || fail "flash uninstall --purge failed: $purge_out"
+purge_out=$(on_pty y "$FLASH_BIN" uninstall --purge --yes 2>&1) || fail "flash uninstall --purge failed: $purge_out"
 printf '%s\n' "$purge_out"
-json_has "$purge_out" "uninstalled and purged" || fail "purge did not report completion"
+json_has "$purge_out" "Flash is still installed." || fail "purge did not say Flash is still installed"
+if [ "$ui_expected" = 1 ]; then
+  json_has "$purge_out" "Removing Flash home registration" || fail "purge did not show the registration step"
+fi
+if printf '%s\n' "$purge_out" | grep -q "uninstalled"; then
+  fail "purge claimed it was uninstalled without --binary"
+fi
 [ ! -e "$FLASH_HOME_DIR/projects" ] || fail "purge left the vaults"
 [ ! -e "$FLASH_HOME_DIR/enrolled" ] || fail "purge left enrolment records"
 [ ! -e "$FLASH_HOME_DIR/events.log" ] || fail "purge left events.log"
 [ -f "$FLASH_HOME_DIR/keep-user-file" ] || fail "purge removed an unrelated user file"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/fake-flash"
+chmod 755 "$TMP/fake-flash"
+binary_out=$(on_pty y env FLASH_TEST_EXE="$TMP/fake-flash" "$FLASH_BIN" uninstall --binary 2>&1) ||
+  fail "flash uninstall --binary failed: $binary_out"
+printf '%s\n' "$binary_out"
+json_has "$binary_out" "flash: uninstalled" || fail "uninstall --binary did not report completion"
+if [ "$ui_expected" = 1 ]; then
+  json_has "$binary_out" "Removing Flash binary" || fail "uninstall --binary did not show the binary step"
+fi
+[ ! -e "$TMP/fake-flash" ] || fail "uninstall --binary left the throwaway executable"
+[ -x "$SEAM" ] || fail "uninstall --binary deleted the real test-seam binary"
 "$FLASH_BIN" setup --no-service >/dev/null || fail "flash setup failed after uninstall"
 [ -L "$FLASH_HOME_DIR/bin/git" ] || fail "setup after uninstall did not recreate the wrapper"
 

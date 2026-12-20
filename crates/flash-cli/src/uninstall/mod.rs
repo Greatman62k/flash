@@ -18,10 +18,31 @@ use crate::service;
 use crate::setup;
 use crate::trust;
 
+mod binary;
 mod purge;
+pub use binary::{BinaryOutcome, remove as remove_binary};
 pub use purge::purge_has_data;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Progress reporting for the CLI's inline UI.
+pub trait Progress {
+    fn step<T>(&mut self, label: &str, action: impl FnOnce() -> Result<T>) -> Result<T>;
+    fn long_step<T>(&mut self, label: &str, action: impl FnOnce() -> Result<T>) -> Result<T>;
+}
+
+/// No output; used by tests and callers that only need the result.
+pub struct NoProgress;
+
+impl Progress for NoProgress {
+    fn step<T>(&mut self, _label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        action()
+    }
+
+    fn long_step<T>(&mut self, _label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        action()
+    }
+}
 
 /// Paths uninstall needs. `shell_files` is built from the user's home, not
 /// from the Flash home.
@@ -65,6 +86,7 @@ pub fn apply(
     trust_dir: Option<&Path>,
     system_home: bool,
     purge: bool,
+    progress: &mut impl Progress,
 ) -> Result<UninstallReport> {
     let home = &paths.flash_home;
     if purge && daemon_locked(home) && service::installed_path()?.is_none() {
@@ -73,7 +95,8 @@ pub fn apply(
             home.display()
         );
     }
-    let service_path = service::uninstall(home)?;
+    let service_path =
+        progress.long_step("Removing background service", || service::uninstall(home))?;
     let daemon_running = daemon_locked(home);
     if purge && daemon_running {
         bail!(
@@ -86,8 +109,34 @@ pub fn apply(
         daemon_running,
         ..Default::default()
     };
-    remove_shell_hooks(&paths.shell_files, &mut report)?;
-    remove_wrappers(paths, &mut report)?;
+    progress.step("Removing shell hooks", || {
+        remove_shell_hooks(&paths.shell_files, &mut report)
+    })?;
+    progress.step("Removing Git wrapper and run shims", || {
+        remove_installed_files(paths, &mut report)
+    })?;
+    progress.step("Removing Flash home registration", || {
+        report
+            .registration
+            .extend(trust::unregister_home(trust_dir, home)?);
+        if system_home {
+            report
+                .registration
+                .extend(trust::unregister_system_home(home)?);
+        }
+        Ok(())
+    })?;
+    if purge {
+        progress.long_step("Deleting Flash snapshots and history", || {
+            purge::purge_home(home, &mut report)
+        })?;
+    }
+    Ok(report)
+}
+
+fn remove_installed_files(paths: &UninstallPaths, report: &mut UninstallReport) -> Result<()> {
+    remove_wrappers(paths, report)?;
+    let home = &paths.flash_home;
     for name in ["env.sh", "real-git", "real-git.verified", "SERVICE_SKIPPED"] {
         let path = home.join(name);
         if remove_file_if_exists(&path)? {
@@ -95,18 +144,7 @@ pub fn apply(
         }
     }
     remove_empty_dirs(&[home.join("bin"), home.join("run-bin")]);
-    report
-        .registration
-        .extend(trust::unregister_home(trust_dir, home)?);
-    if system_home {
-        report
-            .registration
-            .extend(trust::unregister_system_home(home)?);
-    }
-    if purge {
-        purge::purge_home(home, &mut report)?;
-    }
-    Ok(report)
+    Ok(())
 }
 
 /// Remove `/usr/local/bin/git` only when it is a Flash wrapper symlink.

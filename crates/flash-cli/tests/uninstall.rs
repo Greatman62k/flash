@@ -134,6 +134,16 @@ impl Fixture {
     }
 
     fn flash_tty(&self, answer: &str, args: &[&str]) -> Output {
+        self.flash_tty_with_command(answer, args, None, |_| {})
+    }
+
+    fn flash_tty_with_command(
+        &self,
+        answer: &str,
+        args: &[&str],
+        path_prefix: Option<&Path>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Output {
         let tty = if answer == "none" {
             PathBuf::from("none")
         } else {
@@ -141,8 +151,9 @@ impl Fixture {
             fs::write(&path, answer).expect("write answer");
             path
         };
-        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_flash")), args, None);
+        let mut command = self.command(Path::new(env!("CARGO_BIN_EXE_flash")), args, path_prefix);
         command.env("FLASH_TEST_TTY", tty);
+        configure(&mut command);
         command.output().expect("run flash")
     }
 
@@ -212,10 +223,17 @@ fn uninstall_removes_integration_and_keeps_snapshots() {
     assert!(f.trust_dir.join("HOME").is_file());
     assert!(f.trust_dir.join("SETUP").is_file());
 
-    let out = f.flash(&["uninstall"]);
+    let out = f.flash_tty("y\n", &["uninstall"]);
     assert_success(&out);
     let text = format!("{}{}", stdout(&out), stderr(&out));
-    assert!(text.contains("uninstalled"), "{text}");
+    assert!(!text.contains("uninstalled"), "{text}");
+    assert!(text.contains("Flash is still installed."), "{text}");
+    assert!(
+        text.contains(
+            "Run `flash uninstall --binary` or `cargo uninstall flash-cli` to remove the program."
+        ),
+        "{text}"
+    );
     assert!(text.contains("snapshots kept"), "{text}");
     assert!(text.contains("--purge"), "{text}");
 
@@ -246,7 +264,7 @@ fn uninstall_removes_integration_and_keeps_snapshots() {
             .is_dir()
     );
 
-    assert_success(&f.flash(&["uninstall"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall"]));
     f.setup_no_service();
     assert!(f.flash_home.join("bin/git").is_symlink());
     assert!(f.trust_dir.join("HOME").is_file());
@@ -272,7 +290,7 @@ fn uninstall_keeps_symlinked_dotfiles_and_shell_modes() {
         .mode()
         & 0o777;
 
-    assert_success(&f.flash(&["uninstall"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall"]));
 
     assert!(f.user_home.join(".zshrc").is_symlink());
     assert_eq!(
@@ -321,6 +339,12 @@ fn uninstall_purge_requires_confirmation_and_removes_only_flash_data() {
 
     let purged = f.flash_tty("y\n", &["uninstall", "--purge"]);
     assert_success(&purged);
+    let purged_text = format!("{}{}", stdout(&purged), stderr(&purged));
+    assert!(!purged_text.contains("uninstalled"), "{purged_text}");
+    assert!(
+        purged_text.contains("Flash is still installed."),
+        "{purged_text}"
+    );
     for name in [
         "bin",
         "run-bin",
@@ -356,7 +380,7 @@ fn uninstall_purge_removes_the_home_when_nothing_else_is_in_it() {
     let f = Fixture::new();
     f.setup_no_service();
     f.enroll();
-    assert_success(&f.flash(&["uninstall", "--purge", "--yes"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]));
     assert!(!f.flash_home.exists());
 }
 
@@ -369,7 +393,7 @@ fn uninstall_refuses_a_foreign_wrapper_and_changes_nothing() {
     fs::remove_file(f.flash_home.join("bin/git")).expect("remove wrapper");
     symlink(&other, f.flash_home.join("bin/git")).expect("foreign wrapper");
 
-    let out = f.flash(&["uninstall"]);
+    let out = f.flash_tty("y\n", &["uninstall"]);
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("not the Flash binary"), "{err}");
@@ -396,7 +420,7 @@ fn uninstall_refuses_a_malformed_shell_block_before_removing_anything() {
     let content = fs::read_to_string(&bashrc).expect("read bashrc");
     fs::write(&bashrc, format!("{content}# >>> flash >>>\n")).expect("break block");
 
-    let out = f.flash(&["uninstall"]);
+    let out = f.flash_tty("y\n", &["uninstall"]);
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("malformed"), "{err}");
@@ -411,9 +435,9 @@ fn uninstall_uses_the_registered_home_and_ignores_flash_home() {
     f.setup_no_service();
     let fake = f.temp.path().join("fake-home");
     fs::create_dir_all(&fake).expect("create fake");
-    let mut command = f.command(Path::new(env!("CARGO_BIN_EXE_flash")), &["uninstall"], None);
-    command.env("FLASH_HOME", &fake);
-    let out = command.output().expect("run flash");
+    let out = f.flash_tty_with_command("y\n", &["uninstall"], None, |command| {
+        command.env("FLASH_HOME", &fake);
+    });
     assert_success(&out);
     assert!(!f.flash_home.join("bin/git").exists());
     assert!(!f.trust_dir.join("HOME").exists());
@@ -434,9 +458,10 @@ fn uninstall_clears_registration_when_home_is_the_trust_directory() {
         trust::registered_home(Some(&f.flash_home)).expect("registered"),
         Some(f.flash_home.clone())
     );
-    let mut un = f.command(Path::new(env!("CARGO_BIN_EXE_flash")), &["uninstall"], None);
-    un.env("FLASH_TRUST_DIR", &f.flash_home);
-    assert_success(&un.output().expect("run uninstall"));
+    let un = f.flash_tty_with_command("y\n", &["uninstall"], None, |command| {
+        command.env("FLASH_TRUST_DIR", &f.flash_home);
+    });
+    assert_success(&un);
     assert!(
         trust::registered_home(Some(&f.flash_home))
             .expect("read")
@@ -457,9 +482,9 @@ fn uninstall_system_home_removes_only_a_matching_pin() {
             .trim(),
         f.flash_home.display().to_string()
     );
-    assert_success(&f.flash(&["uninstall"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall"]));
     assert!(f.system_trust_dir.join("HOME").is_file());
-    assert_success(&f.flash(&["uninstall", "--system-home"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall", "--system-home"]));
     assert!(!f.system_trust_dir.join("HOME").exists());
 }
 
@@ -486,20 +511,17 @@ fn a_system_registration_requires_the_system_home_flag() {
     );
     setup.env("FLASH_TRUST_DIR", &f.system_trust_dir);
     assert_success(&setup.output().expect("run setup"));
-    let mut refused = f.command(Path::new(env!("CARGO_BIN_EXE_flash")), &["uninstall"], None);
-    refused.env("FLASH_TRUST_DIR", &f.system_trust_dir);
-    let out = refused.output().expect("run uninstall");
+    let out = f.flash_tty_with_command("y\n", &["uninstall"], None, |command| {
+        command.env("FLASH_TRUST_DIR", &f.system_trust_dir);
+    });
     assert!(!out.status.success());
     assert!(stderr(&out).contains("--system-home"), "{}", stderr(&out));
     assert!(f.system_trust_dir.join("HOME").is_file());
     assert!(f.flash_home.join("bin/git").exists());
-    let mut ok = f.command(
-        Path::new(env!("CARGO_BIN_EXE_flash")),
-        &["uninstall", "--system-home"],
-        None,
-    );
-    ok.env("FLASH_TRUST_DIR", &f.system_trust_dir);
-    assert_success(&ok.output().expect("run uninstall"));
+    let ok = f.flash_tty_with_command("y\n", &["uninstall", "--system-home"], None, |command| {
+        command.env("FLASH_TRUST_DIR", &f.system_trust_dir);
+    });
+    assert_success(&ok);
     assert!(!f.system_trust_dir.join("HOME").exists());
     assert!(!f.flash_home.join("bin/git").exists());
 }
@@ -555,13 +577,13 @@ fn uninstall_purge_refuses_while_a_daemon_holds_the_lock() {
         .open(&lock_path)
         .expect("open lock");
     file.try_lock().expect("hold daemon lock");
-    let out = f.flash(&["uninstall", "--purge", "--yes"]);
+    let out = f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("still running"), "{}", stderr(&out));
     assert!(f.flash_home.join("bin/git").exists());
     assert!(f.flash_home.join("projects").is_dir());
     drop(file);
-    assert_success(&f.flash(&["uninstall", "--purge", "--yes"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]));
     assert!(!f.flash_home.exists());
 }
 
@@ -582,7 +604,7 @@ fn uninstall_stops_and_removes_the_systemd_user_service() {
     assert_success(&setup);
     let unit = f.user_home.join(".config/systemd/user/flash.service");
     assert!(unit.is_file());
-    let uninstall = f.flash_with_path(&["uninstall"], Some(&bin));
+    let uninstall = f.flash_tty_with_command("y\n", &["uninstall"], Some(&bin), |_| {});
     assert_success(&uninstall);
     assert!(!unit.exists());
     let calls = fs::read_to_string(&log).expect("read log");
@@ -611,7 +633,7 @@ fn uninstall_unloads_and_removes_the_launchd_agent() {
         .join("Library/LaunchAgents/com.flash.watcher.plist");
     fs::create_dir_all(plist.parent().expect("parent")).expect("create dir");
     fs::write(&plist, b"<plist/>").expect("write plist");
-    let uninstall = f.flash_with_path(&["uninstall"], Some(&bin));
+    let uninstall = f.flash_tty_with_command("y\n", &["uninstall"], Some(&bin), |_| {});
     assert_success(&uninstall);
     assert!(!plist.exists());
     let calls = fs::read_to_string(&log).expect("read log");
@@ -632,7 +654,7 @@ fn uninstall_purge_keeps_unrelated_files_inside_flash_directories() {
     let foreign_record = f.flash_home.join("enrolled/not-a-record.txt");
     fs::write(&foreign_record, b"record").expect("write foreign record");
 
-    assert_success(&f.flash(&["uninstall", "--purge", "--yes"]));
+    assert_success(&f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]));
 
     assert!(!vault.exists(), "Flash vault must be removed");
     assert!(foreign_bin.is_file(), "unrelated bin file must remain");
@@ -644,21 +666,31 @@ fn uninstall_purge_keeps_unrelated_files_inside_flash_directories() {
 #[test]
 fn uninstall_when_not_set_up_is_a_noop() {
     let f = Fixture::new();
-    let out = f.flash(&["uninstall"]);
+    let out = f.flash_tty("y\n", &["uninstall"]);
     assert_success(&out);
-    assert!(
-        format!("{}{}", stdout(&out), stderr(&out)).contains("nothing to remove"),
-        "{}",
-        stdout(&out)
-    );
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("nothing to remove"), "{text}");
+    assert!(text.contains("Flash is still installed."), "{text}");
+    assert!(!text.contains("uninstalled"), "{text}");
 }
 
 #[test]
-fn uninstall_purge_without_data_does_not_prompt() {
+fn uninstall_purge_without_data_still_requires_a_terminal() {
     let f = Fixture::new();
     f.setup_no_service();
-    let out = f.flash_tty("none", &["uninstall", "--purge"]);
+    let refused = f.flash_tty("none", &["uninstall", "--purge"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("needs a person at a terminal"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(f.flash_home.join("bin/git").exists());
+    let out = f.flash_tty("y\n", &["uninstall", "--purge"]);
     assert_success(&out);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!text.contains("uninstalled"), "{text}");
+    assert!(text.contains("Flash is still installed."), "{text}");
     assert!(!f.flash_home.join("bin/git").exists());
     assert!(!f.trust_dir.join("HOME").exists());
 }
@@ -670,14 +702,74 @@ fn uninstall_system_home_finds_the_pinned_home_without_a_user_registration() {
     assert_success(&setup);
     let other_trust = f.temp.path().join("root-trust");
     fs::create_dir_all(&other_trust).expect("create other trust");
-    let mut un = f.command(
-        Path::new(env!("CARGO_BIN_EXE_flash")),
-        &["uninstall", "--system-home"],
-        None,
-    );
-    un.env_remove("FLASH_HOME")
-        .env("FLASH_TRUST_DIR", &other_trust);
-    assert_success(&un.output().expect("run uninstall"));
+    let un = f.flash_tty_with_command("y\n", &["uninstall", "--system-home"], None, |command| {
+        command
+            .env_remove("FLASH_HOME")
+            .env("FLASH_TRUST_DIR", &other_trust);
+    });
+    assert_success(&un);
     assert!(!f.system_trust_dir.join("HOME").exists());
     assert!(!f.flash_home.join("bin/git").exists());
+}
+
+#[test]
+fn uninstall_requires_a_person_at_a_terminal_and_can_be_cancelled() {
+    let f = Fixture::new();
+    f.setup_no_service();
+    f.enroll();
+
+    let refused = f.flash_tty("none", &["uninstall"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("needs a person at a terminal"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(f.flash_home.join("bin/git").exists());
+    assert!(f.trust_dir.join("HOME").exists());
+
+    let cancelled = f.flash_tty("n\n", &["uninstall"]);
+    assert_success(&cancelled);
+    let cancelled_text = format!("{}{}", stdout(&cancelled), stderr(&cancelled));
+    assert!(cancelled_text.contains("cancelled"), "{cancelled_text}");
+    assert!(f.flash_home.join("bin/git").exists());
+    assert!(f.trust_dir.join("HOME").exists());
+
+    let done = f.flash_tty("y\n", &["uninstall"]);
+    assert_success(&done);
+    let done_text = format!("{}{}", stdout(&done), stderr(&done));
+    assert!(!done_text.contains("uninstalled"), "{done_text}");
+    assert!(
+        done_text.contains("Flash is still installed."),
+        "{done_text}"
+    );
+    assert!(!f.flash_home.join("bin/git").exists());
+    assert!(!f.trust_dir.join("HOME").exists());
+}
+
+#[test]
+fn uninstall_purge_yes_still_requires_a_terminal() {
+    let f = Fixture::new();
+    f.setup_no_service();
+    f.enroll();
+
+    let refused = f.flash_tty("none", &["uninstall", "--purge", "--yes"]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("needs a person at a terminal"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(f.flash_home.join("projects").is_dir());
+    assert!(f.trust_dir.join("HOME").exists());
+
+    let done = f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]);
+    assert_success(&done);
+    let done_text = format!("{}{}", stdout(&done), stderr(&done));
+    assert!(!done_text.contains("uninstalled"), "{done_text}");
+    assert!(
+        done_text.contains("Flash is still installed."),
+        "{done_text}"
+    );
+    assert!(!f.flash_home.exists());
 }

@@ -20,6 +20,16 @@ pub fn ask(prompt: &str) -> Result<bool> {
     ask_terminal(prompt)
 }
 
+/// Refuse unless a controlling terminal is available, without prompting.
+/// Used by flags that skip a prompt but still require a person at a terminal.
+pub fn require_terminal() -> Result<()> {
+    if terminal_available() {
+        Ok(())
+    } else {
+        bail!("{NEEDS_PERSON} (no terminal)")
+    }
+}
+
 /// Whether `ask` could reach a person right now: a controlling terminal exists.
 /// The BLOCKED hint uses this so it never offers `flash allow-once` to a caller
 /// that `allow-once` would refuse.

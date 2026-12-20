@@ -3,14 +3,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::output::{Tone, Ui};
-use crate::uninstall::{self, UninstallPaths, UninstallReport};
+use crate::uninstall::{self, BinaryOutcome, UninstallPaths, UninstallReport};
 use crate::{confirm, project, setup, trust};
 
-pub fn run(system: bool, system_home: bool, purge: bool, yes: bool) -> u8 {
+/// Printed when the integration is removed but the program itself is still
+/// installed. The exact wording is part of the command's contract.
+const STILL_INSTALLED: &str = "Flash is still installed. Run `flash uninstall --binary` or `cargo uninstall flash-cli` to remove the program.";
+
+pub fn run(system: bool, system_home: bool, purge: bool, yes: bool, binary: bool) -> u8 {
     let result = if system {
         run_system_uninstall()
     } else {
-        run_uninstall(system_home, purge, yes)
+        run_uninstall(system_home, purge, yes, binary)
     };
     match result {
         Ok(()) => 0,
@@ -45,7 +49,7 @@ fn run_system_uninstall() -> Result<()> {
     Ok(())
 }
 
-fn run_uninstall(system_home: bool, purge: bool, yes: bool) -> Result<()> {
+fn run_uninstall(system_home: bool, purge: bool, yes: bool, binary: bool) -> Result<()> {
     let mut ui = Ui::detect();
     let trust_dir = trust::trust_dir()?;
     let system_registration = trust::is_system_trust_directory(trust_dir.as_deref());
@@ -64,20 +68,81 @@ fn run_uninstall(system_home: bool, purge: bool, yes: bool) -> Result<()> {
         shell_files: setup::shell_files_for(&user_home),
         current_exe: std::env::current_exe().context("find current executable")?,
     };
-    uninstall::preflight(&paths, trust_dir.as_deref(), system_home)?;
-    if purge && uninstall::purge_has_data(&home) && !yes {
-        let prompt = format!(
-            "Delete all Flash snapshots and history in {}? This cannot be undone. [y/N] ",
-            home.display()
-        );
-        if !confirm::ask(&prompt)? {
-            let _ = ui.styled_line(Tone::Muted, format_args!("flash: uninstall cancelled"))?;
-            return Ok(());
-        }
+    if !confirm_uninstall(&mut ui, &home, purge, yes)? {
+        return Ok(());
     }
-    let report = uninstall::apply(&paths, trust_dir.as_deref(), system_home, purge)?;
+    ui.step("Checking what to remove", || {
+        uninstall::preflight(&paths, trust_dir.as_deref(), system_home)
+    })?;
+    let mut progress = UiProgress(&mut ui);
+    let report = uninstall::apply(
+        &paths,
+        trust_dir.as_deref(),
+        system_home,
+        purge,
+        &mut progress,
+    )?;
     print_report(&mut ui, &report, &home, purge)?;
+    let binary_removed = if binary {
+        let target = binary_path()?;
+        let outcome = ui.long_step("Removing Flash binary", || {
+            uninstall::remove_binary(&target)
+        })?;
+        print_binary_outcome(&mut ui, &outcome)?;
+        true
+    } else {
+        false
+    };
+    print_final(&mut ui, &report, &home, purge, binary_removed)?;
     Ok(())
+}
+
+fn confirm_uninstall(ui: &mut Ui, home: &Path, purge: bool, yes: bool) -> Result<bool> {
+    if purge && yes {
+        confirm::require_terminal().context("`flash uninstall --purge --yes`")?;
+        return Ok(true);
+    }
+    let (prompt, context) = if purge {
+        (
+            format!(
+                "Remove Flash's integration and delete all Flash snapshots and history in {}? This cannot be undone. [y/N] ",
+                home.display()
+            ),
+            "`flash uninstall --purge`",
+        )
+    } else {
+        (
+            "Remove Flash's integration (service, Git wrapper, shell hooks, run shims and home registration)? Snapshots stay. [y/N] "
+                .to_string(),
+            "`flash uninstall`",
+        )
+    };
+    if confirm::ask(&prompt).context(context)? {
+        Ok(true)
+    } else {
+        let _ = ui.styled_line(Tone::Muted, format_args!("flash: uninstall cancelled"))?;
+        Ok(false)
+    }
+}
+
+fn binary_path() -> Result<PathBuf> {
+    #[cfg(feature = "test-seams")]
+    if let Some(path) = std::env::var_os("FLASH_TEST_EXE").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::current_exe().context("find current executable")
+}
+
+struct UiProgress<'a>(&'a mut Ui);
+
+impl uninstall::Progress for UiProgress<'_> {
+    fn step<T>(&mut self, label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.step(label, action)
+    }
+
+    fn long_step<T>(&mut self, label: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.0.long_step(label, action)
+    }
 }
 
 fn resolve_home(trust_dir: Option<&Path>, system_home: bool, ui: &mut Ui) -> Result<PathBuf> {
@@ -173,6 +238,47 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
             Tone::Muted,
             format_args!("flash: open a new shell to stop using the Flash wrapper in this session"),
         )?;
+    }
+    Ok(())
+}
+
+fn print_binary_outcome(ui: &mut Ui, outcome: &BinaryOutcome) -> Result<()> {
+    match outcome {
+        BinaryOutcome::Cargo { path, .. } => {
+            let _ = ui.styled_line(
+                Tone::Ok,
+                format_args!(
+                    "flash: removed Flash binary {} (via cargo uninstall flash-cli)",
+                    path.display()
+                ),
+            )?;
+        }
+        BinaryOutcome::Deleted(path) => {
+            let _ = ui.styled_line(
+                Tone::Ok,
+                format_args!("flash: removed Flash binary {}", path.display()),
+            )?;
+        }
+        BinaryOutcome::AlreadyGone(path) => {
+            let _ = ui.styled_line(
+                Tone::Muted,
+                format_args!("flash: Flash binary {} was already gone", path.display()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn print_final(
+    ui: &mut Ui,
+    report: &UninstallReport,
+    home: &Path,
+    purge: bool,
+    binary_removed: bool,
+) -> Result<()> {
+    if !binary_removed {
+        let _ = ui.styled_line(Tone::Warn, format_args!("{STILL_INSTALLED}"))?;
+        return Ok(());
     }
     let message = if purge && !report.purged.is_empty() {
         format!("flash: uninstalled and purged data from {}", home.display())

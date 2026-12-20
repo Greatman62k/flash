@@ -111,7 +111,7 @@ fn uninstall_command_exposes_flags_and_rejects_system_with_purge() {
         .expect("run flash uninstall --help");
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
-    for flag in ["--system", "--system-home", "--purge", "--yes"] {
+    for flag in ["--system", "--system-home", "--purge", "--yes", "--binary"] {
         assert!(stdout.contains(flag), "{stdout}");
     }
     let invalid = flash()
@@ -124,4 +124,9 @@ fn uninstall_command_exposes_flags_and_rejects_system_with_purge() {
         .output()
         .expect("run invalid flash uninstall");
     assert_eq!(yes_without_purge.status.code(), Some(2));
+    let system_with_binary = flash()
+        .args(["uninstall", "--system", "--binary"])
+        .output()
+        .expect("run invalid flash uninstall");
+    assert_eq!(system_with_binary.status.code(), Some(2));
 }

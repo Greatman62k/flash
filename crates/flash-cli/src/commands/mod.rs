@@ -143,7 +143,7 @@ pub enum Command {
     /// Stop protection and remove the wrapper, shell hooks, run shims, home registration and service.
     Uninstall {
         /// Remove only the system-wide /usr/local/bin/git wrapper (run with sudo).
-        #[arg(long, conflicts_with_all = ["system_home", "purge"])]
+        #[arg(long, conflicts_with_all = ["system_home", "purge", "binary"])]
         system: bool,
         /// Also remove the system Flash home pin in /etc/flash/HOME (run with sudo).
         #[arg(long, conflicts_with = "system")]
@@ -151,9 +151,12 @@ pub enum Command {
         /// Also delete all Flash snapshots and history from the Flash home.
         #[arg(long, conflicts_with = "system")]
         purge: bool,
-        /// Confirm --purge without prompting.
+        /// Confirm --purge without prompting (still requires a terminal).
         #[arg(long, requires = "purge")]
         yes: bool,
+        /// Also remove the Flash executable (uses `cargo uninstall flash-cli` when cargo installed it).
+        #[arg(long)]
+        binary: bool,
     },
 }
 
@@ -210,6 +213,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
             system_home,
             purge,
             yes,
-        } => uninstall::run(system, system_home, purge, yes),
+            binary,
+        } => uninstall::run(system, system_home, purge, yes, binary),
     }
 }

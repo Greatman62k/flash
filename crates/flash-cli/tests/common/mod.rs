@@ -151,6 +151,18 @@ impl Machine {
     }
 
     pub fn flash_in(&self, dir: &Path, answer: &str, args: &[&str]) -> Output {
+        self.flash_in_with(dir, answer, args, |_| {})
+    }
+
+    /// Like [`Machine::flash_in`], with a chance to add environment variables
+    /// (for example `FLASH_TEST_EXE` or a fake `PATH`).
+    pub fn flash_in_with(
+        &self,
+        dir: &Path,
+        answer: &str,
+        args: &[&str],
+        configure: impl FnOnce(&mut Command),
+    ) -> Output {
         let tty = if answer == "none" {
             PathBuf::from("none")
         } else {
@@ -158,16 +170,17 @@ impl Machine {
             fs::write(&path, answer).expect("write answer");
             path
         };
-        Command::new(env!("CARGO_BIN_EXE_flash"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flash"));
+        command
             .current_dir(dir)
             .env_clear()
             .env("HOME", self.temp.path())
             .env("PATH", "/usr/bin:/bin")
             .env("FLASH_TRUST_DIR", &self.home)
             .env("FLASH_TEST_TTY", tty)
-            .args(args)
-            .output()
-            .expect("run flash")
+            .args(args);
+        configure(&mut command);
+        command.output().expect("run flash")
     }
 
     /// Snapshots in the vault, newest first.

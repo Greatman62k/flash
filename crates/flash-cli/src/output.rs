@@ -155,7 +155,14 @@ impl Ui {
         let force_plain = std::env::var_os("FLASH_UI").is_some_and(|value| value == "plain")
             || std::env::var_os("TERM").is_some_and(|value| value == "dumb")
             || std::env::var_os("CI").is_some();
-        let tty = !force_plain && io::stdout().is_terminal();
+        // Tests exercise the interactive rows without a PTY through this
+        // test-seams-only switch.
+        #[cfg(feature = "test-seams")]
+        let force_tty =
+            std::env::var_os("FLASH_TEST_UI_TTY").is_some_and(|value| !value.is_empty());
+        #[cfg(not(feature = "test-seams"))]
+        let force_tty = false;
+        let tty = force_tty || (!force_plain && io::stdout().is_terminal());
         let color = tty && std::env::var_os("NO_COLOR").is_none();
         Self {
             tty,
