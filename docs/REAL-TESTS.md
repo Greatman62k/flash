@@ -3,8 +3,12 @@
 Date: 2026-12-20 (latest full VM rerun; original run 2026-12-17)
 
 > Latest full VM rerun on commit `5734cc0` (CI run `50630869659` green on `ubuntu-latest`,
-> `rust-1.91`, `macos-latest` and `macos-15-intel`). The original 2026-12-17 run on `27725e27` is
-> kept below under "Original run (2026-12-17, commit 27725e27)".
+> `rust-1.91`, `macos-latest` and `macos-15-intel`). After the rerun, a VM check of the new `flash
+> status` bypass warning found and fixed a label-matching bug in commit `34bd8c2` (CI run
+> `50643086530` green on the same four jobs); the bypass check was rerun in the VM on `34bd8c2` and
+> now warns. The other scenarios were not rerun on `34bd8c2`; their code paths are unchanged. The
+> original 2026-12-17 run on `27725e27` is kept below under "Original run (2026-12-17, commit
+> 27725e27)".
 
 ## Rerun on 2026-12-20 (commit 5734cc0)
 
@@ -151,6 +155,13 @@ measured 11.1-17.0 ms with the daemon active and 12.4-13.0 ms with the daemon st
    instead of the `baseline`; the baseline restore matched SHA-256. Not a product failure; the script
    assumption is recorded.
 5. **Start-at-boot before login** remains unverified (`Linger=no`).
+6. **Status bypass warning label bug (found in the VM check after the full rerun, fixed in
+   `34bd8c2`)**: real Guard labels start with `git ` (`guard: git reset --hard`); the matcher treated
+   the leading `git` as an alias, so an unrelated guarded `git config` hid the warning. Failing test
+   `tests/status_bypass.rs::an_unrelated_guarded_config_does_not_hide_an_unguarded_reset` was added
+   first; after the fix, `flash status` in the VM on `34bd8c2` printed `warning: Git history shows
+   \`reset\` ...` after `flash: protected`, and `warnings` in `--json` contained it. CI run
+   `50643086530` passed all four jobs.
 
 ## Original run (2026-12-17, commit 27725e27)
 

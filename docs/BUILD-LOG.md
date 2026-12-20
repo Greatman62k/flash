@@ -169,3 +169,7 @@ Failures/findings: ext4 wrapper overhead missed the target; the watcher loses in
 ## 2026-12-20 — Fix status bypass label matching
 
 The VM check of the new `flash status` bypass warning on `5734cc0` found that real Guard labels are `guard: git <command>` (`command_text` prepends `git`). The matcher treated `git` as an alias, so an unrelated guarded `git config` covered an unguarded reset and the warning was silent. Test first: `tests/status_bypass.rs::an_unrelated_guarded_config_does_not_hide_an_unguarded_reset` failed on `5734cc0` and passes with the fix; unit tests now use the real `git`-prefixed labels. `guard_subcommand` skips a leading `git` before global options. `make check` passes locally; CI and the VM recheck are recorded in the next entry.
+
+## 2026-12-20 — Verify status bypass fix on 34bd8c2
+
+CI run `50643086530` for `34bd8c2` passed `ubuntu-latest`, `rust-1.91`, `macos-latest` and `macos-15-intel`. Reinstalled `flash-cli` from GitHub main `34bd8c2` in the VM (2m06s) and ran `flash status` in the `bypass-check` repo with an unguarded `/usr/bin/git reset --hard HEAD~1` and earlier guarded `git config` snapshots: text output printed `warning: Git history shows \`reset\` ...` after `flash: protected`, and `--json` `warnings` contained the same text. The other REAL-TESTS scenarios were not rerun on `34bd8c2`; the fix changes only the status bypass label matcher. Not verified: macOS interactive terminal.
