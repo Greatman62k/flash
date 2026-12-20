@@ -137,7 +137,13 @@ pub fn apply(
 fn remove_installed_files(paths: &UninstallPaths, report: &mut UninstallReport) -> Result<()> {
     remove_wrappers(paths, report)?;
     let home = &paths.flash_home;
-    for name in ["env.sh", "real-git", "real-git.verified", "SERVICE_SKIPPED"] {
+    for name in [
+        "env.sh",
+        "real-git",
+        "real-git.verified",
+        "SERVICE_SKIPPED",
+        "SYSTEM_WRAPPER",
+    ] {
         let path = home.join(name);
         if remove_file_if_exists(&path)? {
             report.wrappers.push(path);

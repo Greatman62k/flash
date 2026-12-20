@@ -10,6 +10,7 @@ pub mod allow_once;
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
+pub mod limit;
 pub mod log;
 pub mod off;
 pub mod on;
@@ -133,6 +134,16 @@ pub enum Command {
         json: bool,
     },
 
+    /// Show, set or remove this project's vault size limit (`flash limit 20GiB`).
+    Limit {
+        /// Largest vault size: a whole number of bytes, or a number with KiB, MiB, GiB or TiB.
+        #[arg(value_name = "SIZE", conflicts_with = "remove")]
+        size: Option<String>,
+        /// Remove the limit.
+        #[arg(long)]
+        remove: bool,
+    },
+
     /// Run the background watcher daemon (normally started by the service).
     Daemon,
 
@@ -207,6 +218,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Undo { yes, json, force } => undo::run(yes, json, force),
         Command::Status { json } => status::run(json),
         Command::Doctor { json } => doctor::run(json),
+        Command::Limit { size, remove } => limit::run(size.as_deref(), remove),
         Command::Daemon => daemon::run(),
         Command::AllowOnce => allow_once::run(),
         Command::AgentInstructions => agent_instructions::run(),

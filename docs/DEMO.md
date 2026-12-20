@@ -176,4 +176,4 @@ filesystem timeline is not watched.
 
 ## Measured timings
 
-See [`BENCH.md`](BENCH.md). The tmpfs wrapper, idle, and change-saved targets were met; the 50k-file checkpoint target was missed by 2.5 ms (borderline), and the ext4 VM wrapper target was met on the later rerun (7.1 ms).
+See [`BENCH.md`](BENCH.md). The tmpfs wrapper, idle, and change-saved targets were met; the 50k-file checkpoint target was missed by 2.5 ms (borderline). The ext4 VM wrapper target was met on the 2026-12-17 rerun (7.1 ms) and missed on the 2026-12-20 rerun (14.4 ms median, repeats 11.1-17.0 ms); see `docs/REAL-TESTS.md`.

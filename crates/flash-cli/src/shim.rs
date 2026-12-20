@@ -8,6 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
+use crate::events;
 use crate::guard::hint;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
@@ -109,6 +110,17 @@ fn checkpoint_for_home(
             continue;
         }
         if project::is_disabled(&project.vault_root) {
+            // Recorded first, and required: see the Git guard for why.
+            let detail = format!("{tool} {}", arguments_text(args));
+            events::record(home, events::UNPROTECTED_RUN, Some(&workspace), &detail).with_context(
+                || {
+                    format!(
+                        "protection is OFF for {} and {tool} could not be recorded in {}; {tool} was not run",
+                        workspace.display(),
+                        events::FILE
+                    )
+                },
+            )?;
             eprintln!(
                 "flash: protection is OFF for {}; {tool} runs with no checkpoint (the user can turn it back on with `flash on`)",
                 workspace.display()

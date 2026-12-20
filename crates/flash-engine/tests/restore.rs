@@ -988,3 +988,53 @@ fn a_preview_does_not_hash_blobs_and_says_so() {
     assert_eq!(preview.changes.len(), 1);
     assert!(restore_in_place(&vault, first, &workspace, false).is_err());
 }
+
+#[test]
+fn in_place_restore_cleans_stale_restore_temp_files() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("dir")).expect("create dir");
+    fs::write(workspace.join("file.txt"), b"good").expect("write file");
+    fs::write(workspace.join("dir/other.txt"), b"other").expect("write other");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot_id =
+        checkpoint(&vault, &workspace, SnapshotKind::Manual, None).expect("checkpoint");
+
+    let stale_root = workspace.join(".flash-restore-999999-123456789-0");
+    let stale_dir = workspace.join("dir/.flash-restore-999999-123456789-1");
+    let keep = workspace.join(".flash-restore-not-a-temp");
+    fs::write(&stale_root, b"partial").expect("write stale root temp");
+    fs::write(&stale_dir, b"partial").expect("write stale dir temp");
+    fs::write(&keep, b"user file").expect("write user file");
+
+    restore_in_place(&vault, snapshot_id, &workspace, false).expect("restore in place");
+
+    assert!(!stale_root.exists(), "stale root temp was not removed");
+    assert!(
+        !stale_dir.exists(),
+        "stale subdirectory temp was not removed"
+    );
+    assert!(keep.exists(), "a non-matching user file must be kept");
+    assert_eq!(fs::read(workspace.join("file.txt")).expect("read"), b"good");
+}
+
+#[test]
+fn restore_to_new_dir_cleans_stale_restore_temp_files_before_emptiness_check() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("file.txt"), b"good").expect("write file");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let snapshot_id =
+        checkpoint(&vault, &workspace, SnapshotKind::Manual, None).expect("checkpoint");
+
+    let target = temp.path().join("restored");
+    fs::create_dir_all(&target).expect("create target");
+    let stale = target.join(".flash-restore-999999-123456789-0");
+    fs::write(&stale, b"partial").expect("write stale temp");
+
+    restore_to_new_dir(&vault, snapshot_id, &target).expect("restore to new dir");
+
+    assert!(!stale.exists(), "stale temp in the target was not removed");
+    assert_eq!(fs::read(target.join("file.txt")).expect("read"), b"good");
+}

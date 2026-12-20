@@ -50,6 +50,10 @@ with stdin null, stderr discarded and a 2 second timeout:
 - `sh -c`
 - `zsh -c`
 - `zsh -lc`
+- `bash -c` as sshd runs a remote command: the same command with `SSH_CLIENT` and
+  `SSH_CONNECTION` set. Bash then reads `~/.bashrc` and ignores `BASH_ENV` (when it
+  was built with that behaviour, as Debian and Ubuntu builds are; otherwise this probe
+  behaves like plain `bash -c`).
 - current environment: is `BASH_ENV` set and pointing at this `env.sh`?
 
 Missing shells are reported as skipped, not failed. The resolved `git` path is
@@ -190,7 +194,7 @@ Implemented and tested on Linux:
   repeated sourcing with the wrapper first does not stack `PATH` and real Git
   does not win after a reorder. `.zprofile` is installed for zsh login shells.
 - `flash doctor` runs separate fresh-environment probes for `bash -c`,
-  `bash -lc`, `bash -ic`, `sh -c`, `zsh -c` and `zsh -lc`, reports missing
+  `bash -lc`, `bash -ic`, `sh -c`, `zsh -c`, `zsh -lc` and an sshd-style `bash -c`, reports missing
   shells as skipped, warns when `BASH_ENV` is not set in the current
   environment, and fails when a fresh mode resolves to real Git.
 - `flash run -- <command>` launches with `PATH` (run shims then wrapper),
@@ -219,7 +223,8 @@ Not verified here:
 - macOS `zsh -lc` / `bash -ic` probe behaviour outside CI, and interactive
   appearance on macOS terminals.
 - The ext4 VM 10k first-snapshot timing (143.5 s on the old build) was not
-  rerun in QEMU; the host ext4 A/B above is the only new measurement.
+  rerun in QEMU at the time of this plan; a later 2026-12-20 VM rerun measured
+  11.49 s (see `docs/REAL-TESTS.md`).
 - Agent pre-command hooks were not implemented; `flash run` plus the optional
   system wrapper is the supported interception point.
 - `rm`/`mv` shims do not cover absolute paths, non-shell APIs, or commands run

@@ -165,6 +165,50 @@ fn timeline_skips_excluded_directories_but_keeps_tracked_files() {
     assert!(!restored.join(".git").exists());
 }
 
+/// The skip list matches a directory by name at any depth, so a nested
+/// `build/` or `dist/` is skipped like a top-level one. Only untracked files
+/// inside are missed; tracked ones are kept, and a plain file that happens to
+/// be called `build` is not a directory and is kept.
+#[test]
+fn timeline_skips_nested_build_directories_but_keeps_tracked_files_and_plain_files() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    let app = workspace.join("packages/app");
+    for dir in ["src", "build/gen", "dist", "target/debug"] {
+        fs::create_dir_all(app.join(dir)).expect("create nested directory");
+    }
+    fs::create_dir_all(workspace.join("tools")).expect("create tools");
+    fs::write(app.join("src/main.rs"), b"main").expect("write main");
+    fs::write(app.join("build/keep.rs"), b"tracked").expect("write tracked");
+    fs::write(app.join("build/gen/new.rs"), b"untracked").expect("write untracked");
+    fs::write(app.join("dist/out.js"), b"untracked").expect("write dist");
+    fs::write(app.join("target/debug/out"), b"untracked").expect("write target");
+    fs::write(workspace.join("tools/build"), b"#!/bin/sh\n").expect("write build script");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let config = WatchConfig {
+        tracked_files: vec![std::path::PathBuf::from("packages/app/build/keep.rs")],
+        ..fast_config()
+    };
+
+    let watcher = WatcherHandle::start(&vault, &workspace, config).expect("start watcher");
+    let entries = wait_for_snapshots(&vault, 1);
+    watcher.stop();
+    let latest = entries.first().expect("latest snapshot").id;
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, latest, &restored).expect("restore latest snapshot");
+
+    let app = restored.join("packages/app");
+    assert!(app.join("src/main.rs").is_file());
+    assert!(app.join("build/keep.rs").is_file(), "tracked file kept");
+    assert!(!app.join("build/gen/new.rs").exists(), "untracked, nested");
+    assert!(!app.join("dist").exists());
+    assert!(!app.join("target").exists());
+    assert!(
+        restored.join("tools/build").is_file(),
+        "a file is not a dir"
+    );
+}
+
 #[test]
 fn guard_checkpoint_still_includes_timeline_excluded_directories() {
     use flash_engine::SnapshotKind;

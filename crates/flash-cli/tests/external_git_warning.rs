@@ -392,6 +392,25 @@ fn status_in_an_ordinary_repository_still_says_protected() {
     assert_eq!(json["reason"], serde_json::Value::Null, "{json}");
 }
 
+/// Exit 4 says "guarded commands still checkpoint". In a checkout where the
+/// guard is blocked that would be false, so `flash on` keeps the generic 1 even
+/// with the wrapper installed.
+#[test]
+fn on_without_a_daemon_in_a_blocked_checkout_exits_1_even_with_the_wrapper_installed() {
+    let m = machine();
+    std::fs::create_dir_all(m.home.join("bin")).expect("bin dir");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_flash"), m.home.join("bin/git"))
+        .expect("install wrapper");
+    let wt = linked_worktree(&m);
+    let on = m.flash_in(&wt, "none", &["on"]);
+    assert_eq!(on.status.code(), Some(1), "{}", stdout(&on));
+    assert!(
+        stdout(&on).contains("watcher not active"),
+        "{}",
+        stdout(&on)
+    );
+}
+
 #[test]
 fn a_dead_watcher_in_a_blocked_checkout_does_not_claim_the_timeline() {
     let m = machine();

@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use flash_engine::watch::WatcherStatus;
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
+use super::status_headline::Headline;
 use crate::output::{Tone, Ui};
-use crate::{confirm, enrolled, events, external_git, project, trust};
+use crate::{confirm, enrolled, events, external_git, project, setup, trust};
 
 /// Label of the Baseline snapshot saved when protection comes back on after
 /// `flash off`. `flash undo` reads it as the end of an unprotected period.
@@ -18,10 +19,22 @@ const MAX_READY_WAIT_MS: u64 = 300_000;
 const DAEMON_FRESH_MS: u64 = 2_000;
 const WATCHER_FRESH_MS: u64 = 2_000;
 
+/// How `flash on` ended, which decides its exit status.
+enum Outcome {
+    /// Protection is on and the watcher has reconciled.
+    Ready,
+    /// The baseline is saved and guarded commands checkpoint, but no daemon is
+    /// running to watch the files. Same state, same status as `flash status`.
+    GuardOnly,
+    /// Anything else short of ready. The baseline may or may not be saved.
+    NotReady,
+}
+
 pub fn run() -> u8 {
     match run_on() {
-        Ok(true) => 0,
-        Ok(false) => 1,
+        Ok(Outcome::Ready) => 0,
+        Ok(Outcome::GuardOnly) => Headline::GuardOnly.exit_code(),
+        Ok(Outcome::NotReady) => 1,
         Err(error) => {
             eprintln!("flash: {error}");
             1
@@ -29,13 +42,13 @@ pub fn run() -> u8 {
     }
 }
 
-fn run_on() -> Result<bool> {
+fn run_on() -> Result<Outcome> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     if !ensure_setup(&mut ui, &home)? {
-        return Ok(false);
+        return Ok(Outcome::NotReady);
     }
     let started = start_protection(&mut ui, &home, &workspace)?;
     // Linked worktrees, submodules and separate Git directories get a vault, but
@@ -86,7 +99,20 @@ fn ensure_setup(ui: &mut Ui, home: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> {
+/// What a missing daemon means here. Guard-only needs the guard to be usable:
+/// the wrapper installed and this checkout not one where it is blocked, the
+/// same two conditions `flash status` applies.
+fn outcome_without_daemon(home: &Path, workspace: &Path) -> Outcome {
+    if setup::guard_wrapper_is_installed(home)
+        && external_git::warning_for(home, workspace).is_none()
+    {
+        Outcome::GuardOnly
+    } else {
+        Outcome::NotReady
+    }
+}
+
+fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<Outcome> {
     let _ = ui.running("Loading your project, please wait")?;
     let vault_root = project::vault_path(home, workspace)?;
     // A vault that vanished leaves its record behind; say what that cost.
@@ -154,7 +180,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
             Tone::Fail,
             format_args!("flash: baseline saved; watcher not active"),
         )?;
-        return Ok(false);
+        return Ok(outcome_without_daemon(home, workspace));
     }
 
     project::write_activation(&vault_root, request_ms)?;
@@ -178,7 +204,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
                 format_args!("flash: baseline saved; watcher not active"),
             )?;
         }
-        return Ok(false);
+        return Ok(Outcome::NotReady);
     };
 
     if let Some(error) = &status.watch_error {
@@ -186,7 +212,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
             Tone::Warn,
             format_args!("flash: baseline saved; watcher is in scan-only mode: {error}"),
         )?;
-        return Ok(false);
+        return Ok(Outcome::NotReady);
     }
     if let Some(error) = status
         .event_error
@@ -199,14 +225,14 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
             Tone::Warn,
             format_args!("flash: baseline saved; watcher not ready: {error}"),
         )?;
-        return Ok(false);
+        return Ok(Outcome::NotReady);
     }
     if status.degraded || status.reconciling {
         let _ = ui.styled_line(
             Tone::Warn,
             format_args!("flash: baseline saved; watcher not ready"),
         )?;
-        return Ok(false);
+        return Ok(Outcome::NotReady);
     }
     if external_git::warning_for(home, workspace).is_some() {
         let _ = ui.styled_line(
@@ -219,7 +245,7 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<bool> 
             format_args!("flash: protecting {}", workspace.display()),
         )?;
     }
-    Ok(true)
+    Ok(Outcome::Ready)
 }
 
 fn wait_for_watcher(

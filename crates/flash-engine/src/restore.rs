@@ -23,9 +23,11 @@ use crate::workspace::{PathFilter, ScanPolicy, ScannedEntry, scan_workspace};
 
 use fs::{
     RelaxedModes, apply_directory_modes, apply_final_directory_modes, io_error, name_to_path,
-    path_to_bytes, prepare_new_target, relax_unreadable_directories, remove_workspace_entry,
-    should_remove_extra, write_snapshot_file, write_snapshot_file_deferred,
+    path_to_bytes, prepare_new_target, relax_unreadable_directories, remove_stale_restore_temps,
+    remove_workspace_entry, should_remove_extra,
 };
+#[cfg(not(unix))]
+use fs::{write_snapshot_file, write_snapshot_file_deferred};
 
 const GIT_LOCK_WAIT: Duration = Duration::from_secs(5);
 const GIT_LOCK_POLL: Duration = Duration::from_millis(100);
@@ -207,6 +209,22 @@ pub fn restore_to_new_dir_filtered(
     verify_blobs(vault, files.iter(), false)?;
     let target = prepare_new_target(target)?;
 
+    #[cfg(unix)]
+    {
+        let mut batch = fs::RestoreBatch::new(&target)?;
+        let mut dirty_directories = BTreeSet::new();
+        for file in &files {
+            if let Some(directory) = batch.write_snapshot_file(vault, file)? {
+                dirty_directories.insert(directory);
+            }
+        }
+        batch.finish()?;
+        for directory in &dirty_directories {
+            platform::sync_dir(directory)
+                .map_err(|error| io_error("sync directory", directory, error))?;
+        }
+    }
+    #[cfg(not(unix))]
     for file in &files {
         write_snapshot_file(vault, &target, file)?;
     }
@@ -283,6 +301,7 @@ pub fn restore_in_place_filtered(
         }
     };
 
+    remove_stale_restore_temps(workspace, &files);
     match apply_in_place(vault, workspace, &files, prepared, &mut relaxed) {
         Ok((restored, removed)) => Ok(RestoreReport {
             pre_restore_snapshot,
@@ -568,6 +587,8 @@ fn apply_in_place(
     let mut dirty_directories = BTreeSet::new();
     let apply_result = (|| -> Result<Vec<PathBuf>> {
         let mut restored = Vec::new();
+        #[cfg(unix)]
+        let mut batch = fs::RestoreBatch::new(workspace)?;
         for file in files {
             if let Some(state) = prepared.current.get(&file.path)
                 && entry_matches_target(workspace, &file.path, file, state)
@@ -582,11 +603,18 @@ fn apply_in_place(
             if file.kind == EntryKind::Directory {
                 dirty_directories.insert(workspace.join(&file.path));
             }
+            #[cfg(unix)]
+            if let Some(directory) = batch.write_snapshot_file(vault, file)? {
+                dirty_directories.insert(directory);
+            }
+            #[cfg(not(unix))]
             if let Some(directory) = write_snapshot_file_deferred(vault, workspace, file)? {
                 dirty_directories.insert(directory);
             }
             restored.push(file.path.clone());
         }
+        #[cfg(unix)]
+        batch.finish()?;
         Ok(restored)
     })();
     let sync_result = dirty_directories
@@ -1338,6 +1366,34 @@ mod tests {
                 .removed
                 .iter()
                 .any(|path| path == Path::new("node_modules/s"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restoring_many_files_batches_file_syncs() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        for index in 0..100 {
+            std::fs::write(workspace.join(format!("f{index}.txt")), b"before").expect("write");
+        }
+        let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+        let snapshot =
+            checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("checkpoint");
+        for index in 0..100 {
+            std::fs::write(workspace.join(format!("f{index}.txt")), b"after").expect("edit");
+        }
+        super::fs::reset_restore_sync_counts();
+        restore_in_place(&vault, snapshot, &workspace, false).expect("restore");
+        let (file_syncs, batch_syncs) = super::fs::restore_sync_counts();
+        assert!(
+            batch_syncs > 0,
+            "restore did not use batch syncfs: file_syncs={file_syncs}, batch_syncs={batch_syncs}"
+        );
+        assert!(
+            file_syncs < 50,
+            "restore still synced files individually: file_syncs={file_syncs}"
         );
     }
 

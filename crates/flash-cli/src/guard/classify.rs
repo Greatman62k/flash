@@ -13,6 +13,7 @@ use super::config::os_string_from_bytes;
 use super::options::{
     is_global_attached_option, is_global_flag_option, is_global_value_option, parse_args,
 };
+use super::reach::Reach;
 use super::rules::{
     SAFE_COMMANDS, classify_archive, classify_bundle, classify_clean, classify_clone,
     classify_commit, classify_config, classify_fetch, classify_format_patch, classify_grep,
@@ -94,12 +95,18 @@ pub fn classify_resolved(
     config: &GitConfig,
     commands: &CommandSet,
 ) -> Classification {
-    if let Some(reason) = config.command_execution_risk() {
+    let Some((prefix, subcommand, rest)) = split_command(args) else {
+        // `git --help` and `git --version` name no command, so assume the
+        // worst about what they can start.
+        return match config.command_execution_risk(&Reach::all("")) {
+            Some(reason) => Classification::guard(reason),
+            None => Classification::allow("no Git subcommand"),
+        };
+    };
+    let reach = Reach::of(subcommand, prefix, rest, config);
+    if let Some(reason) = config.command_execution_risk(&reach) {
         return Classification::guard(reason);
     }
-    let Some((prefix, subcommand, rest)) = split_command(args) else {
-        return Classification::allow("no Git subcommand");
-    };
     if prefix
         .iter()
         .any(|arg| arg.as_encoded_bytes().starts_with(b"--exec-path="))

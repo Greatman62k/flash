@@ -52,7 +52,15 @@ pub fn run() -> u8 {
 
 fn run_daemon() -> Result<()> {
     let home = trust::cli_home()?;
+    // Before the lock: taking it creates the file that says a daemon has run.
+    let ran_before = crate::events::daemon_ran_before(&home);
     let _lock = project::acquire_daemon_lock(&home)?;
+    // A marker in the system log between runs, and a check that events reach it.
+    if let Err(error) = crate::syslog::mirror("daemon-start", "", "") {
+        eprintln!(
+            "flash: daemon: events are not being copied to the system log, so a change to events.log cannot be checked against it: {error:#}"
+        );
+    }
     let heartbeat_home = home.clone();
     thread::spawn(move || {
         loop {
@@ -63,6 +71,7 @@ fn run_daemon() -> Result<()> {
         }
     });
     let mut state = DaemonState::default();
+    state.alerts.set_ran_before(ran_before);
     loop {
         if let Err(error) = sync_watchers(&home, &mut state, Instant::now()) {
             eprintln!("flash: daemon: {error}");

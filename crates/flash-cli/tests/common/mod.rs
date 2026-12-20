@@ -206,3 +206,46 @@ pub fn assert_success(output: &Output) {
         stderr(output)
     );
 }
+
+/// Variables through which Git starts another program, plus the config the
+/// environment can inject. The guard reads them from its own environment, so a
+/// developer's editor, pager or askpass must not change what a test expects.
+const AMBIENT_TOOL_VARIABLES: &[&str] = &[
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PAGER",
+    "MANPAGER",
+    "GIT_MAN_VIEWER",
+    "BAT_PAGER",
+    "LESS",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+];
+
+/// Remove [`AMBIENT_TOOL_VARIABLES`] and every `GIT_TRACE*` variable from a
+/// command that is about to run the guard.
+pub fn without_ambient_tools(command: &mut Command) {
+    for name in AMBIENT_TOOL_VARIABLES {
+        command.env_remove(name);
+    }
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with("GIT_TRACE"))
+        {
+            command.env_remove(name);
+        }
+    }
+}

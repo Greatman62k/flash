@@ -6,10 +6,14 @@ mod cache_tests;
 pub(crate) mod fs;
 pub mod gc;
 pub mod objects;
+pub mod quota;
 pub(crate) mod shared_cache;
 #[cfg(test)]
 mod shared_cache_tests;
 pub mod snapshot;
+pub(crate) mod sparse;
+#[cfg(test)]
+mod sparse_tests;
 pub mod tree;
 mod verified;
 #[cfg(test)]

@@ -314,6 +314,7 @@ fn uninstall_purge_requires_confirmation_and_removes_only_flash_data() {
     f.setup_no_service();
     f.enroll();
     fs::write(f.flash_home.join("notes.txt"), b"user file").expect("write notes");
+    fs::write(f.flash_home.join("events.seen"), b"0").expect("write daemon position");
     fs::write(f.user_home.join("keep.txt"), b"keep").expect("write keep");
 
     let refused = f.flash_tty("none", &["uninstall", "--purge"]);
@@ -354,6 +355,7 @@ fn uninstall_purge_requires_confirmation_and_removes_only_flash_data() {
         "projects",
         "enrolled",
         "events.log",
+        "events.seen",
         "DAEMON",
         "DAEMON_LOCK",
     ] {

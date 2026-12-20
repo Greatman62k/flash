@@ -126,6 +126,18 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
         (Kind::LowDisk, false) => {
             "free disk space and retry; if it keeps failing, tell the user why Git was blocked and let them decide"
         }
+        (Kind::VaultLimit, true) => {
+            "raise or remove the limit with `flash limit` (it is MAX_BYTES in the vault directory), or run `flash allow-once` to run this command once without a checkpoint"
+        }
+        (Kind::VaultLimit, false) => {
+            "tell the user this project's Flash vault is at its size limit (MAX_BYTES in the vault directory); they can raise or remove it with `flash limit`, which is their decision. Do not work around Flash"
+        }
+        (Kind::SparseFile, true) => {
+            "move the sparse file out of the project or shrink it, or run `flash allow-once` to run this command once without a checkpoint"
+        }
+        (Kind::SparseFile, false) => {
+            "tell the user a sparse file in the project would be saved as gigabytes of zeros, so Git was blocked; moving the file out of the project is their decision. Do not work around Flash"
+        }
         (Kind::ExternalMetadata, true) => {
             "Flash cannot checkpoint this command in linked worktrees or submodules; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
         }
@@ -168,6 +180,8 @@ pub(crate) fn shim_hint(interactive: bool) -> &'static str {
 
 enum Kind {
     LowDisk,
+    VaultLimit,
+    SparseFile,
     ExternalMetadata,
     PartnerUnavailable,
     VaultMissing,
@@ -180,6 +194,9 @@ fn kind_of(error: &Error) -> Kind {
         if let Some(engine) = cause.downcast_ref::<flash_engine::Error>() {
             match engine {
                 flash_engine::Error::LowDiskSpace { .. } => return Kind::LowDisk,
+                flash_engine::Error::VaultOverLimit { .. }
+                | flash_engine::Error::InvalidVaultLimit { .. } => return Kind::VaultLimit,
+                flash_engine::Error::SparseFile { .. } => return Kind::SparseFile,
                 flash_engine::Error::WorkspaceChanged { .. } => return Kind::WorkspaceChanging,
                 _ => {}
             }

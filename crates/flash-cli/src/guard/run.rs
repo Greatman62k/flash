@@ -231,7 +231,22 @@ fn guarded_steps(
     }
     if project::is_disabled(vault_path) {
         // Say so on every guarded command: an agent that switched protection
-        // off cannot also keep the transcript from showing it.
+        // off cannot also keep the transcript from showing it. The record goes
+        // first and is required: a marker that is gone before the daemon looks
+        // would otherwise leave nothing to report, so no record means no run.
+        events::record(
+            home,
+            events::UNPROTECTED_RUN,
+            Some(root),
+            &command_text(git_args),
+        )
+        .with_context(|| {
+            format!(
+                "protection is OFF for {} and this command could not be recorded in {}; Git was not run",
+                root.display(),
+                events::FILE
+            )
+        })?;
         eprintln!(
             "flash: protection is OFF for {}; this command runs with no checkpoint (the user can turn it back on with `flash on`)",
             root.display()

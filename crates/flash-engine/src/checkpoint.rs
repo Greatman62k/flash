@@ -144,6 +144,7 @@ fn build_snapshot_report_with_modes(
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<SnapshotBuildReport> {
     ensure_free_space(vault.root())?;
+    crate::vault::quota::ensure_under_limit(vault)?;
     let cache_path = vault.root().join("cache");
     let mut cache = StatCache::load_or_new(&cache_path);
 

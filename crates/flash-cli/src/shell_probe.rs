@@ -19,38 +19,60 @@ struct ProbeSpec {
     name: &'static str,
     program: &'static str,
     args: &'static [&'static str],
+    /// Extra variables for this probe, on top of the clean probe environment.
+    env: &'static [(&'static str, &'static str)],
 }
+
+/// What sshd gives a remote command. Bash treats `bash -c` with these set as
+/// run by a remote shell daemon: it reads `~/.bashrc` and ignores `BASH_ENV`,
+/// so this mode is not covered by the plain `bash -c` probe.
+const SSHD_ENV: &[(&str, &str)] = &[
+    ("SSH_CLIENT", "127.0.0.1 40000 22"),
+    ("SSH_CONNECTION", "127.0.0.1 40000 127.0.0.1 22"),
+];
 
 const PROBES: &[ProbeSpec] = &[
     ProbeSpec {
         name: "Non-interactive bash (bash -c)",
         program: "bash",
         args: &["-c", "command -v git"],
+        env: &[],
     },
     ProbeSpec {
         name: "Login bash (bash -lc)",
         program: "bash",
         args: &["-lc", "command -v git"],
+        env: &[],
     },
     ProbeSpec {
         name: "Interactive bash (bash -ic)",
         program: "bash",
         args: &["-ic", "command -v git"],
+        env: &[],
     },
     ProbeSpec {
         name: "POSIX sh (sh -c)",
         program: "sh",
         args: &["-c", "command -v git"],
+        env: &[],
+    },
+    ProbeSpec {
+        name: "sshd-style bash (bash -c over ssh)",
+        program: "bash",
+        args: &["-c", "command -v git"],
+        env: SSHD_ENV,
     },
     ProbeSpec {
         name: "zsh (zsh -c)",
         program: "zsh",
         args: &["-c", "command -v git"],
+        env: &[],
     },
     ProbeSpec {
         name: "Login zsh (zsh -lc)",
         program: "zsh",
         args: &["-lc", "command -v git"],
+        env: &[],
     },
 ];
 
@@ -84,7 +106,14 @@ pub(crate) fn check_shells(
             report.add_state(spec.name, DoctorCheckState::Skip, Vec::new());
             continue;
         };
-        match run_shell_probe(&shell, spec.args, &home, &probe_path, bash_env.as_deref()) {
+        match run_shell_probe(
+            &shell,
+            spec.args,
+            &home,
+            &probe_path,
+            bash_env.as_deref(),
+            spec.env,
+        ) {
             Ok(bytes) => match last_line_path(&bytes) {
                 Some(candidate)
                     if is_wrapper_path(&candidate, &wrapper, &paths.current_exe) =>
@@ -259,6 +288,7 @@ fn run_shell_probe(
     home: &Path,
     path_env: &OsStr,
     bash_env: Option<&OsStr>,
+    extra_env: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
     let mut command = Command::new(shell);
     command
@@ -279,6 +309,7 @@ fn run_shell_probe(
     if let Some(value) = bash_env {
         command.env("BASH_ENV", value);
     }
+    command.envs(extra_env.iter().copied());
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run {}: {error}", shell.display()))?;
@@ -400,6 +431,40 @@ mod tests {
         assert_eq!(dirs[0], wrapper);
         assert!(dirs.contains(&PathBuf::from("/usr/bin")));
         assert!(dirs.contains(&PathBuf::from("/bin")));
+    }
+
+    #[test]
+    fn an_sshd_style_probe_exists_and_sets_the_variables_bash_looks_for() {
+        let ssh = PROBES
+            .iter()
+            .find(|spec| spec.env.iter().any(|(name, _)| *name == "SSH_CLIENT"))
+            .expect("an ssh-style probe");
+        assert_eq!(ssh.program, "bash");
+        assert_eq!(ssh.args, ["-c", "command -v git"]);
+        assert!(
+            PROBES
+                .iter()
+                .filter(|spec| spec.env.is_empty())
+                .all(|spec| spec.name != ssh.name)
+        );
+    }
+
+    #[test]
+    fn probe_environment_reaches_the_shell_and_nothing_else_leaks_in() {
+        let temp = tempdir().expect("temp dir");
+        let output = run_shell_probe(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "printf '%s|%s' \"$SSH_CLIENT\" \"${FLASH_PROBE_LEAK:-}\"",
+            ],
+            temp.path(),
+            OsStr::new("/usr/bin:/bin"),
+            None,
+            &[("SSH_CLIENT", "127.0.0.1 40000 22")],
+        )
+        .expect("run probe");
+        assert_eq!(output, b"127.0.0.1 40000 22|");
     }
 
     #[test]

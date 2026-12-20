@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use flash_cli::guard::classify::{
-    AliasMap, CommandSet, Decision, GitConfig, Resolution, classify, classify_with,
-    command_line_aliases, command_line_aliases_with_env, effective_working_dir, resolve_invocation,
+    AliasMap, Classification, CommandSet, Decision, GitConfig, Resolution, classify_with,
+    command_line_aliases_with_env, effective_working_dir, resolve_invocation,
     worktree_add_target_resolved, worktree_remove_target,
 };
 
@@ -13,8 +13,15 @@ fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
 }
 
+/// `classify` with no ambient environment, so these tests do not depend on the
+/// `EDITOR`, `PAGER` or `GIT_*` variables of whoever runs them.
+fn classify_clean(args: &[OsString], aliases: &AliasMap) -> Classification {
+    let config = GitConfig::from_args_and_env_with(args, |_| None).expect("config");
+    classify_with(args, aliases, &config, &CommandSet::static_set())
+}
+
 fn classify_args(values: &[&str]) -> Decision {
-    classify(&args(values), &AliasMap::new()).decision
+    classify_clean(&args(values), &AliasMap::new()).decision
 }
 
 #[test]
@@ -347,9 +354,15 @@ fn global_options_before_the_subcommand_are_handled() {
         classify_args(&["-C", "/tmp/repo", "reset", "--hard"]),
         Decision::Guard
     );
+    // `-c` is honoured: a setting every command can trigger guards `status`.
+    assert_eq!(
+        classify_args(&["-c", "core.fsmonitor=/tmp/hook", "status"]),
+        Decision::Guard
+    );
+    // A plain pager that `status` never starts is not a reason to guard it.
     assert_eq!(
         classify_args(&["-c", "core.pager=cat", "status"]),
-        Decision::Guard
+        Decision::Allow
     );
     assert_eq!(
         classify_args(&["--git-dir=/tmp/repo/.git", "clean", "-fdx"]),
@@ -389,23 +402,29 @@ fn aliases_are_resolved_and_shell_aliases_are_guarded() {
     aliases.insert(OsString::from("b"), args(&["a"]));
 
     assert_eq!(
-        classify(&args(&["co", "--", "."]), &aliases).decision,
-        Decision::Guard
-    );
-    assert_eq!(classify(&args(&["st"]), &aliases).decision, Decision::Allow);
-    assert_eq!(
-        classify(&args(&["wipe"]), &aliases).decision,
+        classify_clean(&args(&["co", "--", "."]), &aliases).decision,
         Decision::Guard
     );
     assert_eq!(
-        classify(&args(&["nested"]), &aliases).decision,
-        Decision::Guard
-    );
-    assert_eq!(
-        classify(&args(&["cleanup", "-n"]), &aliases).decision,
+        classify_clean(&args(&["st"]), &aliases).decision,
         Decision::Allow
     );
-    assert_eq!(classify(&args(&["a"]), &aliases).decision, Decision::Guard);
+    assert_eq!(
+        classify_clean(&args(&["wipe"]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify_clean(&args(&["nested"]), &aliases).decision,
+        Decision::Guard
+    );
+    assert_eq!(
+        classify_clean(&args(&["cleanup", "-n"]), &aliases).decision,
+        Decision::Allow
+    );
+    assert_eq!(
+        classify_clean(&args(&["a"]), &aliases).decision,
+        Decision::Guard
+    );
 }
 
 #[test]
@@ -416,15 +435,15 @@ fn aliases_never_override_builtin_commands() {
     aliases.insert(OsString::from("checkout"), args(&["status"]));
 
     assert_eq!(
-        classify(&args(&["reset", "--hard"]), &aliases).decision,
+        classify_clean(&args(&["reset", "--hard"]), &aliases).decision,
         Decision::Guard
     );
     assert_eq!(
-        classify(&args(&["checkout", "--", "."]), &aliases).decision,
+        classify_clean(&args(&["checkout", "--", "."]), &aliases).decision,
         Decision::Guard
     );
     assert_eq!(
-        classify(&args(&["status"]), &aliases).decision,
+        classify_clean(&args(&["status"]), &aliases).decision,
         Decision::Allow
     );
 }
@@ -436,18 +455,18 @@ fn alias_names_match_regardless_of_case() {
     aliases.insert(OsString::from("Wipe"), args(&["!rm -rf ."]));
 
     assert_eq!(
-        classify(&args(&["CO", "--", "."]), &aliases).decision,
+        classify_clean(&args(&["CO", "--", "."]), &aliases).decision,
         Decision::Guard
     );
     assert_eq!(
-        classify(&args(&["wipe"]), &aliases).decision,
+        classify_clean(&args(&["wipe"]), &aliases).decision,
         Decision::Guard
     );
 
     let mut upper_key = AliasMap::new();
     upper_key.insert(OsString::from("CO"), args(&["checkout"]));
     assert_eq!(
-        classify(&args(&["co", "--", "."]), &upper_key).decision,
+        classify_clean(&args(&["co", "--", "."]), &upper_key).decision,
         Decision::Guard
     );
 }
@@ -471,17 +490,17 @@ fn command_line_aliases_are_detected_and_resolved() {
     ];
     for case in cases {
         let args = args(case);
-        let aliases = command_line_aliases(&args);
+        let aliases = command_line_aliases_with_env(&args, |_| None);
         assert_eq!(
-            classify(&args, &aliases).decision,
+            classify_clean(&args, &aliases).decision,
             Decision::Guard,
             "{case:?}"
         );
     }
 
     let builtin = args(&["-c", "alias.reset=status", "reset", "--hard"]);
-    let aliases = command_line_aliases(&builtin);
-    assert_eq!(classify(&builtin, &aliases).decision, Decision::Guard);
+    let aliases = command_line_aliases_with_env(&builtin, |_| None);
+    assert_eq!(classify_clean(&builtin, &aliases).decision, Decision::Guard);
 }
 
 #[test]
@@ -530,7 +549,10 @@ fn non_utf8_subcommands_are_guarded() {
     use std::os::unix::ffi::OsStringExt;
 
     let args = vec![OsString::from_vec(vec![b'f', 0xff])];
-    assert_eq!(classify(&args, &AliasMap::new()).decision, Decision::Guard);
+    assert_eq!(
+        classify_clean(&args, &AliasMap::new()).decision,
+        Decision::Guard
+    );
 }
 
 #[test]
@@ -658,8 +680,6 @@ fn safe_read_only_and_output_commands_are_classified() {
         &["config", "--global", "user.name"],
         &["config", "user.name"],
         &["clone", "url"],
-        &["clone", "--depth", "1", "url", "dir"],
-        &["clone", "-b", "main", "url", "dir"],
         &["archive", "HEAD"],
         &["bundle", "verify", "x.bundle"],
         &["format-patch", "--stdout", "-1"],
@@ -776,25 +796,62 @@ fn external_program_options_are_guarded_even_on_read_only_commands() {
         &["ls-remote", "--upload-pack=upload-command", "origin"],
         &["ls-remote", "--upload-pack", "upload-command", "origin"],
         &["fetch", "--upload-pack=upload-command", "origin"],
-        &["clone", "--upload-pack=upload-command", "origin"],
-        &["clone", "--upload-pack", "upload-command", "origin"],
-        &["clone", "-u", "upload-command", "origin"],
-        &["clone", "-uupload-command", "origin"],
-        &["clone", "--template=/tmp/template", "origin"],
-        &["clone", "--template", "/tmp/template", "origin"],
-        &["clone", "--config=core.hooksPath=/tmp/hooks", "origin"],
-        &["clone", "--config", "core.hooksPath=/tmp/hooks", "origin"],
-        &["clone", "-c", "core.hooksPath=/tmp/hooks", "origin"],
-        &["clone", "--separate-git-dir=/tmp/gitdir", "origin"],
-        &["clone", "--recurse-submodules", "origin"],
-        &["clone", "--recursive", "origin"],
-        &["clone", "ext::sh -c evil", "dest"],
-        &["clone", "helper::repo", "dest"],
         &["push", "--receive-pack=receive-command", "origin", "main"],
         &["push", "--exec=receive-command", "origin", "main"],
     ];
     for case in guarded {
         assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+}
+
+#[test]
+fn clone_options_that_run_programs_or_redirect_metadata_are_guarded() {
+    let guarded: &[&[&str]] = &[
+        &["clone", "--upload-pack=upload-command", "url"],
+        &["clone", "--upload-pack", "upload-command", "url"],
+        &["clone", "-u", "upload-command", "url"],
+        &["clone", "--template=/tmp/hooks", "url"],
+        &["clone", "--template", "/tmp/hooks", "url"],
+        &["clone", "--config", "core.fsmonitor=/tmp/hook", "url"],
+        &["clone", "-c", "core.fsmonitor=/tmp/hook", "url"],
+        &["clone", "-ccore.fsmonitor=/tmp/hook", "url"],
+        &["clone", "--recurse-submodules", "url"],
+        &["clone", "--recursive", "url"],
+        &["clone", "--separate-git-dir=/tmp/elsewhere", "url"],
+        &["clone", "--separate-git-dir", "/tmp/elsewhere", "url"],
+        &["clone", "ext::sh -c touch% /tmp/x", "copy"],
+        &["clone", "fd::17", "copy"],
+        &["clone", "--bare", "ext::sh -c true", "copy"],
+        &["clone", "-uupload-command", "url"],
+        &["clone", "--template", "/tmp/template", "origin"],
+        &["clone", "--config", "core.hooksPath=/tmp/hooks", "origin"],
+        &["clone", "helper::repo", "dest"],
+        &["clone", "--bundle-uri=/tmp/bundle", "url"],
+        &[
+            "clone",
+            "--also-filter-submodules",
+            "--filter=blob:none",
+            "url",
+        ],
+    ];
+    for case in guarded {
+        assert_eq!(classify_args(case), Decision::Guard, "{case:?}");
+    }
+    let allowed: &[&[&str]] = &[
+        &["clone", "url"],
+        &["clone", "url", "copy"],
+        &["clone", "--bare", "url", "copy.git"],
+        &["clone", "--depth", "1", "url"],
+        &["clone", "-b", "main", "--single-branch", "url"],
+        &["clone", "--origin", "upstream", "url"],
+        &["clone", "https://example.com/repo.git", "copy"],
+        &["clone", "--no-template", "url"],
+        &["clone", "--depth", "1", "url", "dir"],
+        &["clone", "-b", "main", "url", "dir"],
+        &["clone", "--object-format", "sha256", "url"],
+    ];
+    for case in allowed {
+        assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
     }
 }
 
@@ -861,9 +918,9 @@ fn alias_quoting_backslashes_newlines_and_parse_errors() {
     ];
     for case in cases {
         let args = args(case);
-        let aliases = command_line_aliases(&args);
+        let aliases = command_line_aliases_with_env(&args, |_| None);
         assert_eq!(
-            classify(&args, &aliases).decision,
+            classify_clean(&args, &aliases).decision,
             Decision::Guard,
             "{case:?}"
         );
@@ -898,12 +955,12 @@ fn env_config_aliases_are_resolved() {
         "GIT_CONFIG_VALUE_0" => Some(OsString::from("checkout")),
         _ => None,
     });
-    assert_eq!(classify(&args, &aliases).decision, Decision::Guard);
+    assert_eq!(classify_clean(&args, &aliases).decision, Decision::Guard);
 
     let aliases = command_line_aliases_with_env(&args, |name| {
         (name == "GIT_CONFIG_PARAMETERS").then(|| OsString::from("'alias.co=checkout'"))
     });
-    assert_eq!(classify(&args, &aliases).decision, Decision::Guard);
+    assert_eq!(classify_clean(&args, &aliases).decision, Decision::Guard);
 }
 
 #[test]
@@ -912,12 +969,12 @@ fn deprecated_whatchanged_alias_is_resolved() {
     let mut aliases = AliasMap::new();
     aliases.insert(OsString::from("whatchanged"), args(&["reset", "--hard"]));
     assert_eq!(
-        classify(&args(&["whatchanged", "--hard"]), &aliases).decision,
+        classify_clean(&args(&["whatchanged", "--hard"]), &aliases).decision,
         Decision::Guard
     );
     let args = args(&["-c", "alias.whatchanged=checkout", "whatchanged", "--", "."]);
-    let aliases = command_line_aliases(&args);
-    assert_eq!(classify(&args, &aliases).decision, Decision::Guard);
+    let aliases = command_line_aliases_with_env(&args, |_| None);
+    assert_eq!(classify_clean(&args, &aliases).decision, Decision::Guard);
 }
 
 #[test]
@@ -934,7 +991,7 @@ fn alias_expansion_globals_are_resolved() {
     assert_eq!(resolved[0], OsString::from("-C"));
     assert_eq!(resolved[1], OsString::from("/tmp/other"));
     assert_eq!(
-        classify(&args(&["evil"]), &aliases).decision,
+        classify_clean(&args(&["evil"]), &aliases).decision,
         Decision::Guard
     );
 
@@ -950,7 +1007,7 @@ fn alias_expansion_globals_are_resolved() {
         let mut aliases = AliasMap::new();
         aliases.insert(OsString::from("evil"), args(expansion));
         assert_eq!(
-            classify(&args(&["evil"]), &aliases).decision,
+            classify_clean(&args(&["evil"]), &aliases).decision,
             Decision::Guard
         );
     }
@@ -1145,5 +1202,364 @@ fn push_into_this_repository_is_guarded_but_pushing_elsewhere_is_not() {
     ];
     for case in &allowed {
         assert_eq!(classify_args(case), Decision::Allow, "{case:?}");
+    }
+}
+
+/// Classify with an injected process environment, so the result never depends
+/// on the variables of whoever runs the tests.
+fn classify_in_env(values: &[&str], vars: &[(&str, &str)]) -> Decision {
+    let arguments = args(values);
+    let config = GitConfig::from_args_and_env_with(&arguments, |name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| OsString::from(*value))
+    })
+    .expect("config");
+    classify_with(
+        &arguments,
+        &AliasMap::new(),
+        &config,
+        &CommandSet::static_set(),
+    )
+    .decision
+}
+
+#[test]
+fn ordinary_editors_and_pagers_in_the_environment_do_not_guard_safe_commands() {
+    let cases: &[&[(&str, &str)]] = &[
+        &[("EDITOR", "vim")],
+        &[("EDITOR", "/usr/bin/vim")],
+        &[("VISUAL", "code --wait")],
+        &[("GIT_EDITOR", "true")],
+        &[("GIT_EDITOR", ":")],
+        &[("GIT_SEQUENCE_EDITOR", ":")],
+        &[("PAGER", "less")],
+        &[("GIT_PAGER", "less -FRX")],
+        &[("GIT_PAGER", "cat")],
+        &[("MANPAGER", "less")],
+        &[("LESSOPEN", "| /usr/bin/lesspipe %s")],
+        &[("LESSCLOSE", "/usr/bin/lesspipe %s %s")],
+        &[
+            ("EDITOR", "nvim"),
+            ("PAGER", "less"),
+            ("GIT_EDITOR", "true"),
+        ],
+        &[("EDITOR", ""), ("PAGER", "")],
+    ];
+    for vars in cases {
+        for command in [
+            &["status", "--short"][..],
+            &["log", "--oneline"][..],
+            &["diff"][..],
+        ] {
+            assert_eq!(classify_in_env(command, vars), Decision::Allow, "{vars:?}");
+        }
+    }
+}
+
+#[test]
+fn guarded_commands_stay_guarded_with_an_editor_or_pager_set() {
+    let vars = [("EDITOR", "vim"), ("PAGER", "less")];
+    for command in [
+        &["reset", "--hard"][..],
+        &["clean", "-fdx"][..],
+        &["checkout", "--", "."][..],
+    ] {
+        assert_eq!(
+            classify_in_env(command, &vars),
+            Decision::Guard,
+            "{command:?}"
+        );
+    }
+}
+
+/// Values that are not a plain editor or pager.
+const ODD_EDITORS: &[(&str, &str)] = &[
+    ("EDITOR", "vim -c !rm"),
+    ("EDITOR", "vim -cq"),
+    ("EDITOR", "vim +!rm"),
+    ("EDITOR", "vim -S evil.vim"),
+    ("EDITOR", "env X=1 vim"),
+    ("EDITOR", "/home/someone/bin/vim"),
+    ("EDITOR", "/tmp/not-an-editor"),
+    ("VISUAL", "sh"),
+    ("GIT_EDITOR", "./editor"),
+    ("GIT_EDITOR", "true && evil"),
+];
+
+const ODD_PAGERS: &[(&str, &str)] = &[
+    ("PAGER", "sh -c 'rm -rf .'"),
+    ("PAGER", "sh"),
+    ("PAGER", "less; rm -rf ."),
+    ("PAGER", "less | tee out"),
+    ("PAGER", "less $(evil)"),
+    ("PAGER", "`evil`"),
+    ("PAGER", "less\nrm"),
+    ("PAGER", "/tmp/less"),
+    ("PAGER", "../less"),
+    ("PAGER", "evil-pager"),
+    ("GIT_PAGER", "less --other"),
+    ("GIT_PAGER", "less +!rm"),
+    ("LESSOPEN", "| /tmp/evil %s"),
+    ("LESSOPEN", "| /usr/bin/lesspipe %s; rm x"),
+    ("LESSCLOSE", "/tmp/evil %s %s"),
+];
+
+#[test]
+fn an_editor_that_runs_other_programs_guards_a_command_that_can_open_it() {
+    for (name, value) in ODD_EDITORS {
+        // `add -e` opens the editor, so the editor is what it would run.
+        assert_eq!(
+            classify_in_env(&["add", "-e"], &[(name, value)]),
+            Decision::Guard,
+            "{name}={value:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pager_that_runs_other_programs_guards_a_command_that_can_page() {
+    for (name, value) in ODD_PAGERS {
+        for command in [&["log"][..], &["diff"][..], &["show"][..]] {
+            assert_eq!(
+                classify_in_env(command, &[(name, value)]),
+                Decision::Guard,
+                "{command:?} {name}={value:?}"
+            );
+        }
+    }
+}
+
+/// `git status` opens no editor and no pager, so an unusual `EDITOR` or `PAGER`
+/// does not need a checkpoint before it.
+#[test]
+fn an_unusual_editor_or_pager_does_not_guard_a_command_that_cannot_start_it() {
+    for (name, value) in ODD_EDITORS.iter().chain(ODD_PAGERS) {
+        for command in [
+            &["status"][..],
+            &["rev-parse", "HEAD"][..],
+            &["ls-files"][..],
+        ] {
+            assert_eq!(
+                classify_in_env(command, &[(name, value)]),
+                Decision::Allow,
+                "{command:?} {name}={value:?}"
+            );
+        }
+    }
+    // An editor cannot be started by a reader either.
+    for (name, value) in ODD_EDITORS {
+        assert_eq!(
+            classify_in_env(&["log"], &[(name, value)]),
+            Decision::Allow,
+            "log {name}={value:?}"
+        );
+    }
+}
+
+#[test]
+fn diff_and_exec_variables_guard_every_command() {
+    for name in ["GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH"] {
+        for command in [&["status"][..], &["log"][..], &["rev-parse", "HEAD"][..]] {
+            assert_eq!(
+                classify_in_env(command, &[(name, "true")]),
+                Decision::Guard,
+                "{command:?} {name}"
+            );
+        }
+    }
+}
+
+const TRANSPORT_VARIABLES: &[&str] = &[
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_PROXY_COMMAND",
+];
+
+#[test]
+fn transport_variables_guard_a_command_that_can_reach_a_remote() {
+    for name in TRANSPORT_VARIABLES {
+        for command in [&["clone", "origin", "copy"][..], &["remote", "update"][..]] {
+            assert_eq!(
+                classify_in_env(command, &[(name, "/home/me/askpass.sh")]),
+                Decision::Guard,
+                "{command:?} {name}"
+            );
+        }
+    }
+}
+
+/// VS Code sets `GIT_ASKPASS` in every integrated terminal. A command that
+/// never asks for a password has no reason to checkpoint because of it.
+#[test]
+fn transport_variables_do_not_guard_a_command_that_cannot_reach_a_remote() {
+    for name in TRANSPORT_VARIABLES {
+        for command in [
+            &["status", "--short"][..],
+            &["log", "--oneline"][..],
+            &["diff"][..],
+            &["show", "HEAD"][..],
+            &["rev-parse", "HEAD"][..],
+            &["ls-files"][..],
+            &["blame", "file.txt"][..],
+            &["branch", "--list"][..],
+            &["add", "file.txt"][..],
+        ] {
+            assert_eq!(
+                classify_in_env(command, &[(name, "/home/me/askpass.sh")]),
+                Decision::Allow,
+                "{command:?} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_manual_viewer_variable_guards_only_a_command_that_can_show_a_manual() {
+    let vars = [("GIT_MAN_VIEWER", "/home/me/viewer")];
+    assert_eq!(classify_in_env(&["help", "status"], &vars), Decision::Guard);
+    assert_eq!(classify_in_env(&["log", "--help"], &vars), Decision::Guard);
+    assert_eq!(classify_in_env(&["status"], &vars), Decision::Allow);
+}
+
+/// What a developer's `~/.gitconfig` and shell usually contain.
+#[test]
+fn a_typical_developer_environment_does_not_guard_read_only_commands() {
+    let vars = [
+        ("EDITOR", "vim"),
+        ("VISUAL", "code --wait"),
+        ("PAGER", "less"),
+        ("GIT_PAGER", "less -FRX"),
+        ("GIT_ASKPASS", "/home/me/.vscode-server/askpass.sh"),
+        ("SSH_ASKPASS", "/usr/lib/ssh/ssh-askpass"),
+    ];
+    for command in [
+        &["status", "--short"][..],
+        &["log", "--oneline"][..],
+        &["diff"][..],
+        &["show"][..],
+        &["rev-parse", "--show-toplevel"][..],
+        &["ls-files"][..],
+        &["blame", "file.txt"][..],
+        &["branch", "--list"][..],
+    ] {
+        assert_eq!(
+            classify_in_env(command, &vars),
+            Decision::Allow,
+            "{command:?}"
+        );
+    }
+}
+
+/// `core.editor` and `credential.helper` from a global config, as `-c` settings.
+#[test]
+fn global_editor_and_credential_settings_do_not_guard_read_only_commands() {
+    let settings: &[&[&str]] = &[
+        &["-c", "core.editor=nvim"],
+        &["-c", "core.editor=code --wait"],
+        &["-c", "core.editor=/home/me/bin/my-editor"],
+        &["-c", "credential.helper=store"],
+        &["-c", "credential.helper=cache --timeout=3600"],
+        &["-c", "credential.helper=!gh auth git-credential"],
+        &[
+            "-c",
+            "credential.https://github.com.helper=/home/me/bin/helper",
+        ],
+        &["-c", "sequence.editor=/home/me/bin/todo"],
+        &["-c", "core.askpass=/home/me/askpass"],
+        &["-c", "core.sshCommand=ssh -i /home/me/key"],
+    ];
+    for setting in settings {
+        for command in [&["status"][..], &["log"][..], &["diff"][..], &["show"][..]] {
+            let mut full: Vec<&str> = setting.to_vec();
+            full.extend_from_slice(command);
+            assert_eq!(classify_args(&full), Decision::Allow, "{full:?}");
+        }
+    }
+}
+
+#[test]
+fn credential_and_transport_settings_guard_a_command_that_can_reach_a_remote() {
+    let settings: &[&[&str]] = &[
+        &["-c", "credential.helper=!gh auth git-credential"],
+        &["-c", "credential.helper=/home/me/bin/helper"],
+        &[
+            "-c",
+            "credential.https://github.com.helper=/home/me/bin/helper",
+        ],
+        &["-c", "core.askpass=/home/me/askpass"],
+        &["-c", "core.sshCommand=ssh -i /home/me/key"],
+        &["-c", "core.gitProxy=/home/me/proxy"],
+    ];
+    for setting in settings {
+        let mut full: Vec<&str> = setting.to_vec();
+        full.extend_from_slice(&["remote", "update"]);
+        assert_eq!(classify_args(&full), Decision::Guard, "{full:?}");
+    }
+}
+
+#[test]
+fn an_unusual_editor_setting_guards_a_command_that_can_open_it() {
+    assert_eq!(
+        classify_args(&["-c", "core.editor=/home/me/bin/my-editor", "add", "-e"]),
+        Decision::Guard
+    );
+    assert_eq!(
+        classify_args(&["-c", "core.editor=nvim", "add", "-e"]),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn a_partial_clone_keeps_the_remote_settings_in_force_for_every_command() {
+    assert_eq!(
+        classify_args(&[
+            "-c",
+            "extensions.partialclone=origin",
+            "-c",
+            "core.askpass=/home/me/askpass",
+            "status",
+        ]),
+        Decision::Guard
+    );
+}
+
+/// `less` runs a `+cmd` or `!cmd` it finds in `LESS` as readily as one on its
+/// command line, so the variable must not be a way round the pager rule.
+#[test]
+fn less_options_that_run_commands_guard_a_command_that_can_page() {
+    for value in ["+!touch x", "-FRX +!touch x", "-k/tmp/keys", "-o /tmp/log"] {
+        for command in [&["log"][..], &["diff"][..], &["show"][..]] {
+            assert_eq!(
+                classify_in_env(command, &[("PAGER", "less"), ("LESS", value)]),
+                Decision::Guard,
+                "{command:?} LESS={value:?}"
+            );
+        }
+        // A command that cannot page is not affected.
+        assert_eq!(
+            classify_in_env(&["status"], &[("PAGER", "less"), ("LESS", value)]),
+            Decision::Allow,
+            "status LESS={value:?}"
+        );
+    }
+    assert_eq!(
+        classify_in_env(&["log"], &[("BAT_PAGER", "sh -c x")]),
+        Decision::Guard
+    );
+}
+
+#[test]
+fn usual_less_options_do_not_guard_safe_commands() {
+    for value in ["FRX", "-R", "-FRX", "-iR", "-x4"] {
+        for command in [&["status"][..], &["log", "--oneline"][..], &["diff"][..]] {
+            assert_eq!(
+                classify_in_env(command, &[("PAGER", "less"), ("LESS", value)]),
+                Decision::Allow,
+                "{command:?} LESS={value:?}"
+            );
+        }
     }
 }

@@ -257,6 +257,11 @@ struct LoopState {
     last_skipped: Vec<PathBuf>,
     pending_paths: HashSet<PathBuf>,
     force_full_save: bool,
+    /// A full scan triggered by an overflow or the periodic rescan must also
+    /// rebuild the watch set: directories deleted and recreated while events
+    /// were lost keep no kernel watch, even though the old WatchSet still
+    /// lists them.
+    repair_watches_after_save: bool,
     /// Whether the last failed save was caused by a workspace that kept
     /// changing, which an incremental retry can outlast.
     last_failure_transient: bool,
@@ -320,6 +325,7 @@ impl LoopState {
             last_skipped: Vec::new(),
             pending_paths: HashSet::new(),
             force_full_save: true,
+            repair_watches_after_save: false,
             last_failure_transient: false,
             pending: false,
             oldest_pending_ms: None,
@@ -393,6 +399,13 @@ impl LoopState {
             || self.tracked_files_error.is_some()
             || self.status_error.is_some()
             || self.watch_error.is_some();
+    }
+
+    #[cfg(test)]
+    fn is_watching(&self, path: &Path) -> bool {
+        self.watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.is_watching(path))
     }
 
     fn repair_watch_coverage(&mut self) {
@@ -616,6 +629,11 @@ impl LoopState {
         }
         if success {
             self.finish_covering_save();
+            if full && self.repair_watches_after_save {
+                self.repair_watches_after_save = false;
+                self.repair_watch_coverage();
+                self.recompute_degraded();
+            }
         } else {
             // A failed full save stays full. A failed incremental save keeps its
             // pending paths and retries incrementally when the workspace was
@@ -653,6 +671,7 @@ impl LoopState {
             // Events were dropped, so the paths collected are not the whole
             // story. Only a full scan is sure to find what they described.
             self.force_full_save = true;
+            self.repair_watches_after_save = true;
             self.mark_pending_at(crate::vault::cache::now_ms(), now);
         }
         if !self.pending {
@@ -737,6 +756,11 @@ impl LoopState {
             }
             if self.scan_only && self.watch_error.is_some() {
                 self.repair_watch_coverage();
+            } else {
+                // Re-arm watches after the periodic full scan as well: a
+                // delete/recreate burst can leave them stale without a live
+                // watch error, and the rescan is the regular chance to repair.
+                self.repair_watches_after_save = true;
             }
             // Events are only hints: the periodic rescan must look at everything
             // even when event paths are waiting.

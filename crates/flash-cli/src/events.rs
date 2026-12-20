@@ -4,11 +4,13 @@
 //! a different `FLASH_HOME` still leaves its mark in the real one. Each line is
 //! `unix_ms<TAB>kind<TAB>project<TAB>detail`. The file is opened for append
 //! only and never rewritten by Flash. The same user can still edit it, so this
-//! is evidence and a trigger for the daemon's notifier, not a lock.
+//! is evidence and a trigger for the daemon's notifier, not a lock. Each line
+//! is also copied to the system log (`syslog`), which that user cannot edit.
 //!
 //! Kinds: `off`, `on`, `auto-enroll` (a guarded command created the project's
 //! vault), `allow-once` (approved), `allow-once-used` (a guarded command ran
-//! without a checkpoint), `home-mismatch` (`FLASH_HOME` ignored).
+//! without a checkpoint), `unprotected-run` (a guarded command ran while the
+//! project's `DISABLED` marker was set), `home-mismatch` (`FLASH_HOME` ignored).
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,6 +21,13 @@ use anyhow::{Context, Result};
 
 /// File name inside the Flash home.
 pub const FILE: &str = "events.log";
+
+/// File in the Flash home that holds how far the daemon has read the log.
+pub const SEEN_FILE: &str = "events.seen";
+
+/// Kind of the event a guarded command writes when it runs while the
+/// project's `DISABLED` marker is set, whoever wrote the marker.
+pub const UNPROTECTED_RUN: &str = "unprotected-run";
 
 /// One parsed log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +64,13 @@ pub fn record(home: &Path, kind: &str, project: Option<&Path>, detail: &str) -> 
         .with_context(|| format!("open {}", path.display()))?;
     // One `write` on an `O_APPEND` descriptor keeps concurrent lines whole.
     file.write_all(line.as_bytes())
-        .with_context(|| format!("append to {}", path.display()))
+        .with_context(|| format!("append to {}", path.display()))?;
+    // The copy a same-user process cannot edit. The line above is the record
+    // that decides whether a command may run; a copy that cannot be made never
+    // blocks one (the daemon says at start whether copies are reaching the log).
+    let project = project.map(|path| path.to_string_lossy());
+    let _ = crate::syslog::mirror(kind, project.as_deref().unwrap_or_default(), detail);
+    Ok(())
 }
 
 /// Append one event, saying so on stderr if that fails. For actions that do
@@ -64,6 +79,61 @@ pub fn record_best_effort(home: &Path, kind: &str, project: Option<&Path>, detai
     if let Err(error) = record(home, kind, project, detail) {
         eprintln!("flash: could not record {kind} in {FILE}: {error:#}");
     }
+}
+
+/// What the Flash home says about where the daemon stopped reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    /// A position was saved.
+    Saved(u64),
+    /// There is no position file.
+    Absent,
+    /// There is a position file that does not hold a number.
+    Unreadable,
+}
+
+/// The saved position, told apart from a missing or damaged one.
+pub fn position(home: &Path) -> Position {
+    match fs::read_to_string(home.join(SEEN_FILE)) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_or(Position::Unreadable, Position::Saved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Position::Absent,
+        Err(_) => Position::Unreadable,
+    }
+}
+
+/// Where the daemon stopped reading last time, if it saved a position that
+/// can be read. A missing or unreadable file is `None`.
+pub fn saved_offset(home: &Path) -> Option<u64> {
+    match position(home) {
+        Position::Saved(offset) => Some(offset),
+        Position::Absent | Position::Unreadable => None,
+    }
+}
+
+/// Whether a daemon has ever run in this home: its lock file is created by the
+/// first one and kept. A daemon asks before it takes the lock itself.
+pub fn daemon_ran_before(home: &Path) -> bool {
+    home.join("DAEMON_LOCK").exists()
+}
+
+/// Called by `flash setup`: if no daemon has run and no position is saved,
+/// start the daemon's first read at the end of the log as it is now. An old
+/// log is not replayed on install, and what is recorded between setup and the
+/// daemon's first start is announced instead of skipped. An existing position,
+/// readable or not, is left alone, as is the home of a daemon that has run.
+pub fn seed_position(home: &Path) -> Result<()> {
+    if daemon_ran_before(home) || position(home) != Position::Absent {
+        return Ok(());
+    }
+    save_offset(home, len(home))
+}
+
+/// Save how far the daemon has read, so a restart can pick up from there.
+pub fn save_offset(home: &Path, offset: u64) -> Result<()> {
+    crate::project::write_private_atomic(&home.join(SEEN_FILE), offset.to_string().as_bytes())
 }
 
 /// Size of the log, or 0 if there is none.
@@ -170,9 +240,54 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_position_round_trips_and_a_bad_one_is_none() {
+        let home = tempdir().expect("temp dir");
+        assert_eq!(saved_offset(home.path()), None);
+        save_offset(home.path(), 1234).expect("save");
+        assert_eq!(saved_offset(home.path()), Some(1234));
+        save_offset(home.path(), 7).expect("save again");
+        assert_eq!(saved_offset(home.path()), Some(7));
+        fs::write(home.path().join(SEEN_FILE), b"not a number").expect("corrupt");
+        assert_eq!(saved_offset(home.path()), None);
+    }
+
+    #[test]
     fn a_missing_log_is_empty() {
         let home = tempdir().expect("temp dir");
         assert_eq!(read_since(home.path(), 5).expect("read"), (Vec::new(), 0));
         assert_eq!(len(home.path()), 0);
+    }
+
+    #[test]
+    fn a_position_is_saved_absent_or_unreadable() {
+        let home = tempdir().expect("temp dir");
+        assert_eq!(position(home.path()), Position::Absent);
+        fs::write(home.path().join(SEEN_FILE), b"nope").expect("corrupt");
+        assert_eq!(position(home.path()), Position::Unreadable);
+        save_offset(home.path(), 9).expect("save");
+        assert_eq!(position(home.path()), Position::Saved(9));
+    }
+
+    #[test]
+    fn seeding_starts_at_the_end_of_the_log_once_and_only_before_the_daemon_ran() {
+        let home = tempdir().expect("temp dir");
+        record(home.path(), "on", None, "").expect("record");
+        seed_position(home.path()).expect("seed");
+        assert_eq!(saved_offset(home.path()), Some(len(home.path())));
+        // An existing position, even an unreadable one, is not replaced.
+        record(home.path(), "off", None, "").expect("record");
+        seed_position(home.path()).expect("seed again");
+        assert_ne!(saved_offset(home.path()), Some(len(home.path())));
+        fs::write(home.path().join(SEEN_FILE), b"nope").expect("corrupt");
+        seed_position(home.path()).expect("seed corrupt");
+        assert_eq!(position(home.path()), Position::Unreadable);
+        // A daemon that ran before has its own record; setup does not hide a gap.
+        let other = tempdir().expect("temp dir");
+        record(other.path(), "on", None, "").expect("record");
+        fs::write(other.path().join("DAEMON_LOCK"), b"").expect("lock");
+        seed_position(other.path()).expect("seed after a run");
+        assert_eq!(position(other.path()), Position::Absent);
+        assert!(daemon_ran_before(other.path()));
+        assert!(!daemon_ran_before(home.path()));
     }
 }

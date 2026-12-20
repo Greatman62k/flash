@@ -168,6 +168,48 @@ fn setup_and_auto_enroll_protect_the_first_guarded_command() {
     );
 }
 
+fn run_on_without_a_daemon(temp: &tempfile::TempDir, flash_home: &Path) -> std::process::Output {
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", flash_home)
+        .arg("on")
+        .output()
+        .expect("run flash on")
+}
+
+/// The baseline is saved and guarded Git commands checkpoint, but nothing
+/// watches the files. That is `flash status` exit 4, so `flash on` says the
+/// same instead of the generic 1 that also means "nothing was saved".
+#[test]
+fn on_without_a_daemon_exits_4_when_the_guard_wrapper_is_installed() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, _paths) = setup_machine_for(&temp);
+    let on = run_on_without_a_daemon(&temp, &flash_home);
+    assert_eq!(on.status.code(), Some(4), "{on:?}");
+    let stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        stdout.contains("baseline saved; watcher not active"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("flash: protecting"), "{stdout}");
+}
+
+#[test]
+fn on_without_a_daemon_or_guard_wrapper_still_exits_1() {
+    let temp = tempdir().expect("temp dir");
+    let (flash_home, _paths) = setup_machine_for(&temp);
+    fs::remove_file(flash_home.join("bin/git")).expect("remove wrapper");
+    let on = run_on_without_a_daemon(&temp, &flash_home);
+    assert_eq!(on.status.code(), Some(1), "{on:?}");
+    let stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        stdout.contains("baseline saved; watcher not active"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn on_and_off_control_project_protection() {
     let temp = tempdir().expect("temp dir");

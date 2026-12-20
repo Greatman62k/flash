@@ -358,3 +358,76 @@ fn doctor_json_reports_checks_and_problems() {
         })
     }));
 }
+
+const SSH_PROBE: &str = "sshd-style bash (bash -c over ssh)";
+
+fn check_state(value: &serde_json::Value, name: &str) -> Option<String> {
+    value["checks"]
+        .as_array()?
+        .iter()
+        .find(|check| check["name"] == name)
+        .and_then(|check| check["state"].as_str().map(str::to_string))
+}
+
+fn doctor_json(
+    home: &Path,
+    flash_home: &Path,
+    workspace: &Path,
+    service_bin: &Path,
+    system_bin: Option<&Path>,
+) -> serde_json::Value {
+    let output = doctor_command(home, flash_home, workspace, service_bin, system_bin, true)
+        .arg("--json")
+        .output()
+        .expect("run doctor --json");
+    serde_json::from_slice(&output.stdout).expect("parse doctor JSON")
+}
+
+#[test]
+fn doctor_probes_bash_run_the_way_sshd_runs_a_remote_command() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin, system_bin) = setup_doctor_env(&temp);
+    let value = doctor_json(
+        &home,
+        &flash_home,
+        &workspace,
+        &service_bin,
+        Some(&system_bin),
+    );
+    let state = check_state(&value, SSH_PROBE);
+    assert!(
+        matches!(state.as_deref(), Some("ok" | "skip")),
+        "{state:?} in {value}"
+    );
+}
+
+/// With `SSH_CLIENT` set, bash reads `~/.bashrc` and ignores `BASH_ENV`, so a
+/// `.bashrc` without the Flash hook leaves a remote command on real Git even
+/// though plain `bash -c` is covered. Not every bash build does this.
+#[test]
+fn a_bashrc_without_the_hook_is_reported_only_for_the_sshd_style_mode() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, workspace, service_bin, _) = setup_doctor_env(&temp);
+    let marker = home.join("bashrc-was-read");
+    write_file(
+        &home.join(".bashrc"),
+        format!("touch '{}'\n", marker.display()).as_bytes(),
+    );
+    let probe = Command::new("bash")
+        .args(["-c", "true"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("SSH_CLIENT", "127.0.0.1 40000 22")
+        .status()
+        .expect("run bash");
+    if !probe.success() || !marker.exists() {
+        return; // this bash does not treat `bash -c` over ssh specially
+    }
+    let value = doctor_json(&home, &flash_home, &workspace, &service_bin, None);
+    assert_eq!(check_state(&value, SSH_PROBE).as_deref(), Some("fail"));
+    assert_eq!(
+        check_state(&value, "Non-interactive bash (bash -c)").as_deref(),
+        Some("ok")
+    );
+}

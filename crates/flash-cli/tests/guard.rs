@@ -18,6 +18,8 @@ use flash_engine::history::latest_guard_snapshot;
 use flash_engine::restore::restore_to_new_dir;
 use tempfile::{TempDir, tempdir};
 
+mod common;
+
 fn find_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
     let wrapper_dir = std::env::var_os("FLASH_HOME").map(|home| PathBuf::from(home).join("bin"));
@@ -95,6 +97,7 @@ fn break_vault(vault_root: &Path) {
 
 fn guarded_command(home: &Path, workspace: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_flash"));
+    common::without_ambient_tools(&mut command);
     command
         .arg0("git")
         .current_dir(workspace)
@@ -1918,6 +1921,120 @@ fn worktree_add_dash_capital_b_is_guarded_and_the_old_branch_tip_is_recoverable(
 
     assert_eq!(git_text(&workspace, &["rev-parse", "victim"]), head);
     assert_eq!(git_text(&recovered, &["rev-parse", "victim"]), old_tip);
+}
+
+/// Latest guard snapshot after running `git status` with the given variables.
+fn guard_snapshot_after_status(env: &[(&str, &str)]) -> bool {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("file.txt"), b"x").expect("write file");
+    let (home, _git_path) = setup_home(&temp);
+    let vault =
+        Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+    let mut command = guarded_command(&home, &workspace);
+    command.args(["status", "--short"]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().expect("run guarded status");
+    assert!(output.status.success(), "{env:?}");
+    latest_guard_snapshot(&vault)
+        .expect("latest guard")
+        .is_some()
+}
+
+#[test]
+fn an_ordinary_editor_and_pager_do_not_checkpoint_safe_commands() {
+    for env in [
+        &[("EDITOR", "vim"), ("PAGER", "less")][..],
+        &[("VISUAL", "code --wait"), ("GIT_PAGER", "less -FRX")][..],
+        &[("GIT_EDITOR", "true")][..],
+        &[("LESSOPEN", "| /usr/bin/lesspipe %s")][..],
+    ] {
+        assert!(
+            !guard_snapshot_after_status(env),
+            "git status took a checkpoint with {env:?}"
+        );
+    }
+}
+
+/// `git status` starts neither a pager nor an editor, so a pager or an editor
+/// that would run another program has nothing to run. The commands that can
+/// start one are covered in `classify.rs` and `typical_environment.rs`.
+#[test]
+fn a_pager_or_editor_that_runs_another_program_does_not_checkpoint_status() {
+    assert!(!guard_snapshot_after_status(&[("PAGER", "sh -c true")]));
+    assert!(!guard_snapshot_after_status(&[(
+        "EDITOR",
+        "/tmp/not-an-editor"
+    )]));
+}
+
+/// Before the editor and pager rule was narrowed, `git status` after a wipe
+/// took a Guard snapshot of the wiped tree, so `flash undo` had nothing to undo.
+#[test]
+fn undo_recovers_a_wipe_after_read_only_commands_with_an_editor_and_pager_set() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    init_repo(&workspace);
+    fs::write(workspace.join("tracked.txt"), b"committed").expect("write tracked");
+    assert!(git(&workspace, &["add", "tracked.txt"]).status.success());
+    assert!(
+        git(&workspace, &["commit", "-m", "initial"])
+            .status
+            .success()
+    );
+    fs::write(workspace.join("tracked.txt"), b"uncommitted edit").expect("edit tracked");
+    fs::write(workspace.join("notes.txt"), b"untracked notes").expect("write untracked");
+    fs::write(workspace.join(".gitignore"), b".env\n").expect("write ignore");
+    fs::write(workspace.join(".env"), b"SECRET=1").expect("write ignored file");
+
+    let (home, _git_path) = setup_home(&temp);
+    Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("create vault");
+
+    let guarded = |args: &[&str]| {
+        let output = guarded_command(&home, &workspace)
+            .args(args)
+            .env("EDITOR", "vim")
+            .env("PAGER", "less")
+            .output()
+            .expect("run guarded command");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    guarded(&["reset", "--hard"]);
+    guarded(&["clean", "-fdx"]);
+    assert!(!workspace.join("notes.txt").exists());
+    assert!(!workspace.join(".env").exists());
+    guarded(&["status"]);
+    guarded(&["log", "--oneline"]);
+    guarded(&["diff"]);
+
+    let undo = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run flash undo");
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&undo.stdout),
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert!(undo.status.success(), "flash undo failed: {report}");
+    assert!(
+        report.contains("git clean -fdx"),
+        "undo should name the wipe, not a later read-only command: {report}"
+    );
+    assert_eq!(
+        fs::read(workspace.join("notes.txt")).expect("notes"),
+        b"untracked notes"
+    );
+    assert_eq!(fs::read(workspace.join(".env")).expect("env"), b"SECRET=1");
 }
 
 #[cfg(unix)]

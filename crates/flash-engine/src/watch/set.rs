@@ -319,7 +319,7 @@ impl WatchSet {
     }
 
     #[cfg(test)]
-    fn is_watching(&self, path: &Path) -> bool {
+    pub(super) fn is_watching(&self, path: &Path) -> bool {
         self.watched_dirs.contains(path)
     }
 

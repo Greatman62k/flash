@@ -17,10 +17,13 @@ use crate::vault::fs::{
     rename_temp_unsynced_dir, unique_temp_path, write_atomic, write_atomic_path_unsynced,
 };
 use crate::vault::snapshot::{decode_snapshot, encode_snapshot};
+use crate::vault::sparse::{self, Sparse};
 use crate::vault::tree::Tree;
 use crate::vault::verified;
 #[cfg(test)]
 pub(crate) use crate::vault::verified::clear_verified_object_cache_for_test;
+
+mod sparse_stored;
 
 const FORMAT_BODY: &str = "flash-vault\nversion=1\n";
 const FORMAT_VERSION: u8 = 1;
@@ -360,7 +363,26 @@ impl Vault {
         batch: Option<&BlobBatch>,
     ) -> Result<CapturedBlob> {
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
-            let (mut source_file, before) = open_source_nofollow(source)?;
+            let (mut source_file, before, sparse) = open_source_nofollow(source)?;
+            if let Some(sparse) = sparse {
+                // Saving a sparse file would store its holes as zeros, unless
+                // the vault already holds its content, which takes no space.
+                match self.capture_stored_sparse(
+                    &mut source_file,
+                    source,
+                    before,
+                    sparse.logical,
+                )? {
+                    sparse_stored::Stored::Blob(captured) => return Ok(captured),
+                    sparse_stored::Stored::Missing => return Err(sparse.into_error(source)),
+                    sparse_stored::Stored::Unstable if attempt + 1 == MAX_CAPTURE_ATTEMPTS => {
+                        return Err(Error::UnstableFile {
+                            path: source.to_path_buf(),
+                        });
+                    }
+                    sparse_stored::Stored::Unstable => continue,
+                }
+            }
             let temp =
                 copy_source_to_temp(&mut source_file, &self.object_dir(ObjectKind::Blob), source)?;
             platform::set_private_file(temp.path())
@@ -370,29 +392,7 @@ impl Vault {
 
             // Check both the opened descriptor and the path after hashing so
             // writes, replacements and symlink swaps are treated as unstable.
-            let after_fd = source_file
-                .metadata()
-                .map_err(|error| capture_source_error("stat", source, error))?;
-            let after_fd = FileFingerprint::from_metadata(&after_fd);
-            let after_path = match fs::symlink_metadata(source) {
-                Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
-                    return Err(Error::WorkspaceChanged {
-                        path: source.to_path_buf(),
-                    });
-                }
-                Ok(metadata) if metadata.is_file() => FileFingerprint::from_metadata(&metadata),
-                Ok(_) => {
-                    return Err(Error::NotRegularFile {
-                        path: source.to_path_buf(),
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(Error::WorkspaceChanged {
-                        path: source.to_path_buf(),
-                    });
-                }
-                Err(error) => return Err(io_error("stat", source, error)),
-            };
+            let (after_fd, after_path) = current_fingerprints(source, &source_file)?;
 
             if before != after_fd || before != after_path {
                 if attempt + 1 == MAX_CAPTURE_ATTEMPTS {
@@ -913,7 +913,38 @@ pub(crate) fn pin_is_active_in_process(path: &Path) -> bool {
     }
 }
 
-fn open_source_nofollow(source: &Path) -> Result<(File, FileFingerprint)> {
+/// The fingerprints of an open source file and of its path, for comparing with
+/// the one taken when it was opened.
+fn current_fingerprints(source: &Path, file: &File) -> Result<(FileFingerprint, FileFingerprint)> {
+    let after_fd = file
+        .metadata()
+        .map_err(|error| capture_source_error("stat", source, error))?;
+    let after_fd = FileFingerprint::from_metadata(&after_fd);
+    let after_path = match fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
+            return Err(Error::WorkspaceChanged {
+                path: source.to_path_buf(),
+            });
+        }
+        Ok(metadata) if metadata.is_file() => FileFingerprint::from_metadata(&metadata),
+        Ok(_) => {
+            return Err(Error::NotRegularFile {
+                path: source.to_path_buf(),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::WorkspaceChanged {
+                path: source.to_path_buf(),
+            });
+        }
+        Err(error) => return Err(io_error("stat", source, error)),
+    };
+    Ok((after_fd, after_path))
+}
+
+/// Open a capture source without following symlinks. The third value is set
+/// when the file is sparse, so the caller can decide what to do about it.
+fn open_source_nofollow(source: &Path) -> Result<(File, FileFingerprint, Option<Sparse>)> {
     let before = fs::symlink_metadata(source)
         .map_err(|error| capture_source_error("stat", source, error))?;
     if before.file_type().is_symlink() || before.is_dir() {
@@ -959,7 +990,11 @@ fn open_source_nofollow(source: &Path) -> Result<(File, FileFingerprint)> {
             .metadata()
             .map_err(|error| capture_source_error("stat", source, error))?;
         if metadata.is_file() {
-            return Ok((file, FileFingerprint::from_metadata(&metadata)));
+            // Note a file whose holes would be saved as zeros. Leaves the
+            // offset at the start, where the copy begins.
+            let mut file = file;
+            let sparse = sparse::inspect(&mut file, metadata.len(), source)?;
+            return Ok((file, FileFingerprint::from_metadata(&metadata), sparse));
         }
         Err(non_regular_source_error(source))
     }
@@ -975,7 +1010,7 @@ fn open_source_nofollow(source: &Path) -> Result<(File, FileFingerprint)> {
                 path: source.to_path_buf(),
             });
         }
-        Ok((file, FileFingerprint::from_metadata(&metadata)))
+        Ok((file, FileFingerprint::from_metadata(&metadata), None))
     }
 }
 

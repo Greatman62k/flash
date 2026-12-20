@@ -170,3 +170,40 @@ fn an_unmapped_runtime_uid_cannot_create_its_own_system_home_pin() {
         "preflight must not partially install"
     );
 }
+
+#[test]
+fn setup_marks_where_the_daemon_will_start_reading_the_event_log() {
+    let temp = tempdir().expect("temp dir");
+    let home = temp.path().join("flash-home");
+    let trust_dir = temp.path().join("trust");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&trust_dir).expect("trust dir");
+    fs::write(trust_dir.join("HOME"), format!("{}\n", home.display())).expect("register home");
+    let old = b"1\toff\t/w/old\t\n";
+    fs::write(home.join("events.log"), old).expect("an old log");
+
+    let setup = setup_command(&home, &trust_dir, &["setup", "--no-service"]);
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    let seen = fs::read_to_string(home.join("events.seen")).expect("setup saves a position");
+    assert_eq!(seen.trim(), old.len().to_string());
+
+    // Running setup again does not move it past what the daemon has not read.
+    fs::write(
+        home.join("events.log"),
+        [&old[..], b"2\toff\t/w/new\t\n"].concat(),
+    )
+    .expect("log");
+    let again = setup_command(&home, &trust_dir, &["setup", "--no-service"]);
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    let seen = fs::read_to_string(home.join("events.seen")).expect("position kept");
+    assert_eq!(seen.trim(), old.len().to_string());
+}

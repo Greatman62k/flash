@@ -1,9 +1,11 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
@@ -16,6 +18,25 @@ use crate::vault::{EntryKind, ObjectKind, Vault};
 use super::SnapshotFile;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static RESTORE_FILE_SYNCS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static RESTORE_BATCH_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn reset_restore_sync_counts() {
+    RESTORE_FILE_SYNCS.store(0, Ordering::Relaxed);
+    RESTORE_BATCH_SYNCS.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn restore_sync_counts() -> (usize, usize) {
+    (
+        RESTORE_FILE_SYNCS.load(Ordering::Relaxed),
+        RESTORE_BATCH_SYNCS.load(Ordering::Relaxed),
+    )
+}
 
 pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
     if target.as_os_str().is_empty() {
@@ -85,6 +106,9 @@ pub(super) fn prepare_new_target(target: &Path) -> Result<PathBuf> {
             reason: "target is not a directory",
         });
     }
+    // The target path has been validated as a real directory; a temporary file
+    // left by a killed restore at its root must not make a retry fail.
+    remove_stale_restore_temps(&absolute, &[]);
     let mut entries = fs::read_dir(&absolute).map_err(|error| io_error("read", target, error))?;
     if entries.next().is_some() {
         return Err(Error::TargetNotEmpty {
@@ -117,6 +141,7 @@ fn lexical_absolute(target: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(not(unix))]
 pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
     match write_snapshot_file_deferred(vault, root, file)? {
         Some(directory) => platform::sync_dir(&directory)
@@ -127,6 +152,7 @@ pub(super) fn write_snapshot_file(vault: &Vault, root: &Path, file: &SnapshotFil
 
 /// Write one entry without syncing its parent directory. The caller must sync
 /// every returned directory before reporting the batch successful.
+#[cfg(not(unix))]
 pub(super) fn write_snapshot_file_deferred(
     vault: &Vault,
     root: &Path,
@@ -144,6 +170,330 @@ pub(super) fn write_snapshot_file_deferred(
             write_symlink_atomic(root, &file.path, &link_target)
         }
     }
+}
+
+/// Remove temporary files left behind by an interrupted restore. A restore
+/// creates `.flash-restore-<pid>-<nanos>-<sequence>` next to each file it
+/// writes; a process killed before the rename leaves one there. Only names in
+/// that exact numeric shape are removed, only in directories the snapshot
+/// writes into, and never a path the snapshot itself contains.
+#[cfg(unix)]
+const RESTORE_BATCH_FILES: usize = 64;
+#[cfg(target_os = "linux")]
+const RESTORE_SYNC_BATCH_MIN: usize = 64;
+
+/// Stage restored files and sync them in batches instead of syncing every file
+/// before its rename. On Linux a batch of at least 64 files uses one `syncfs`
+/// per filesystem instead of one fsync per file; smaller batches and macOS
+/// keep per-file syncing. Renames happen only after the batch is durable.
+#[cfg(unix)]
+pub(super) struct RestoreBatch {
+    root: PathBuf,
+    root_fd: rustix::fd::OwnedFd,
+    pending: Vec<PendingWrite>,
+}
+
+#[cfg(unix)]
+struct PendingWrite {
+    parent_fd: rustix::fd::OwnedFd,
+    parent_path: PathBuf,
+    temp_name: OsString,
+    target_name: OsString,
+    temp_file: Option<fs::File>,
+}
+
+#[cfg(unix)]
+impl RestoreBatch {
+    pub(super) fn new(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_fd: open_root(root)?,
+            pending: Vec::new(),
+        })
+    }
+
+    pub(super) fn write_snapshot_file(
+        &mut self,
+        vault: &Vault,
+        file: &SnapshotFile,
+    ) -> Result<Option<PathBuf>> {
+        let result = (|| -> Result<Option<PathBuf>> {
+            let directory = match file.kind {
+                EntryKind::Directory => {
+                    create_directory(&self.root, &file.path)?;
+                    return Ok(None);
+                }
+                EntryKind::File | EntryKind::ExecutableFile => self.stage_file(vault, file)?,
+                EntryKind::Symlink => {
+                    let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
+                    let link_target = path_from_bytes(&bytes)?;
+                    self.stage_symlink(&file.path, &link_target)?
+                }
+            };
+            if self.pending.len() >= RESTORE_BATCH_FILES {
+                self.flush()?;
+            }
+            Ok(Some(directory))
+        })();
+        if result.is_err() {
+            // Earlier files in this batch were already staged; keep the
+            // documented partial-restore behaviour by committing them before
+            // returning the failure. The caller still gets the original error.
+            let _ = self.flush();
+        }
+        result
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        self.flush()
+    }
+
+    fn stage_file(&mut self, vault: &Vault, file: &SnapshotFile) -> Result<PathBuf> {
+        use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
+
+        let (parent, name) = split_parent(&file.path)?;
+        let parent_fd = open_subdir(&self.root_fd, &parent, true)?;
+        let temp_name = next_temp_name();
+        let temp_fd = openat(
+            &parent_fd,
+            &temp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|error| {
+            io_error(
+                "create temporary file",
+                &self.root.join(&file.path),
+                error.into(),
+            )
+        })?;
+        let mut temp_file = fs::File::from(temp_fd);
+        let object_path = vault.object_path(ObjectKind::Blob, file.id);
+        let result = (|| -> Result<()> {
+            let mut source = fs::File::open(&object_path)
+                .map_err(|error| io_error("open", &object_path, error))?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = source
+                    .read(&mut buffer)
+                    .map_err(|error| io_error("read", &object_path, error))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                temp_file
+                    .write_all(&buffer[..read])
+                    .map_err(|error| io_error("write", &self.root.join(&file.path), error))?;
+            }
+            let actual = ObjectId::from_bytes(*hasher.finalize().as_bytes());
+            if actual != file.id {
+                return Err(Error::CorruptObject {
+                    path: object_path,
+                    expected: file.id,
+                    actual,
+                });
+            }
+            fchmod(
+                &temp_file,
+                mode_from_u32(file.mode, &self.root.join(&file.path))?,
+            )
+            .map_err(|error| {
+                io_error(
+                    "set permissions on",
+                    &self.root.join(&file.path),
+                    error.into(),
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
+            return Err(error);
+        }
+        let parent_path = if parent.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(&parent)
+        };
+        self.pending.push(PendingWrite {
+            parent_fd,
+            parent_path: parent_path.clone(),
+            temp_name,
+            target_name: name,
+            temp_file: Some(temp_file),
+        });
+        Ok(parent_path)
+    }
+
+    fn stage_symlink(&mut self, relative: &Path, link_target: &Path) -> Result<PathBuf> {
+        use rustix::fs::symlinkat;
+
+        let (parent, name) = split_parent(relative)?;
+        let parent_fd = open_subdir(&self.root_fd, &parent, true)?;
+        let temp_name = next_temp_name();
+        let target_path = self.root.join(relative);
+        symlinkat(link_target, &parent_fd, &temp_name)
+            .map_err(|error| io_error("create symlink", &target_path, error.into()))?;
+        let parent_path = if parent.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(&parent)
+        };
+        self.pending.push(PendingWrite {
+            parent_fd,
+            parent_path: parent_path.clone(),
+            temp_name,
+            target_name: name,
+            temp_file: None,
+        });
+        Ok(parent_path)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        use rustix::fs::{AtFlags, renameat, unlinkat};
+
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        if let Err(error) = sync_pending(&mut pending, &self.root) {
+            cleanup_pending(&pending);
+            return Err(error);
+        }
+        for index in 0..pending.len() {
+            let item = &mut pending[index];
+            if let Err(error) = renameat(
+                &item.parent_fd,
+                &item.temp_name,
+                &item.parent_fd,
+                &item.target_name,
+            ) {
+                let target = item.parent_path.join(&item.target_name);
+                let _ = unlinkat(&item.parent_fd, &item.temp_name, AtFlags::empty());
+                for rest in &pending[index + 1..] {
+                    let _ = unlinkat(&rest.parent_fd, &rest.temp_name, AtFlags::empty());
+                }
+                return Err(io_error("rename", &target, error.into()));
+            }
+            item.temp_file = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreBatch {
+    fn drop(&mut self) {
+        cleanup_pending(&self.pending);
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_pending(pending: &[PendingWrite]) {
+    use rustix::fs::{AtFlags, unlinkat};
+
+    for item in pending {
+        let _ = unlinkat(&item.parent_fd, &item.temp_name, AtFlags::empty());
+    }
+}
+
+#[cfg(unix)]
+fn sync_pending(pending: &mut [PendingWrite], root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if pending.len() >= RESTORE_SYNC_BATCH_MIN {
+        let mut synced_devices = Vec::new();
+        for item in pending.iter() {
+            let stat = rustix::fs::fstat(&item.parent_fd)
+                .map_err(|error| io_error("stat", &item.parent_path, error.into()))?;
+            if synced_devices.contains(&stat.st_dev) {
+                continue;
+            }
+            #[cfg(test)]
+            RESTORE_BATCH_SYNCS.fetch_add(1, Ordering::Relaxed);
+            rustix::fs::syncfs(&item.parent_fd)
+                .map_err(|error| io_error("sync", root, error.into()))?;
+            synced_devices.push(stat.st_dev);
+        }
+        return Ok(());
+    }
+    let _ = root;
+    for item in pending.iter_mut() {
+        if let Some(file) = &item.temp_file {
+            #[cfg(test)]
+            RESTORE_FILE_SYNCS.fetch_add(1, Ordering::Relaxed);
+            platform::sync_file(file).map_err(|error| {
+                io_error("sync", &item.parent_path.join(&item.target_name), error)
+            })?;
+        }
+        item.temp_file = None;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_stale_restore_temps(root: &Path, files: &[SnapshotFile]) {
+    let mut directories = BTreeSet::new();
+    directories.insert(PathBuf::new());
+    for file in files {
+        if let Some(parent) = file.path.parent() {
+            directories.insert(parent.to_path_buf());
+        }
+    }
+    let snapshot_paths: HashSet<&Path> = files.iter().map(|file| file.path.as_path()).collect();
+    for relative in directories {
+        let directory = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&relative)
+        };
+        let Ok(metadata) = fs::symlink_metadata(&directory) else {
+            continue;
+        };
+        if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !is_restore_temp_name(&name) {
+                continue;
+            }
+            let relative_path = if relative.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                relative.join(&name)
+            };
+            if snapshot_paths.contains(relative_path.as_path()) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn is_restore_temp_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix(".flash-restore-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(pid), Some(nanos), Some(sequence), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [pid, nanos, sequence]
+        .into_iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 pub(super) fn apply_directory_modes(root: &Path, entries: &[&SnapshotFile]) -> Result<()> {
@@ -524,77 +874,6 @@ fn create_directory(root: &Path, relative: &Path) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn write_file_streaming(
-    vault: &Vault,
-    root: &Path,
-    file: &SnapshotFile,
-) -> Result<Option<PathBuf>> {
-    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
-
-    let root_fd = open_root(root)?;
-    let (parent, name) = split_parent(&file.path)?;
-    let parent_fd = open_subdir(&root_fd, &parent, true)?;
-    let temp_name = next_temp_name();
-    let temp_fd = openat(
-        &parent_fd,
-        &temp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|error| {
-        io_error(
-            "create temporary file",
-            &root.join(&file.path),
-            error.into(),
-        )
-    })?;
-    let mut temp_file = fs::File::from(temp_fd);
-    let object_path = vault.object_path(ObjectKind::Blob, file.id);
-
-    let result = (|| -> Result<Option<PathBuf>> {
-        let mut source =
-            fs::File::open(&object_path).map_err(|error| io_error("open", &object_path, error))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let read = source
-                .read(&mut buffer)
-                .map_err(|error| io_error("read", &object_path, error))?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            temp_file
-                .write_all(&buffer[..read])
-                .map_err(|error| io_error("write", &root.join(&file.path), error))?;
-        }
-        let actual = ObjectId::from_bytes(*hasher.finalize().as_bytes());
-        if actual != file.id {
-            return Err(Error::CorruptObject {
-                path: object_path,
-                expected: file.id,
-                actual,
-            });
-        }
-        fchmod(
-            &temp_file,
-            mode_from_u32(file.mode, &root.join(&file.path))?,
-        )
-        .map_err(|error| io_error("set permissions on", &root.join(&file.path), error.into()))?;
-        platform::sync_file(&temp_file)
-            .map_err(|error| io_error("sync", &root.join(&file.path), error))?;
-        drop(temp_file);
-        renameat(&parent_fd, &temp_name, &parent_fd, &name)
-            .map_err(|error| io_error("rename", &root.join(&file.path), error.into()))?;
-        Ok(Some(root.join(parent)))
-    })();
-    if result.is_err() {
-        let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
-    }
-    result
-}
-
 #[cfg(not(unix))]
 fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Result<()> {
     let target = root.join(&file.path);
@@ -605,28 +884,6 @@ fn write_file_streaming(vault: &Vault, root: &Path, file: &SnapshotFile) -> Resu
     let bytes = vault.read_object(ObjectKind::Blob, file.id)?;
     write_atomic_path(&target, &bytes)?;
     set_mode(root, &file.path, file.mode)
-}
-
-#[cfg(unix)]
-fn write_symlink_atomic(
-    root: &Path,
-    relative: &Path,
-    link_target: &Path,
-) -> Result<Option<PathBuf>> {
-    use rustix::fs::{AtFlags, renameat, symlinkat, unlinkat};
-
-    let root_fd = open_root(root)?;
-    let (parent, name) = split_parent(relative)?;
-    let parent_fd = open_subdir(&root_fd, &parent, true)?;
-    let temp_name = next_temp_name();
-    let target_path = root.join(relative);
-    symlinkat(link_target, &parent_fd, &temp_name)
-        .map_err(|error| io_error("create symlink", &target_path, error.into()))?;
-    if let Err(error) = renameat(&parent_fd, &temp_name, &parent_fd, &name) {
-        let _ = unlinkat(&parent_fd, &temp_name, AtFlags::empty());
-        return Err(io_error("rename symlink", &target_path, error.into()));
-    }
-    Ok(Some(root.join(parent)))
 }
 
 #[cfg(not(unix))]

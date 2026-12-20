@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::platform;
-use crate::vault::Vault;
 use crate::vault::fs::write_atomic_path_unsynced;
+use crate::vault::{Vault, quota};
 use crate::watch::WatcherStatus;
 
 /// Health summary for one project vault.
@@ -47,6 +47,7 @@ pub fn project_status(
         .map(|status| status.skipped_files.clone())
         .unwrap_or_default();
     let health = watcher_health(watcher.as_ref(), now_ms, max_watcher_age_ms);
+    let disk_bytes = cached_directory_size(vault, now_ms)?;
     let (protected, reason) = if low_disk {
         (
             false,
@@ -55,6 +56,9 @@ pub fn project_status(
                 free_bytes / (1024 * 1024)
             )),
         )
+    } else if let Some(problem) = quota::problem_for_status(vault, disk_bytes) {
+        // A checkpoint is refused, so guarded commands are blocked: not protected.
+        (false, Some(problem))
     } else {
         (health.protected, health.reason)
     };
@@ -73,7 +77,7 @@ pub fn project_status(
         watch_error: health.watch_error,
         tracked_files_error: health.tracked_files_error,
         status_error: health.status_error,
-        disk_bytes: cached_directory_size(vault, now_ms)?,
+        disk_bytes,
         free_bytes,
         low_disk,
         skipped_files,
@@ -258,7 +262,7 @@ fn cached_directory_size(vault: &Vault, now_ms: u64) -> Result<u64> {
     Ok(bytes)
 }
 
-fn directory_size(path: &Path) -> Result<u64> {
+pub(crate) fn directory_size(path: &Path) -> Result<u64> {
     let mut total: u64 = 0;
     let entries = fs::read_dir(path).map_err(|error| Error::Io {
         action: "read",

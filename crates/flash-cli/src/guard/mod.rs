@@ -1,6 +1,7 @@
 //! Git guard entry point.
 
 mod aliases;
+mod ambient;
 mod branch;
 pub mod classify;
 mod config;
@@ -8,6 +9,7 @@ pub(crate) mod hint;
 pub(crate) mod linked_worktree;
 mod locks;
 mod options;
+mod reach;
 mod rules;
 pub mod run;
 

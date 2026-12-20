@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -263,5 +263,51 @@ fn stopping_the_loop_writes_the_verified_record_it_was_holding() {
     assert!(
         bytes.windows(32).any(|window| window == edited.as_bytes()),
         "new object never written"
+    );
+}
+
+fn recreated_directory_state() -> (Fixture, LoopState, PathBuf) {
+    let fx = fixture();
+    let bulk = fx.workspace.join("bulk");
+    fs::create_dir_all(bulk.join("old")).expect("create bulk");
+    fs::write(bulk.join("old/file.txt"), b"old").expect("write old");
+    let mut state = state(&fx);
+    assert!(state.is_watching(&bulk), "bulk should be watched at start");
+    assert!(state.save_and_report(true, &[]));
+    state.force_full_save = false;
+
+    // A restore deletes and recreates bulk/ while the event queue overflows,
+    // so no create event reaches WatchSet and its watch is stale.
+    fs::remove_dir_all(&bulk).expect("remove bulk");
+    fs::create_dir_all(bulk.join("new")).expect("recreate bulk");
+    fs::write(bulk.join("new/file.txt"), b"new").expect("write new");
+    assert!(
+        !state.is_watching(&bulk.join("new")),
+        "the old watch set must not know the recreated child yet"
+    );
+    (fx, state, bulk)
+}
+
+#[test]
+fn an_overflow_full_scan_rearms_watches_for_recreated_directories() {
+    let (_fx, mut state, bulk) = recreated_directory_state();
+    state.overflow.store(true, Ordering::Relaxed);
+    state.maybe_save(Instant::now());
+    assert!(state.force_full_save, "overflow must force a full scan");
+    state.attempt_save(Instant::now());
+    assert!(
+        state.is_watching(&bulk.join("new")),
+        "watches were not rebuilt after an overflow-triggered full scan"
+    );
+}
+
+#[test]
+fn a_periodic_rescan_rearms_watches_for_recreated_directories() {
+    let (_fx, mut state, bulk) = recreated_directory_state();
+    state.last_full_scan = long_ago();
+    state.maybe_rescan(Instant::now(), Duration::from_secs(600));
+    assert!(
+        state.is_watching(&bulk.join("new")),
+        "watches were not rebuilt after the periodic rescan"
     );
 }

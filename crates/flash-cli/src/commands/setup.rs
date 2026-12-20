@@ -189,6 +189,10 @@ pub(crate) fn run_setup_for_home(
             trust::register_system_home(&paths.flash_home)
         })?;
     }
+    // The daemon's first start reads the event log from here.
+    if let Err(error) = crate::events::seed_position(&paths.flash_home) {
+        eprintln!("flash: could not save the event log position: {error:#}");
+    }
     if no_service {
         ui.long_step("Recording that no background service was requested", || {
             crate::setup::mark_service_skipped(&paths.flash_home)

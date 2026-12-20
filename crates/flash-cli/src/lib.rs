@@ -22,6 +22,7 @@ pub mod service;
 pub mod setup;
 mod shell_probe;
 mod shim;
+mod syslog;
 pub mod time;
 pub mod trust;
 pub mod uninstall;

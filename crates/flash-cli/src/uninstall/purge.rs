@@ -10,7 +10,9 @@ const PURGE_FILES: &[&str] = &[
     "real-git",
     "real-git.verified",
     "SERVICE_SKIPPED",
+    "SYSTEM_WRAPPER",
     "events.log",
+    "events.seen",
     "DAEMON",
     "DAEMON_LOCK",
 ];

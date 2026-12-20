@@ -110,6 +110,29 @@ pub enum Error {
         required: u64,
     },
     #[error(
+        "vault at {path} uses {used} bytes, which is at or over its size limit of {limit} bytes (set by MAX_BYTES in the vault directory); raise or remove it with `flash limit` and retry"
+    )]
+    VaultOverLimit {
+        path: PathBuf,
+        used: u64,
+        limit: u64,
+    },
+
+    #[error(
+        "cannot use the size limit in {path}: {reason}; set a valid one with `flash limit SIZE`, or remove it with `flash limit --remove`"
+    )]
+    InvalidVaultLimit { path: PathBuf, reason: &'static str },
+
+    #[error(
+        "{path} is a sparse file, {logical} bytes long with {holes} bytes of holes, which Flash would save as zeros; move it out of the workspace or shrink it, then retry"
+    )]
+    SparseFile {
+        path: PathBuf,
+        logical: u64,
+        holes: u64,
+    },
+
+    #[error(
         "workspace changed while the checkpoint was being built at {path}; retry after writes stop"
     )]
     WorkspaceChanged { path: PathBuf },

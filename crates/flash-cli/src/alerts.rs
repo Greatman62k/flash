@@ -5,13 +5,30 @@
 //!
 //! - a project's `DISABLED` or `ALLOW_ONCE` marker appears;
 //! - a project's vault is deleted or the project is no longer enrolled;
-//! - the Git wrapper or `real-git` is missing from the home;
+//! - the Git wrapper or `real-git` is missing from the home, or the wrapper no
+//!   longer leads to this Flash binary, or was swapped and put back between two
+//!   passes, or the system wrapper once seen is gone or redirected;
 //! - the home registration is missing, unreadable or names another home;
-//! - `events.log` records `off`, `allow-once`, `allow-once-used` or
-//!   `home-mismatch`.
+//! - `events.log` records `off`, `allow-once`, `allow-once-used`,
+//!   `unprotected-run` or `home-mismatch`.
 //!
 //! The command-line tools write their event before they touch a marker. A
 //! marker that no event explains was written by hand, and the alert says so.
+//!
+//! A guarded command that runs while a marker is set writes `unprotected-run`
+//! itself, so a marker that is set and cleared between two passes (touch, run,
+//! rm) is still reported. While protection stays off the daemon says so for the
+//! first run, then once per window with a count, not once per command.
+//!
+//! The daemon saves how far it has read `events.log` (`events.seen`) after each
+//! pass. When it starts it announces what was recorded since, so stopping the
+//! daemon first does not hide a run from the user: the first few are announced
+//! and the rest counted. `flash setup` saves the log's length as the starting
+//! position, so the first start announces what came after setup and not an old
+//! log. A missing or unreadable position is a first start only if no daemon has
+//! run in this home; otherwise it is treated as lost: the daemon says so and
+//! checks the whole log, because skipping the gap is what deleting the file
+//! would be for.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,8 +39,25 @@ use crate::notify;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
 
+mod runs;
+mod wrapper;
+
 /// How long an event stays available to explain a marker.
 const EXPLAIN_FOR: Duration = Duration::from_secs(30);
+
+/// When the daemon starts and finds events it missed, this many are announced
+/// one by one; the rest are counted.
+const MISSED_LIMIT: usize = 5;
+
+/// Added to what is announced from a log the daemon was not running to watch.
+const MISSED_NOTE: &str = " (recorded while the Flash service was not running)";
+
+/// Said when the wrapper exists but no longer leads to this Flash binary.
+const REDIRECTED_TITLE: &str = "Flash Git wrapper was redirected";
+
+/// Said when the saved position is gone but a daemon has run before.
+const LOST_TITLE: &str = "Flash lost its place in the event log";
+const LOST_BODY: &str = "events.seen was missing or unreadable, so the whole of events.log was checked; older events may be announced again";
 
 type Sink = Box<dyn FnMut(&str, &str)>;
 
@@ -38,11 +72,28 @@ pub struct Alerts {
     explained: HashMap<String, Instant>,
     /// Vault and workspace of every project seen enrolled.
     known: HashMap<PathBuf, PathBuf>,
+    /// Last notice about unprotected runs, by project.
+    run_notices: HashMap<String, runs::RunNotice>,
+    /// The next read follows a restart: what it finds was missed.
+    missed: bool,
+    /// A daemon had run in this home before this one started.
+    ran_before: bool,
+    /// The saved position was gone although a daemon had run: say so.
+    lost: bool,
+    /// The position last written to `events.seen`.
+    saved: Option<u64>,
+    save_warned: bool,
+    /// Where the optional system Git wrapper would be, if it is watched.
+    system_dir: Option<PathBuf>,
+    /// How each watched wrapper looked on the last pass it looked right.
+    identities: HashMap<&'static str, wrapper::Identity>,
 }
 
 impl Default for Alerts {
     fn default() -> Self {
-        Self::with_sink(Box::new(notify::send))
+        let mut alerts = Self::with_sink(Box::new(notify::send));
+        alerts.watch_system_wrapper(crate::setup::system_bin_dir());
+        alerts
     }
 }
 
@@ -55,7 +106,22 @@ impl Alerts {
             active: HashSet::new(),
             explained: HashMap::new(),
             known: HashMap::new(),
+            run_notices: HashMap::new(),
+            missed: false,
+            ran_before: false,
+            lost: false,
+            saved: None,
+            save_warned: false,
+            system_dir: None,
+            identities: HashMap::new(),
         }
+    }
+
+    /// Say whether a daemon had run in this home before this one started. It
+    /// decides what a missing position means, so it must be read before the
+    /// daemon takes its lock.
+    pub fn set_ran_before(&mut self, ran_before: bool) {
+        self.ran_before = ran_before;
     }
 
     /// Run one pass. `trust_dir` is the per-user registration directory, if the
@@ -69,13 +135,33 @@ impl Alerts {
     ) {
         let first = !self.started;
         if first {
-            // Old events were already seen by whoever was around; start at the end.
-            self.offset = events::len(home);
+            // Resume where the last run stopped. With nothing saved and no
+            // daemon ever run this is the first start: begin at the end. With
+            // nothing saved after a daemon ran, the gap is unknown: read it all.
+            match events::position(home) {
+                events::Position::Saved(offset) => {
+                    self.saved = Some(offset);
+                    self.missed = true;
+                    self.offset = offset;
+                }
+                _ if self.ran_before => {
+                    self.saved = None;
+                    self.missed = true;
+                    self.lost = true;
+                    self.offset = 0;
+                }
+                _ => {
+                    self.saved = None;
+                    self.missed = false;
+                    self.offset = events::len(home);
+                }
+            }
             self.started = true;
         }
         self.explained
             .retain(|_, seen| now.duration_since(*seen) < EXPLAIN_FOR);
         self.read_events(home, now);
+        self.report_held_back_runs(now);
 
         for project in projects {
             self.known
@@ -106,6 +192,28 @@ impl Alerts {
         }
         self.vanished(projects);
         self.home_problems(home, trust_dir);
+        self.watch_home_wrapper(home);
+        self.watch_system(home);
+        self.save_position(home);
+    }
+
+    /// Remember how far the log has been read and announced, after the
+    /// announcements, so a stop in between repeats a notice instead of losing it.
+    fn save_position(&mut self, home: &Path) {
+        if self.saved == Some(self.offset) {
+            return;
+        }
+        match events::save_offset(home, self.offset) {
+            Ok(()) => self.saved = Some(self.offset),
+            Err(error) if !self.save_warned => {
+                self.save_warned = true;
+                eprintln!(
+                    "flash: daemon: could not save its position in {}: {error:#}; events recorded while it is stopped will not be announced",
+                    events::SEEN_FILE
+                );
+            }
+            Err(_) => {}
+        }
     }
 
     fn read_events(&mut self, home: &Path, now: Instant) {
@@ -113,37 +221,69 @@ impl Alerts {
             return;
         };
         self.offset = next;
+        if std::mem::take(&mut self.missed) {
+            if std::mem::take(&mut self.lost) {
+                (self.sink)(LOST_TITLE, LOST_BODY);
+            }
+            self.announce_missed(&events, now);
+            return;
+        }
         for event in events {
-            self.announce(&event, now);
+            self.announce(&event, now, "");
         }
     }
 
-    fn announce(&mut self, event: &Event, now: Instant) {
+    /// Events from while the daemon was stopped: the first few one by one, then
+    /// a count, so a long outage is not a flood of notifications.
+    fn announce_missed(&mut self, events: &[Event], now: Instant) {
+        let mut shown = 0;
+        let mut counted = 0;
+        for event in events.iter().filter(|event| is_announced(&event.kind)) {
+            if shown < MISSED_LIMIT {
+                shown += 1;
+                self.announce(event, now, MISSED_NOTE);
+            } else {
+                counted += 1;
+            }
+        }
+        if counted > 0 {
+            (self.sink)(
+                "Flash: more events were recorded while the service was not running",
+                &format!("{counted} more; see {} in the Flash home", events::FILE),
+            );
+        }
+    }
+
+    fn announce(&mut self, event: &Event, now: Instant, note: &str) {
         let project = &event.project;
         match event.kind.as_str() {
             "off" => {
                 self.explained.insert(format!("disabled:{project}"), now);
-                (self.sink)("Flash protection turned OFF", project);
+                (self.sink)("Flash protection turned OFF", &format!("{project}{note}"));
             }
             "allow-once" => {
                 self.explained.insert(format!("allow-once:{project}"), now);
                 (self.sink)(
                     "Flash: one Git command approved to run unprotected",
-                    project,
+                    &format!("{project}{note}"),
                 );
             }
             "allow-once-used" => (self.sink)(
                 "Flash: a Git command ran without a checkpoint",
-                &format!("{project}: {}", event.detail),
+                &format!("{project}: {}{note}", event.detail),
             ),
+            events::UNPROTECTED_RUN => self.unprotected_run(event, now, note),
             "home-mismatch" => (self.sink)(
                 "Flash ignored a redirected FLASH_HOME",
                 &format!(
-                    "a command tried to use another Flash home ({})",
+                    "a command tried to use another Flash home ({}){note}",
                     event.detail
                 ),
             ),
-            "real-git-fallback" => (self.sink)("Flash recovered the Git executable", &event.detail),
+            "real-git-fallback" => (self.sink)(
+                "Flash recovered the Git executable",
+                &format!("{}{note}", event.detail),
+            ),
             _ => {}
         }
     }
@@ -208,8 +348,9 @@ impl Alerts {
 
     fn home_problems(&mut self, home: &Path, trust_dir: Option<&Path>) {
         let mut missing = Vec::new();
-        if std::fs::symlink_metadata(home.join("bin/git")).is_err() {
-            missing.push("the Git wrapper");
+        let wrapper_gone = wrapper_problem(&home.join("bin/git"));
+        if let Some(problem) = wrapper_gone {
+            missing.push(problem);
         }
         if !project::saved_real_git_is_usable(home) {
             missing.push("the saved real Git executable");
@@ -222,6 +363,12 @@ impl Alerts {
             )
         });
         self.condition("wrapper", "Flash Git wrapper is missing", wrapper);
+        // Only for a wrapper that exists: a missing one has its own notice above.
+        let redirected = match wrapper_gone {
+            None => wrapper::redirect(&home.join("bin/git")),
+            Some(_) => None,
+        };
+        self.condition("wrapper-target", REDIRECTED_TITLE, redirected);
 
         let registration = trust_dir.and_then(|dir| match trust::registered_home(Some(dir)) {
             Ok(None) => Some(trust::missing_registration_message(dir)),
@@ -253,6 +400,33 @@ impl Alerts {
             }
         }
     }
+}
+
+/// What is wrong with the wrapper, if anything. `symlink_metadata` succeeds on
+/// a dangling symlink, so a second lookup that follows the link tells a wrapper
+/// that exists from one whose target is gone.
+fn wrapper_problem(wrapper: &Path) -> Option<&'static str> {
+    match (
+        std::fs::symlink_metadata(wrapper),
+        std::fs::metadata(wrapper),
+    ) {
+        (Err(_), _) => Some("the Git wrapper"),
+        (Ok(_), Err(_)) => Some("the Git wrapper (its link points to a missing file)"),
+        (Ok(_), Ok(_)) => None,
+    }
+}
+
+/// Whether an event of this kind is ever announced.
+fn is_announced(kind: &str) -> bool {
+    matches!(
+        kind,
+        "off"
+            | "allow-once"
+            | "allow-once-used"
+            | events::UNPROTECTED_RUN
+            | "home-mismatch"
+            | "real-git-fallback"
+    )
 }
 
 #[cfg(test)]

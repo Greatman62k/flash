@@ -114,4 +114,5 @@ per Flash home, keep it in the foreground, and let the supervisor handle restart
 
 Guard-only is not full filesystem protection: edits made outside guarded Git commands are not
 continuously captured until the daemon is running. `flash on` still reports that the watcher is not
-active if no daemon has completed reconciliation.
+active if no daemon has completed reconciliation, and exits 4 (the `flash status` guard-only code) when
+the Git wrapper is installed and the checkout is not blocked, 1 otherwise.

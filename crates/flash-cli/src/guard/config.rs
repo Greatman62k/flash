@@ -2,13 +2,17 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use super::aliases::{AliasMap, BAD_ALIAS_TOKEN, split_alias_value};
+use super::ambient::{self, AmbientRisk};
 use super::options::{is_global_attached_option, is_global_value_option};
+
+mod risk;
 
 /// Git configuration entries in application order (later entries win).
 #[derive(Debug, Clone, Default)]
@@ -23,6 +27,14 @@ pub struct GitConfig {
     branch_config: Vec<(OsString, String, Option<OsString>)>,
     // Remote names are config subsections and therefore case-sensitive.
     remote_config: Vec<(OsString, String, Option<OsString>)>,
+    // Set when the environment this config was built for would make Git start
+    // another program. Captured at construction so that tests can inject an
+    // environment instead of reading the real one.
+    ambient_risk: AmbientRisk,
+    // Whether the guard's own standard output is a terminal, which is what
+    // decides whether Git starts a pager. `None` means unknown, and is treated
+    // as a terminal so that a pager setting still counts.
+    stdout_is_terminal: Option<bool>,
 }
 
 /// Internal Git probes must not inherit variables that launch helpers, pagers,
@@ -61,6 +73,38 @@ impl GitConfig {
         Self::default()
     }
 
+    /// Say whether the guard's standard output is a terminal. Tests use this to
+    /// stand in for a real terminal or pipe.
+    #[must_use]
+    pub fn with_terminal_output(mut self, terminal: bool) -> Self {
+        self.stdout_is_terminal = Some(terminal);
+        self
+    }
+
+    /// Whether Git, started from here, would see a terminal on standard output.
+    /// Unknown counts as a terminal: the pager is the thing that cannot be ruled
+    /// out.
+    pub(super) fn stdout_is_terminal(&self) -> bool {
+        self.stdout_is_terminal.unwrap_or(true)
+    }
+
+    /// Whether the effective configuration sets `key` at all.
+    pub(super) fn has_key(&self, key: &str) -> bool {
+        self.entries.iter().any(|(name, _)| name == key)
+    }
+
+    /// Whether the repository fetches missing objects on demand, which lets
+    /// almost any command reach a remote.
+    pub(super) fn is_partial_clone(&self) -> bool {
+        self.has_nonempty_value("extensions.partialclone")
+            || self.has_nonempty_value("extensions.partialclonefilter")
+            || self.entries.iter().any(|(key, value)| {
+                key.starts_with("remote.")
+                    && key.ends_with(".promisor")
+                    && value.as_deref().is_none_or(git_bool)
+            })
+    }
+
     /// Load the effective configuration seen by a real Git invocation.
     pub fn load(real_git: &Path, globals: &[OsString]) -> Result<Self> {
         let mut command = Command::new(real_git);
@@ -83,6 +127,8 @@ impl GitConfig {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         };
+        config.ambient_risk = ambient::risk_from_process();
+        config.stdout_is_terminal = Some(std::io::stdout().is_terminal());
         // Resolve the current branch with Git itself. Push remote selection has
         // branch-specific precedence and cannot safely be inferred from
         // remote.pushDefault alone.
@@ -124,14 +170,20 @@ impl GitConfig {
 
     /// Parse command-line (`-c`, `--config-env`) and environment config.
     pub fn from_args_and_env(args: &[OsString]) -> Result<Self> {
-        Self::from_args_and_env_with(args, |name| std::env::var_os(name))
+        let mut config = Self::from_args_and_env_with(args, |name| std::env::var_os(name))?;
+        config.ambient_risk = ambient::risk_from_process();
+        config.stdout_is_terminal = Some(std::io::stdout().is_terminal());
+        Ok(config)
     }
 
     pub fn from_args_and_env_with<F>(args: &[OsString], env: F) -> Result<Self>
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let mut config = Self::default();
+        let mut config = Self {
+            ambient_risk: ambient::risk_from_lookup(&env),
+            ..Self::default()
+        };
         config.apply_env_config(&env)?;
         config.apply_args_config(args, &env)?;
         Ok(config)
@@ -328,182 +380,6 @@ impl GitConfig {
         let mut output = value_bytes(base).to_vec();
         output.extend_from_slice(&bytes[value_bytes(old_prefix).len()..]);
         os_string_from_bytes(&output)
-    }
-
-    /// Return a reason when effective configuration or environment can execute
-    /// an external program as part of a nominally read-only Git command. This
-    /// intentionally errs on the side of guarding: Git's command surface is
-    /// extensible through filters, pagers, helpers and transport settings.
-    pub(super) fn command_execution_risk(&self) -> Option<&'static str> {
-        if let Some(value) = self.latest_value("core.fsmonitor")
-            && !is_fsmonitor_boolean(value)
-        {
-            return Some("external core.fsmonitor hook");
-        }
-
-        if self.has_nonempty_value("diff.external") {
-            return Some("external diff command");
-        }
-        if self.has_core_hooks_path() {
-            return Some("custom Git hooks directory may execute local code");
-        }
-        for key in [
-            "commit.gpgsign",
-            "tag.gpgsign",
-            "push.gpgsign",
-            "merge.gpgsign",
-        ] {
-            if self.is_bool_true(key) {
-                return Some("Git signature configuration may launch an external program");
-            }
-        }
-
-        for (key, _) in &self.entries {
-            let executable_config = key.starts_with("diff.")
-                && (key.ends_with(".command") || key.ends_with(".textconv"))
-                || key.starts_with("filter.")
-                    && (key.ends_with(".clean")
-                        || key.ends_with(".smudge")
-                        || key.ends_with(".process"))
-                || key.starts_with("merge.") && key.ends_with(".driver")
-                || key.starts_with("mergetool.") && key.ends_with(".cmd")
-                || key.starts_with("difftool.") && key.ends_with(".cmd")
-                || key.starts_with("man.") && key.ends_with(".cmd")
-                || key == "uploadpack.packobjectshook"
-                || key == "credential.helper"
-                || key.starts_with("credential.") && key.ends_with(".helper");
-            if executable_config && self.has_nonempty_value(key) {
-                return Some("external Git filter or driver command");
-            }
-        }
-
-        for (key, value) in &self.entries {
-            if key.starts_with("pager.")
-                && value
-                    .as_ref()
-                    .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
-            {
-                return Some("external command configured as Git pager");
-            }
-            if key.starts_with("remote.")
-                && (key.ends_with(".uploadpack")
-                    || key.ends_with(".receivepack")
-                    || key.ends_with(".vcs"))
-                && value
-                    .as_ref()
-                    .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
-            {
-                return Some("external remote transport command");
-            }
-            if key.starts_with("remote.")
-                && (key.ends_with(".url") || key.ends_with(".pushurl"))
-                && value.as_ref().is_some_and(|value| {
-                    let text = value.to_string_lossy();
-                    text.contains("::") || text.starts_with("ext:")
-                })
-            {
-                return Some("external remote helper transport");
-            }
-        }
-
-        // A configured URL can be rewritten to a remote-helper URL by
-        // insteadOf/pushInsteadOf. Inspect the effective destination as well
-        // as the literal value so `git remote update` and similar commands
-        // cannot cross this execution boundary.
-        for (remote, suffix, value) in &self.remote_config {
-            let Some(value) = value else { continue };
-            let ordinary = self.rewrite_url(value);
-            let ordinary_text = ordinary.to_string_lossy();
-            if ordinary_text.contains("::") || ordinary_text.starts_with("ext:") {
-                return Some("rewritten remote URL launches an external helper");
-            }
-            if suffix == "url"
-                && self
-                    .remote_push_urls_with_policy(remote.as_os_str())
-                    .is_some_and(|(_, allow_push_rewrite)| allow_push_rewrite)
-            {
-                let push = self.rewrite_push_url_with_policy(value, true);
-                let push_text = push.to_string_lossy();
-                if push_text.contains("::") || push_text.starts_with("ext:") {
-                    return Some("pushInsteadOf remote URL launches an external helper");
-                }
-            }
-            // Explicit pushurl values do not use pushInsteadOf, only
-            // `insteadOf`; the ordinary rewrite check above is authoritative.
-        }
-
-        for key in [
-            "core.pager",
-            "pager.status",
-            "pager.diff",
-            "pager.log",
-            "pager.show",
-            "interactive.difffilter",
-            "credential.helper",
-            "core.sshcommand",
-            "core.gitproxy",
-            "core.askpass",
-            "core.editor",
-            "sequence.editor",
-            "core.alternaterefscommand",
-            "man.viewer",
-            "gpg.program",
-            "gpg.ssh.program",
-        ] {
-            if self.has_nonempty_value(key) {
-                return Some("external Git helper or pager command");
-            }
-        }
-
-        // A configured remote helper may execute arbitrary code. This is
-        // especially relevant to ls-remote/fetch/push, but guarding all
-        // otherwise-safe commands is a conservative and deterministic policy.
-        for (key, value) in &self.entries {
-            if key.starts_with("remote.")
-                && key.ends_with(".vcs")
-                && value
-                    .as_ref()
-                    .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-            {
-                return Some("external remote helper");
-            }
-        }
-
-        for name in [
-            "GIT_EXTERNAL_DIFF",
-            "GIT_SSH",
-            "GIT_SSH_COMMAND",
-            "GIT_ASKPASS",
-            "SSH_ASKPASS",
-            "GIT_EDITOR",
-            "GIT_SEQUENCE_EDITOR",
-            "EDITOR",
-            "VISUAL",
-            "GIT_PROXY_COMMAND",
-            "GIT_EXEC_PATH",
-            "GIT_MAN_VIEWER",
-            "MANPAGER",
-            "GIT_PAGER",
-            "PAGER",
-            "LESSOPEN",
-            "LESSCLOSE",
-        ] {
-            if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
-                return Some("external Git command from environment");
-            }
-        }
-
-        for (name, value) in std::env::vars_os() {
-            if name
-                .to_str()
-                .is_some_and(|name| name.starts_with("GIT_TRACE"))
-                && !matches!(value.to_string_lossy().trim(), "" | "0" | "1" | "2")
-            {
-                return Some("Git trace output file from environment");
-            }
-        }
-
-        None
     }
 
     fn latest_value(&self, key: &str) -> Option<Option<&OsStr>> {
@@ -783,6 +659,7 @@ pub(super) fn os_string_from_bytes(bytes: &[u8]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::reach::Reach;
 
     #[test]
     fn push_url_rewrite_preserves_case_sensitive_url_path() {
@@ -907,7 +784,7 @@ mod tests {
                 .push_key_value(OsStr::new(key), Some(OsString::from("true")))
                 .expect("insert signing configuration");
             assert!(
-                config.command_execution_risk().is_some(),
+                config.command_execution_risk(&Reach::all("")).is_some(),
                 "{key} must be guarded"
             );
         }
@@ -936,7 +813,7 @@ mod tests {
                 .push_key_value(OsStr::new(key), Some(OsString::from(value)))
                 .expect("insert execution-risk config");
             assert!(
-                config.command_execution_risk().is_some(),
+                config.command_execution_risk(&Reach::all("")).is_some(),
                 "{key} must be treated as executable configuration"
             );
         }

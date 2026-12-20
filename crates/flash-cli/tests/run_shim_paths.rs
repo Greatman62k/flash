@@ -9,6 +9,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use flash_cli::events::{self, UNPROTECTED_RUN};
 use flash_cli::project::{self, vault_path};
 use flash_cli::setup::{SetupPaths, setup_machine, shell_files_for};
 use flash_engine::Vault;
@@ -363,4 +364,83 @@ fn posixly_correct_alone_does_not_checkpoint_a_command_that_names_nothing_inside
     assert_success(&output);
     assert!(!elsewhere.exists());
     assert!(!fixture.has_guard_snapshot());
+}
+
+// ---- protection off ----------------------------------------------------------
+
+fn disable(fixture: &Fixture) {
+    let vault_root = vault_path(&fixture.flash_home, &fixture.workspace).expect("vault path");
+    project::disable(&vault_root).expect("disable");
+}
+
+#[test]
+fn rm_with_protection_off_runs_and_is_recorded() {
+    let fixture = fixture();
+    disable(&fixture);
+    let target = fixture.workspace.join("scratch.txt");
+    fs::write(&target, b"scratch").expect("write scratch");
+
+    let output = fixture.run(&["rm".into(), text(&target)]);
+
+    assert_success(&output);
+    assert!(!target.exists(), "the command still runs");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("protection is OFF"));
+    let (all, _) = events::read_since(&fixture.flash_home, 0).expect("read events");
+    let runs: Vec<_> = all.iter().filter(|e| e.kind == UNPROTECTED_RUN).collect();
+    assert_eq!(runs.len(), 1, "{all:?}");
+    assert_eq!(runs[0].project, fixture.workspace.display().to_string());
+    assert_eq!(runs[0].detail, format!("rm {}", target.display()));
+}
+
+#[test]
+fn rm_that_cannot_be_recorded_does_not_run_unprotected() {
+    let fixture = fixture();
+    disable(&fixture);
+    fs::create_dir(fixture.flash_home.join(events::FILE)).expect("block the log");
+    let target = fixture.workspace.join("scratch.txt");
+    fs::write(&target, b"scratch").expect("write scratch");
+
+    let output = fixture.run(&["rm".into(), text(&target)]);
+
+    assert!(!output.status.success());
+    assert!(target.exists(), "rm must not have run");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("BLOCKED") && message.contains(events::FILE),
+        "{message}"
+    );
+}
+
+#[test]
+fn rm_outside_a_disabled_project_records_nothing() {
+    let fixture = fixture();
+    disable(&fixture);
+    let target = fixture.outside.join("elsewhere.txt");
+    fs::write(&target, b"x").expect("write");
+
+    assert_success(&fixture.run(&["rm".into(), text(&target)]));
+
+    let (all, _) = events::read_since(&fixture.flash_home, 0).expect("read events");
+    assert!(all.iter().all(|e| e.kind != UNPROTECTED_RUN), "{all:?}");
+}
+
+#[test]
+fn mv_with_protection_off_runs_and_is_recorded() {
+    let fixture = fixture();
+    disable(&fixture);
+    let source = fixture.workspace.join("scratch.txt");
+    fs::write(&source, b"scratch").expect("write scratch");
+    let moved = fixture.outside.join("scratch.txt");
+
+    let output = fixture.run(&["mv".into(), text(&source), text(&moved)]);
+
+    assert_success(&output);
+    assert!(moved.exists() && !source.exists(), "the command still runs");
+    let (all, _) = events::read_since(&fixture.flash_home, 0).expect("read events");
+    let runs: Vec<_> = all.iter().filter(|e| e.kind == UNPROTECTED_RUN).collect();
+    assert_eq!(runs.len(), 1, "{all:?}");
+    assert_eq!(
+        runs[0].detail,
+        format!("mv {} {}", source.display(), moved.display())
+    );
 }

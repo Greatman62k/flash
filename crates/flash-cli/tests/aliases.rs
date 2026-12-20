@@ -10,6 +10,8 @@ use flash_cli::project::vault_path;
 use flash_engine::{Vault, latest_guard_snapshot, restore_to_new_dir};
 use tempfile::{TempDir, tempdir};
 
+mod common;
+
 fn find_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
     let wrapper_dir = std::env::var_os("FLASH_HOME").map(|home| PathBuf::from(home).join("bin"));
@@ -87,6 +89,7 @@ fn break_vault(vault_root: &Path) {
 
 fn guarded_command(home: &Path, workspace: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_flash"));
+    common::without_ambient_tools(&mut command);
     command
         .arg0("git")
         .current_dir(workspace)

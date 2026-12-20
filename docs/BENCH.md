@@ -16,7 +16,7 @@ Measured on 2026-12-17 with `scripts/bench.sh`.
 | Idle CPU | ~ 0% | 0.0% | Met |
 | Idle memory | < 100 MB | 3.7 MiB RSS | Met |
 
-The 50k-file checkpoint missed its target in this environment. The benchmark includes the full scan, cache check, tree build, object writes, and snapshot commit. The original ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median wrapper overhead (missed the < 10 ms target); the later VM rerun measured 7.090 ms, which is within target. The table above is the tmpfs benchmark.
+The 50k-file checkpoint missed its target in this environment. The benchmark includes the full scan, cache check, tree build, object writes, and snapshot commit. The original ext4 VM timing in [`REAL-TESTS.md`](REAL-TESTS.md) measured 10.179 ms median wrapper overhead (missed the < 10 ms target); the 2026-12-17 rerun measured 7.090 ms (within target), and the 2026-12-20 rerun measured 14.353 ms (missed; repeats 11.1-17.0 ms). The table above is the tmpfs benchmark.
 
 ## Investigative controlled tests (2026-12-17)
 
@@ -253,7 +253,7 @@ that path is untested.
 
 ### Baseline before the consistency-check change (2026-12-18)
 
-Run on the `flash-main-with-benchmarks` archive before any engine change in this step. Linux x86_64
+Run on the pre-change build before any engine change in this step. Linux x86_64
 sandbox, 1 core, about 4 GB RAM, release build, fixtures in `/tmp` (virtual disk), 20,000 files. One run
 each (the cold scan and burst are single runs), so treat differences under 10-20% as noise. Compare a
 later run against these with `BENCH_OUT`.
@@ -267,7 +267,7 @@ later run against these with `BENCH_OUT`.
 
 Notes:
 
-- The burst figure is well below the 480-580 ms in the first run above. The archive changed in between;
+- The burst figure is well below the 480-580 ms in the first run above. The baseline changed in between;
   which change made the difference was not bisected.
 - Hashing and copying already run on 16 threads in a cold checkpoint (`prefetch_blobs`). On one core
   that cannot be measured, so the cold figure says nothing about multi-core gains.
@@ -275,19 +275,19 @@ Notes:
   pass costs at most that, about 2% of the cold checkpoint and up to a third of the unchanged one.
   `checkpoint/consistency_tests.rs` pins what the second pass must still catch.
 
-### After merge: cross-environment check against the documented baseline (2026-12-18)
+### Cross-environment check against the documented baseline (2026-12-18)
 
 This table is not a like-for-like code comparison: the before column is the isolated-sandbox
 baseline above, while the after column is this host. Use the same-host A/B below for code changes.
 
-Run on the merged build with `taskset -c 0` to match the one-core baseline. Host: Linux x86_64,
+Run on the current build with `taskset -c 0` to match the one-core baseline. Host: Linux x86_64,
 Intel i5-2540M (4 logical CPUs), 7.6 GiB RAM, Rust 1.99.1, release build. The 20,000-file suite and
 `scripts/bench.sh` used `/tmp` (tmpfs, 3.9 GiB); the 1 GiB large-file benchmark used `/home` (ext4)
 because tmpfs could not satisfy the vault's 2 GiB free-space floor. The before baseline was an
 isolated 1-core sandbox; this host had desktop and editor processes running. One run each unless
 noted.
 
-| Benchmark | Before baseline | After merge | Change |
+| Benchmark | Before baseline | After change | Change |
 |---|---:|---:|---:|
 | Cold scan, 20,000 files: walk | 0.053 s | 0.067 s | slower |
 | Cold scan, 20,000 files: cold checkpoint | 2.816 s | 2.054 s | 27% faster |
@@ -327,14 +327,14 @@ matching the before behavior. `bench_restore` ran on tmpfs; the before restore n
 ext4 VM. The 100,000-file cold scan from the first run was not rerun: tmpfs lacked the 2 GiB vault
 free-space floor and the available ext4 was too slow for a comparable run.
 
-### Same-host A/B: extracted pre-merge archive vs current build (2026-12-18)
+### Same-host A/B: pre-change build vs current build (2026-12-18)
 
-To remove the machine difference, the extracted pre-merge archive was built and run on the same host,
-same one-CPU pin and same `/tmp` tmpfs as the current build. The archive is the `flash-main-with-benchmarks`
-tree before the merge's consistency-scan and watcher changes. One run each; the edit row uses a second
+To remove the machine difference, the pre-change baseline was built and run on the same host,
+same one-CPU pin and same `/tmp` tmpfs as the current build. The baseline is the tree before the
+consistency-scan and watcher changes. One run each; the edit row uses a second
 current run because the first had a higher p50 under background load.
 
-| Benchmark | Pre-merge archive | Current build | Result |
+| Benchmark | Pre-change build | Current build | Result |
 |---|---:|---:|---|
 | Cold scan 20k: walk | 0.107 s | 0.067 s | 37% faster |
 | Cold scan 20k: cold checkpoint | 3.065 s | 2.054 s | 33% faster |

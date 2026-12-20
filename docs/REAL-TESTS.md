@@ -8,7 +8,10 @@ Date: 2026-12-20 (latest full VM rerun; original run 2026-12-17)
 > `50643086530` green on the same four jobs); the bypass check was rerun in the VM on `34bd8c2` and
 > now warns. The other scenarios were not rerun on `34bd8c2`; their code paths are unchanged. The
 > original 2026-12-17 run on `27725e27` is kept below under "Original run (2026-12-17, commit
-> 27725e27)".
+> 27725e27)". Later changes (including `flash limit`, the system-log copy, the editor/pager
+> narrowing, the sshd-style doctor probe, `flash on` guard-only exit 4, the clone-option guard and the
+> daemon wrapper alerts) are
+> covered by local tests, not by a second full VM rerun.
 
 ## Rerun on 2026-12-20 (commit 5734cc0)
 
@@ -392,3 +395,54 @@ snapshot and undo improved substantially; undo now skips files that already matc
 - Undo after a conflicted rebase leaves an empty `.git/rebase-merge` directory.
   Update (2026-12-18): exact undo now removes `.git/rebase-merge`; covered by engine and CLI regression tests.
 - Service starts at login after reboot, not before login, because `Linger=no`.
+
+## 9. Sparse file and size limit at real size (not yet run)
+
+Written 2026-12-20. **Nothing in this section has been run.** The unit and integration tests use files of
+a few MiB and a lowered threshold; this is the check at the real threshold and a real 50 GiB file. Use a
+disposable VM or machine, ext4 or xfs, with about 160 GiB free (a dense 50 GiB file, its 50 GiB copy in the
+vault, and a 50 GiB temporary copy while it is saved). The Flash home and the project must be on that disk.
+
+A. A new sparse file is refused, quickly.
+
+```sh
+mkdir -p ~/sparse-test && cd ~/sparse-test && git init -q && echo hi > a.txt
+flash on                                  # protects it and saves a first snapshot
+VAULT=$(ls -d ~/.local/share/flash/projects/*)   # the one vault on this machine
+truncate -s 50G disk.img                  # 50 GiB long, almost no blocks
+ls -ls disk.img                           # allocated blocks must be far below 50G
+du -sb "$VAULT"                           # note this
+time flash checkpoint                     # expect: refused, names disk.img, 50 GiB of holes
+```
+
+Expected: the checkpoint fails in well under a minute (no stored blob is 50 GiB long, so the file is not
+read), the message names `disk.img`, `flash status` is not `protected`, and the vault's size does not
+change. Record the time and the vault size before and after.
+
+B. A sparse file whose content is already stored is accepted after the stat cache is lost.
+
+```sh
+rm disk.img
+dd if=/dev/zero of=disk.img bs=1M count=51200 status=progress   # 50 GiB of real zeros
+time flash checkpoint                     # stores a 50 GiB blob
+du -sb "$VAULT"                           # note this
+fallocate --dig-holes disk.img            # same bytes, now holes
+ls -ls disk.img                           # allocated blocks now far below 50G
+rm "$VAULT/cache"                         # lose the stat cache
+echo more >> a.txt
+time flash checkpoint                     # expect: succeeds
+du -sb "$VAULT"                           # expect: about the same as above
+```
+
+Expected: the second checkpoint succeeds, takes about as long as hashing 50 GiB, and the vault does not
+grow by anything near 50 GiB (record its size before and after). Then change one byte of `disk.img` with
+`printf x | dd of=disk.img bs=1 seek=0 conv=notrunc`, run `flash checkpoint` again, and expect a refusal
+naming `disk.img`, because that content is not stored.
+
+C. The limit command at the same size: `flash limit 10GiB`, then `flash checkpoint` after step B's blob is
+stored, expecting a block that names `MAX_BYTES` and `flash limit`; then `flash limit 200GiB` at a
+terminal, answering `y`, expecting the checkpoint to succeed and a `limit` line in `events.log`.
+
+On a Mac with APFS, run step A (`truncate -s 50g disk.img`; check `ls -ls`) to see whether APFS reports
+the holes to `SEEK_DATA`/`SEEK_HOLE`; if it does not, the file is saved as zeros and that is a finding.
+
