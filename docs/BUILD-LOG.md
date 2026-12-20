@@ -212,3 +212,7 @@ Audited commands that depend on setup or project protection. `checkpoint`, `log`
 ## 2026-12-20 — Close the status gap when no Git wrapper is installed
 
 Tests first: added `tests/status_cli.rs::status_without_a_git_wrapper_is_timeline_only_not_protected` (failed: status said `flash: protected` with exit 0) and `status_with_a_system_wrapper_is_protected`; updated healthy-status fixtures in `status_cli`, `status_bypass`, `external_git_warning`, `json_cli` and `vault_lookup` to install a wrapper. Added `setup::system_wrapper_is_installed`, shared `wrapper_points_to_current`, `Headline::MissingGuard` (`timeline only: the Git wrapper is missing; run \`flash setup\``, state `timeline_only`, exit 5), and used the user-or-system wrapper check in `status` and `doctor`. `make check` passes locally; `scripts/demo-check.sh` passes (setup installs the wrapper first). Not verified: macOS/CI (pending), a real `/usr/local/bin/git` system wrapper (the test uses `FLASH_SYSTEM_BIN_DIR`).
+
+## 2026-12-20 — CI for status without a Git wrapper
+
+CI run `50663237054` for `0194382` passed all jobs. The first attempt failed only on `macos-15-intel` in the pre-existing timing assertion `status_prints_capture_lag_when_changes_are_pending` (it printed `1.6s` instead of `1.5s`); rerunning the failed job passed. Local `make check` and `scripts/demo-check.sh` pass. Not verified: a real `/usr/local/bin/git` system wrapper (tested via `FLASH_SYSTEM_BIN_DIR`).
