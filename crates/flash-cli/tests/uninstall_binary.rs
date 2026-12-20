@@ -247,10 +247,16 @@ fn uninstall_inline_ui_shows_the_steps() {
     );
     let text = stdout(&out);
     for line in [
+        "… Uninstalling Flash, please wait",
+        "… Checking what to remove",
+        "✓ Checking what to remove",
         "… Removing background service",
         "✓ Removing background service",
+        "… Removing shell hooks",
         "✓ Removing shell hooks",
+        "… Removing Git wrapper and run shims",
         "✓ Removing Git wrapper and run shims",
+        "… Removing Flash home registration",
         "✓ Removing Flash home registration",
         "… Deleting Flash snapshots and history",
         "✓ Deleting Flash snapshots and history",

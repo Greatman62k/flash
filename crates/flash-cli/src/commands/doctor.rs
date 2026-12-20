@@ -18,6 +18,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn run(json_output: bool) -> u8 {
+    let mut ui = Ui::detect();
+    if !json_output {
+        let _ = ui.running("Checking Flash protection, please wait");
+    }
     let report = match run_doctor() {
         Ok(report) => report,
         Err(error) => return json::emit_error(json_output, &error),
@@ -25,7 +29,7 @@ pub fn run(json_output: bool) -> u8 {
     if json_output {
         return print_json_report(&report);
     }
-    run_report(report)
+    run_report(report, &mut ui)
 }
 
 fn print_json_report(report: &DoctorReport) -> u8 {
@@ -63,17 +67,16 @@ fn print_json_report(report: &DoctorReport) -> u8 {
     }
 }
 
-fn run_report(report: DoctorReport) -> u8 {
+fn run_report(report: DoctorReport, ui: &mut Ui) -> u8 {
     match report {
         DoctorReport {
             problems,
             warnings,
             checks,
         } if problems.is_empty() && warnings.is_empty() => {
-            let mut ui = Ui::detect();
             match ui.styled_line(Tone::Ok, format_args!("flash: doctor found no problems")) {
                 Ok(_) => {
-                    print_checks(&mut ui, &checks);
+                    print_checks(ui, &checks);
                     0
                 }
                 Err(error) => {
@@ -87,14 +90,13 @@ fn run_report(report: DoctorReport) -> u8 {
             warnings,
             checks,
         } if problems.is_empty() => {
-            let mut ui = Ui::detect();
             if ui.is_interactive() {
                 let _ = ui.styled_line(
                     Tone::Warn,
                     format_args!("flash: doctor found {} warning(s)", warnings.len()),
                 );
             }
-            print_checks(&mut ui, &checks);
+            print_checks(ui, &checks);
             for warning in warnings {
                 match ui.error_line(Tone::Warn, format_args!("warning: {warning}")) {
                     Ok(true) => {}
@@ -109,14 +111,13 @@ fn run_report(report: DoctorReport) -> u8 {
             warnings,
             checks,
         } => {
-            let mut ui = Ui::detect();
             if ui.is_interactive() {
                 let _ = ui.styled_line(
                     Tone::Fail,
                     format_args!("flash: doctor found {} problem(s)", problems.len()),
                 );
             }
-            print_checks(&mut ui, &checks);
+            print_checks(ui, &checks);
             for problem in problems {
                 match ui.error_line(Tone::Fail, format_args!("problem: {problem}")) {
                     Ok(true) => {}

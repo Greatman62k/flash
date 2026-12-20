@@ -31,7 +31,8 @@ pub mod uninstall;
     name = "flash",
     version,
     about = "Instant undo for your whole workspace",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_help = "Each command has its own options. Run `flash <command> --help` or `flash help <command>`.\n\nExamples:\n  flash setup --system\n  flash setup --no-service --system-home\n  flash uninstall --purge --binary\n  flash restore <id> --to DIR\n  flash undo --force"
 )]
 pub struct Cli {
     #[command(subcommand)]

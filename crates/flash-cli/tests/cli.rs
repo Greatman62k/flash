@@ -130,3 +130,80 @@ fn uninstall_command_exposes_flags_and_rejects_system_with_purge() {
         .expect("run invalid flash uninstall");
     assert_eq!(system_with_binary.status.code(), Some(2));
 }
+
+#[test]
+fn main_help_points_to_per_command_help_and_lists_option_variants() {
+    let help = flash().arg("--help").output().expect("run flash --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("flash <command> --help"), "{stdout}");
+    assert!(stdout.contains("flash help <command>"), "{stdout}");
+    assert!(stdout.contains("flash setup --system"), "{stdout}");
+    assert!(
+        stdout.contains("flash uninstall --purge --binary"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("flash restore"), "{stdout}");
+}
+
+#[test]
+fn help_subcommand_shows_each_commands_options() {
+    let help = flash().arg("help").output().expect("run flash help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("Commands:"), "{stdout}");
+
+    for command in [
+        "setup",
+        "run",
+        "on",
+        "off",
+        "checkpoint",
+        "log",
+        "restore",
+        "undo",
+        "status",
+        "doctor",
+        "daemon",
+        "allow-once",
+        "agent-instructions",
+        "uninstall",
+    ] {
+        let output = flash()
+            .args(["help", command])
+            .output()
+            .expect("run flash help <command>");
+        assert!(
+            output.status.success(),
+            "flash help {command} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Usage: flash"), "{command}: {text}");
+    }
+
+    let setup = flash()
+        .args(["help", "setup"])
+        .output()
+        .expect("setup help");
+    let setup_text = String::from_utf8_lossy(&setup.stdout);
+    for flag in ["--system", "--no-service", "--system-home"] {
+        assert!(setup_text.contains(flag), "{setup_text}");
+    }
+    let uninstall = flash()
+        .args(["help", "uninstall"])
+        .output()
+        .expect("uninstall help");
+    let uninstall_text = String::from_utf8_lossy(&uninstall.stdout);
+    for flag in ["--purge", "--binary", "--system", "--system-home"] {
+        assert!(uninstall_text.contains(flag), "{uninstall_text}");
+    }
+    let restore = flash()
+        .args(["help", "restore"])
+        .output()
+        .expect("restore help");
+    let restore_text = String::from_utf8_lossy(&restore.stdout);
+    for flag in ["--at", "--to", "--in-place", "--exact", "--json"] {
+        assert!(restore_text.contains(flag), "{restore_text}");
+    }
+}

@@ -122,7 +122,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: undo cancelled"))?;
         return Ok(());
     }
-    let (report, shared) = ui.step("Restoring guard snapshot", || {
+    let (report, shared) = ui.long_step("Restoring guard snapshot", || {
         restore_both(&vault, guard, &workspace, paired.as_ref())
     })?;
     let _ = ui.styled_line(

@@ -71,7 +71,8 @@ fn run_uninstall(system_home: bool, purge: bool, yes: bool, binary: bool) -> Res
     if !confirm_uninstall(&mut ui, &home, purge, yes)? {
         return Ok(());
     }
-    ui.step("Checking what to remove", || {
+    let _ = ui.running("Uninstalling Flash, please wait")?;
+    ui.long_step("Checking what to remove", || {
         uninstall::preflight(&paths, trust_dir.as_deref(), system_home)
     })?;
     let mut progress = UiProgress(&mut ui);

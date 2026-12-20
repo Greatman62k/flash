@@ -60,7 +60,7 @@ fn run_restore(
         (Some(target), false) => {
             if !json_output {
                 print_note(&mut ui, note.as_deref())?;
-                ui.step("Restoring snapshot", || {
+                ui.long_step("Restoring snapshot", || {
                     restore_to_new_dir_filtered(&vault, id, target, &paths)?;
                     Ok(())
                 })?;
@@ -142,7 +142,7 @@ fn run_restore(
                 let _ = ui.styled_line(Tone::Muted, format_args!("flash: restore cancelled"))?;
                 return Ok(());
             }
-            let report = ui.step("Restoring snapshot", || {
+            let report = ui.long_step("Restoring snapshot", || {
                 Ok(restore_in_place_filtered(
                     &vault, id, &workspace, exact, &paths,
                 )?)

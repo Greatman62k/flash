@@ -27,7 +27,7 @@ fn run_checkpoint() -> Result<()> {
             workspace.display()
         )
     })?;
-    let id = ui.step("Saving checkpoint", || {
+    let id = ui.long_step("Saving checkpoint", || {
         Ok(checkpoint(
             &vault,
             &workspace,

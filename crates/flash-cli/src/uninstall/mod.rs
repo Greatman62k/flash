@@ -109,13 +109,13 @@ pub fn apply(
         daemon_running,
         ..Default::default()
     };
-    progress.step("Removing shell hooks", || {
+    progress.long_step("Removing shell hooks", || {
         remove_shell_hooks(&paths.shell_files, &mut report)
     })?;
-    progress.step("Removing Git wrapper and run shims", || {
+    progress.long_step("Removing Git wrapper and run shims", || {
         remove_installed_files(paths, &mut report)
     })?;
-    progress.step("Removing Flash home registration", || {
+    progress.long_step("Removing Flash home registration", || {
         report
             .registration
             .extend(trust::unregister_home(trust_dir, home)?);

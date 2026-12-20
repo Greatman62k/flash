@@ -38,8 +38,12 @@ flash setup
 
 On an interactive terminal, `flash setup` prints `… Setting up Flash, please wait`, then a `…`
 running line and a `✓` completed line for each step. `flash on` does the same with
-`… Loading your project, please wait`. When output is piped or `TERM=dumb`, it stays plain for
-scripts and CI.
+`… Loading your project, please wait`, and `flash uninstall`, `flash checkpoint`, `flash restore`,
+`flash undo` and `flash doctor` show their own waiting header or running lines. `flash status`,
+`flash off` and `flash allow-once` use colour on a terminal; `flash log`, `flash run`,
+`flash daemon` and `flash agent-instructions` stay plain because they print data, pass output
+through to another command, or run as a service. When output is piped or `TERM=dumb`, everything
+stays plain for scripts and CI.
 
 Open a new shell, then in your project:
 
@@ -165,6 +169,9 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash uninstall --binary` | Also remove the Flash executable (`cargo uninstall flash-cli` for a Cargo install; otherwise a user-owned file; never system paths) |
 | `flash uninstall --system` | Remove only the `/usr/local/bin/git` wrapper installed by `setup --system` (run with sudo) |
 | `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo; asks at the terminal) |
+
+Run `flash <command> --help` or `flash help <command>` for each command's options. The main
+`flash --help` also shows common option examples.
 
 `flash off` and `flash allow-once` read the answer from `/dev/tty` and refuse when there is no terminal. Each is appended to `events.log` in the Flash home before it takes effect, together with `flash on`, a vault created by a guarded command (`auto-enroll`), the use of an allow-once approval, and every `FLASH_HOME` the guard ignored. While protection is off, every guarded command prints `protection is OFF`. The background service raises a desktop notification (`notify-send` on Linux, `osascript` on macOS) when a project's `DISABLED` or `ALLOW_ONCE` marker appears, a vault is deleted, the Git wrapper or the saved real Git executable is missing or unusable, the home registration is missing or points elsewhere, or a redirected `FLASH_HOME` is ignored. A successful guarded Git command also warns on stderr when the daemon heartbeat is stale: that command was checkpointed, but ordinary filesystem changes are not being captured. Flash also keeps a record of each enrolled project outside its vault (`enrolled/<project-id>` in the Flash home). If a project is on record but its vault has vanished, a guarded command is **blocked** with a message naming the vault path instead of quietly starting a new vault with the earlier history gone; `flash on` creates the new vault and says the history was lost. A project Flash has never seen is still enrolled by its first guarded command, and a project enrolled by an older version gets its record on its next guarded command. `rm` and `mv` under `flash run` also consult the durable records and fail closed for affected targets when a recorded vault has vanished. A same-user process can still fake a terminal or edit those files, so this is friction and a tripwire, not a lock.
 
