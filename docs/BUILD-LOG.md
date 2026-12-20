@@ -216,3 +216,7 @@ Tests first: added `tests/status_cli.rs::status_without_a_git_wrapper_is_timelin
 ## 2026-12-20 — CI for status without a Git wrapper
 
 CI run `50663237054` for `0194382` passed all jobs. The first attempt failed only on `macos-15-intel` in the pre-existing timing assertion `status_prints_capture_lag_when_changes_are_pending` (it printed `1.6s` instead of `1.5s`); rerunning the failed job passed. Local `make check` and `scripts/demo-check.sh` pass. Not verified: a real `/usr/local/bin/git` system wrapper (tested via `FLASH_SYSTEM_BIN_DIR`).
+
+## 2026-12-20 — CI green for status without a Git wrapper
+
+CI run `50664829311` for `1ca9ca8` passed all jobs. Run `50664151780` for `69a74c0` failed only on `macos-latest` in the pre-existing exact `1.5s` capture-lag assertion (it observed `1.6s`); `1ca9ca8` parses the printed value and requires about `1.5s` with the pending marker. The status wrapper fix itself (`0194382`) was already green on run `50663237054` after rerunning the same flaky test.
