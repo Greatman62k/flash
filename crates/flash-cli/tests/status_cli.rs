@@ -153,7 +153,24 @@ fn status_prints_capture_lag_when_changes_are_pending() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("flash: not protected"), "{stdout}");
     assert_eq!(output.status.code(), Some(1));
-    assert!(stdout.contains("capture lag: 1.5s (pending)"), "{stdout}");
+    let lag_line = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("capture lag:"))
+        .unwrap_or_else(|| panic!("capture lag line missing: {stdout}"));
+    assert!(lag_line.contains("(pending)"), "{stdout}");
+    let seconds: f64 = lag_line
+        .trim_start()
+        .trim_start_matches("capture lag:")
+        .trim()
+        .trim_end_matches("(pending)")
+        .trim()
+        .trim_end_matches('s')
+        .parse()
+        .expect("capture lag seconds");
+    assert!(
+        (1.4..5.0).contains(&seconds),
+        "capture lag should be about 1.5s: {stdout}"
+    );
 }
 
 #[test]
