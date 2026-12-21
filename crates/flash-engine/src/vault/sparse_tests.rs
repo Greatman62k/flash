@@ -190,6 +190,18 @@ fn sparse_image(path: &Path, hole: u64, head: u8) {
     file.sync_all().expect("sync");
 }
 
+fn filesystem_reports_holes() -> bool {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("probe.img");
+    sparse_image(&path, 8 * MIB, 7);
+    let mut file = fs::File::open(&path).expect("open probe");
+    let len = fs::metadata(&path).expect("stat probe").len();
+    matches!(
+        crate::vault::sparse::real_hole_bytes(&mut file, len),
+        Ok(bytes) if bytes > 0
+    )
+}
+
 struct Project {
     _temp: tempfile::TempDir,
     vault: Vault,
@@ -239,6 +251,10 @@ fn a_sparse_file_the_vault_already_holds_is_accepted_when_the_cache_is_lost() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_sparse_file_with_content_the_vault_lacks_is_still_refused() {
+    if !filesystem_reports_holes() {
+        eprintln!("skipping: this filesystem does not report holes");
+        return;
+    }
     let p = project();
     sparse_image(&p.workspace.join("old.img"), 8 * MIB, 7);
     {

@@ -134,6 +134,13 @@ fn ensure_not_sparse_with(file: &mut File, len: u64, path: &Path, threshold: u64
     }
 }
 
+/// Bytes in holes in a real file, for tests that need to know whether the
+/// filesystem reports holes at all (macOS 26 APFS reports none after fsync).
+#[cfg(test)]
+pub(crate) fn real_hole_bytes(file: &mut File, len: u64) -> io::Result<u64> {
+    map::hole_bytes(file, len, u64::MAX)
+}
+
 #[cfg(not(test))]
 fn threshold() -> u64 {
     REFUSE_HOLE_BYTES
@@ -277,10 +284,19 @@ mod tests {
         (File::open(&path).expect("reopen"), len)
     }
 
+    fn filesystem_reports_holes(dir: &Path) -> bool {
+        let (mut file, len) = with_hole(dir, 8 * MIB);
+        matches!(real_hole_bytes(&mut file, len), Ok(bytes) if bytes > 0)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_hole_of_the_threshold_or_more_is_refused() {
         let dir = tempdir().expect("temp dir");
+        if !filesystem_reports_holes(dir.path()) {
+            eprintln!("skipping: this filesystem does not report holes");
+            return;
+        }
         let (mut file, len) = with_hole(dir.path(), 8 * MIB);
         let error = ensure_not_sparse_with(&mut file, len, Path::new("f"), 4 * MIB)
             .expect_err("sparse")
