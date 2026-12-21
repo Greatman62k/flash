@@ -335,3 +335,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_antigravity.rs` (4 tests) failed
 ## 2026-12-21 — Factory Droid agent hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_factory.rs` (4 tests) failed before implementation. Implemented Factory Droid detection (`~/.factory`), `~/.factory/hooks.json` top-level `PreToolUse` merge/remove (`matcher: Execute`, `timeout: 60`, `onFailure: block`), invalid-JSON refusal, payload parsing for `Execute`, JSON deny (`hookSpecificOutput.permissionDecision: deny`) with exit 0, and doctor checks for missing/stale/`hooksDisabled`/`onFailure != block`. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Factory Droid session; CI for this commit.
+
+## 2026-12-21 — Amp plugin hook
+
+Tests first: `crates/flash-cli/tests/agent_hook_amp.rs` (4 tests) failed before implementation. Implemented Amp detection (`~/.config/amp`), single-file `~/.config/amp/plugins/flash-guard.ts` (`tool.call` on `shell_command`/`bash`, `amp.helpers.shellCommandFromToolCall`, `reject-and-continue` with the Flash stderr), refusal to overwrite a foreign `flash-guard.ts`, idempotent install/remove, and doctor checks for missing/stale plugins. Setup prints a note to reload Amp configuration. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Amp session; CI for this commit.

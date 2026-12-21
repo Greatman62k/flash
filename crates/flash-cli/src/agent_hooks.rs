@@ -44,6 +44,7 @@ pub enum Agent {
     Crush,
     Antigravity,
     Factory,
+    Amp,
 }
 
 impl Agent {

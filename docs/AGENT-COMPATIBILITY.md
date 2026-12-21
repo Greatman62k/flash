@@ -132,6 +132,7 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | Crush | `~/.config/crush/crushrc` (`hook add PreToolUse`, `--on-error deny`) | config and payload tested only | <https://crush.charm.land/integrations/hooks/reference/> |
 | Google Antigravity | `~/.gemini/config/hooks.json` (top-level `flash-guard` group, `PreToolUse`, matcher `run_command`) | config and payload tested only | <https://antigravity.google/docs/hooks> |
 | Factory Droid | `~/.factory/hooks.json` (top-level `PreToolUse`, matcher `Execute`, `onFailure: block`) | config and payload tested only | <https://docs.factory.com/harness/hooks> |
+| Amp | `~/.config/amp/plugins/flash-guard.ts` (`tool.call`, `shell_command`, `reject-and-continue`) | config and payload tested only | <https://ampcode.com/docs/customize/plugins> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 

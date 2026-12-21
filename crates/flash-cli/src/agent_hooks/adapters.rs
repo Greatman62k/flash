@@ -215,6 +215,23 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Amp,
+        id: "amp",
+        name: "Amp",
+        docs_url: "https://ampcode.com/docs/customize/plugins",
+        detect: detect_amp,
+        install: install_amp,
+        remove: remove_amp,
+        health: health_amp,
+        preflight: preflight_amp,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: AllowStyle::Silent,
+        note: Some(
+            "in Amp, reload configuration (Ctrl+O) or restart the thread to load the Flash plugin",
+        ),
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -298,6 +315,11 @@ fn detect_factory(home: &Path) -> bool {
     home.join(".factory").is_dir() || home.join(".factory/hooks.json").is_file()
 }
 
+fn detect_amp(home: &Path) -> bool {
+    let dir = plugins::amp_config_dir(home);
+    dir.is_dir() || dir.join("plugins").join(plugins::AMP_PLUGIN).is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -351,6 +373,10 @@ fn install_factory(home: &Path, exe: &Path) -> Result<()> {
     factory::install(home, &command)
 }
 
+fn install_amp(home: &Path, exe: &Path) -> Result<()> {
+    plugins::write_amp_plugin(home, exe)
+}
+
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_opencode_plugin(home, exe)
 }
@@ -398,6 +424,10 @@ fn remove_antigravity(home: &Path) -> Result<Option<PathBuf>> {
 
 fn remove_factory(home: &Path) -> Result<Option<PathBuf>> {
     factory::remove(home)
+}
+
+fn remove_amp(home: &Path) -> Result<Option<PathBuf>> {
+    plugins::remove_amp_plugin(home)
 }
 
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
@@ -449,6 +479,20 @@ fn health_antigravity(home: &Path, exe: &Path) -> Health {
 
 fn health_factory(home: &Path, exe: &Path) -> Health {
     factory::health(home, &exe.to_string_lossy())
+}
+
+fn health_amp(home: &Path, exe: &Path) -> Health {
+    let path = plugins::amp_config_dir(home)
+        .join("plugins")
+        .join(plugins::AMP_PLUGIN);
+    if !path.exists() {
+        return Health::Missing;
+    }
+    if plugins::amp_plugin_is_current(&path, &exe.to_string_lossy()) {
+        Health::Ok
+    } else {
+        Health::Stale
+    }
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -503,6 +547,16 @@ fn preflight_antigravity(home: &Path) -> Result<()> {
 
 fn preflight_factory(home: &Path) -> Result<()> {
     factory::preflight(home)
+}
+
+fn preflight_amp(home: &Path) -> Result<()> {
+    let path = plugins::amp_config_dir(home)
+        .join("plugins")
+        .join(plugins::AMP_PLUGIN);
+    if path.exists() {
+        let _ = fs::read_to_string(&path)?;
+    }
+    Ok(())
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {
