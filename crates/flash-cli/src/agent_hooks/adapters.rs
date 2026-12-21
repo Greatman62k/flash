@@ -11,6 +11,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::config::{self, NestedSpec};
+use super::crush;
 use super::files;
 use super::payload::{self, Payload};
 use super::plugins;
@@ -165,6 +166,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Crush,
+        id: "crush",
+        name: "Crush",
+        docs_url: "https://crush.charm.land/integrations/hooks/reference/",
+        detect: detect_crush,
+        install: install_crush,
+        remove: remove_crush,
+        health: health_crush,
+        preflight: preflight_crush,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: AllowStyle::Silent,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -231,6 +247,11 @@ fn detect_kiro(home: &Path) -> bool {
     home.join(".kiro").is_dir() || home.join(".kiro/hooks").is_dir()
 }
 
+fn detect_crush(home: &Path) -> bool {
+    let dir = crush::crush_config_dir(home);
+    dir.is_dir() || crush::crushrc_path(home).is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -267,6 +288,11 @@ fn install_qwen(home: &Path, exe: &Path) -> Result<()> {
 fn install_kiro(home: &Path, exe: &Path) -> Result<()> {
     let command = config::hook_command(exe, Agent::Kiro)?;
     files::install_kiro(home, &command)
+}
+
+fn install_crush(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Crush)?;
+    crush::install_crush(home, &command)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -306,6 +332,10 @@ fn remove_kiro(home: &Path) -> Result<Option<PathBuf>> {
     files::remove_kiro(home)
 }
 
+fn remove_crush(home: &Path) -> Result<Option<PathBuf>> {
+    crush::remove_crush(home)
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -343,6 +373,10 @@ fn health_qwen(home: &Path, exe: &Path) -> Health {
 
 fn health_kiro(home: &Path, exe: &Path) -> Health {
     files::health_kiro(home, &exe.to_string_lossy())
+}
+
+fn health_crush(home: &Path, exe: &Path) -> Health {
+    crush::health_crush(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -385,6 +419,10 @@ fn preflight_qwen(home: &Path) -> Result<()> {
 
 fn preflight_kiro(home: &Path) -> Result<()> {
     files::preflight_kiro(home)
+}
+
+fn preflight_crush(home: &Path) -> Result<()> {
+    crush::preflight_crush(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

@@ -323,3 +323,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_qwen.rs` (4 tests; the payload t
 ## 2026-12-21 — Kiro agent hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_kiro.rs` (4 tests; payload test passed as a regression guard after adding `execute_bash` to shell tool names; config/doctor tests failed before implementation). Implemented Kiro detection (`~/.kiro`), standalone `~/.kiro/hooks/flash-guard.json` (`version: v1`, `trigger: PreToolUse`, `matcher: shell`, `action.type: command`, `timeout: 30`, `enabled: true`), merge/remove preserving other hook files and entries, refusal to overwrite a foreign/invalid `flash-guard.json`, and doctor checks for missing/stale/`enabled:false`. Local: targeted tests green; `make check` pending. Not verified: a live Kiro session; CI for this commit.
+
+## 2026-12-21 — Crush agent hook
+
+Tests first: `crates/flash-cli/tests/agent_hook_crush.rs` (3 tests; payload test passed as a regression guard, config/doctor tests failed before implementation). Implemented Crush detection (`~/.config/crush`, XDG-aware), a marked block appended to `~/.config/crush/crushrc` (`hook add PreToolUse --matcher '^bash$' --command '...' --name flash-guard --timeout 30 --on-error deny`), removal of only that block, and doctor checks for missing/stale/not-fail-closed and a later `hook remove PreToolUse` line. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Crush session; CI for this commit.

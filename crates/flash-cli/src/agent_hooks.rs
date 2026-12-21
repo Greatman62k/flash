@@ -17,6 +17,7 @@ use anyhow::Result;
 
 mod adapters;
 mod config;
+mod crush;
 mod files;
 mod payload;
 mod plugins;
@@ -38,6 +39,7 @@ pub enum Agent {
     Cursor,
     Qwen,
     Kiro,
+    Crush,
 }
 
 impl Agent {
