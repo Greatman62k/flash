@@ -16,6 +16,7 @@ use std::path::Path;
 use anyhow::Result;
 
 mod adapters;
+mod antigravity;
 mod config;
 mod crush;
 mod files;
@@ -40,6 +41,7 @@ pub enum Agent {
     Qwen,
     Kiro,
     Crush,
+    Antigravity,
 }
 
 impl Agent {

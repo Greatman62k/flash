@@ -144,6 +144,10 @@ fn render_deny(adapter: &Adapter, command: &str, error: &anyhow::Error) -> u8 {
             );
             0
         }
+        Deny::AntigravityJson => {
+            println!("{}", json!({ "decision": "deny", "reason": message }));
+            0
+        }
         Deny::CursorJson => {
             println!(
                 "{}",

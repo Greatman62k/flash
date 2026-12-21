@@ -130,6 +130,7 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | Qwen Code | `~/.qwen/settings.json` (`hooks.PreToolUse`, matcher `^run_shell_command$`) | config and payload tested only | <https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/hooks.md> |
 | Kiro | `~/.kiro/hooks/flash-guard.json` (`trigger: PreToolUse`, matcher `shell`) | config and payload tested only | <https://kiro.dev/docs/hooks/> |
 | Crush | `~/.config/crush/crushrc` (`hook add PreToolUse`, `--on-error deny`) | config and payload tested only | <https://crush.charm.land/integrations/hooks/reference/> |
+| Google Antigravity | `~/.gemini/config/hooks.json` (top-level `flash-guard` group, `PreToolUse`, matcher `run_command`) | config and payload tested only | <https://antigravity.google/docs/hooks> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 

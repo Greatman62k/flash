@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::Value;
 
+use super::antigravity;
 use super::config::{self, NestedSpec};
 use super::crush;
 use super::files;
@@ -30,6 +31,7 @@ pub(crate) enum Deny {
     Exit2Stderr,
     CopilotJson,
     CursorJson,
+    AntigravityJson,
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +183,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Antigravity,
+        id: "antigravity",
+        name: "Google Antigravity",
+        docs_url: "https://antigravity.google/docs/hooks",
+        detect: detect_antigravity,
+        install: install_antigravity,
+        remove: remove_antigravity,
+        health: health_antigravity,
+        preflight: preflight_antigravity,
+        parse: payload::antigravity,
+        deny: Deny::AntigravityJson,
+        allow: AllowStyle::EmptyJson,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -252,6 +269,14 @@ fn detect_crush(home: &Path) -> bool {
     dir.is_dir() || crush::crushrc_path(home).is_file()
 }
 
+fn detect_antigravity(home: &Path) -> bool {
+    let dir = home.join(".gemini");
+    dir.join("config").is_dir()
+        || dir.join("antigravity").is_dir()
+        || dir.join("antigravity-cli").is_dir()
+        || dir.join("antigravity-ide").is_dir()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -295,6 +320,11 @@ fn install_crush(home: &Path, exe: &Path) -> Result<()> {
     crush::install_crush(home, &command)
 }
 
+fn install_antigravity(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Antigravity)?;
+    antigravity::install(home, &command)
+}
+
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_opencode_plugin(home, exe)
 }
@@ -334,6 +364,10 @@ fn remove_kiro(home: &Path) -> Result<Option<PathBuf>> {
 
 fn remove_crush(home: &Path) -> Result<Option<PathBuf>> {
     crush::remove_crush(home)
+}
+
+fn remove_antigravity(home: &Path) -> Result<Option<PathBuf>> {
+    antigravity::remove(home)
 }
 
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
@@ -377,6 +411,10 @@ fn health_kiro(home: &Path, exe: &Path) -> Health {
 
 fn health_crush(home: &Path, exe: &Path) -> Health {
     crush::health_crush(home, &exe.to_string_lossy())
+}
+
+fn health_antigravity(home: &Path, exe: &Path) -> Health {
+    antigravity::health(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -423,6 +461,10 @@ fn preflight_kiro(home: &Path) -> Result<()> {
 
 fn preflight_crush(home: &Path) -> Result<()> {
     crush::preflight_crush(home)
+}
+
+fn preflight_antigravity(home: &Path) -> Result<()> {
+    antigravity::preflight(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

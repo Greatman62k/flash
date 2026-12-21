@@ -106,6 +106,31 @@ pub(crate) fn cursor(value: &Value) -> Payload {
     Payload::MissingCommand
 }
 
+pub(crate) fn antigravity(value: &Value) -> Payload {
+    if let Some(event) = event_name(value)
+        && event != "PreToolUse"
+    {
+        return Payload::Allow;
+    }
+    let Some(call) = value.get("toolCall") else {
+        return Payload::MissingCommand;
+    };
+    let tool = call.get("name").and_then(Value::as_str).unwrap_or("");
+    if !is_shell_tool(tool) {
+        return Payload::Allow;
+    }
+    let command = call
+        .get("args")
+        .and_then(|args| extract_command(args, &["CommandLine", "command", "cmd"]));
+    match command {
+        Some(command) => Payload::Command {
+            command,
+            cwd: extract_cwd(value),
+        },
+        None => Payload::MissingCommand,
+    }
+}
+
 fn parse_tool(value: &Value, tool_keys: &[&str], input_keys: &[&str]) -> Payload {
     let tool = tool_keys
         .iter()
