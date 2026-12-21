@@ -163,6 +163,7 @@ flash restore --at "2026-12-18 14:15" src   # restore a path as it was (UTC)
 - **Any other agent:** start it with `flash run -- <agent>`.
 - **Tell your agent about Flash:** `flash agent-instructions` prints a block to paste into `AGENTS.md` or `CLAUDE.md`.
 
+> [!IMPORTANT]
 > **Honest status:** every hook is tested for installation, removal and the payloads in each agent's official
 > documentation, but **none has been verified in a live agent session yet**. Continue and Aider have no
 > pre-command hook, so they are not supported. Per-agent paths, status and doc links:
@@ -285,3 +286,5 @@ Fireworks Nexus** (Nexus Auto). Nexus was used to build Flash; Flash itself does
 ## License
 
 [GPL-3.0-or-later](LICENSE)
+
+Copyright © 2026 [Greatman62k](https://github.com/Greatman62k).
