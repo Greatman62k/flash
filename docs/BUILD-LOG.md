@@ -347,3 +347,10 @@ Tests first: `crates/flash-cli/tests/agent_hook_grok.rs` (4 tests) failed before
 ## 2026-12-21 — Hermes agent hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_hermes.rs` (4 tests) failed before implementation. Added `yaml-rust2` (reason in `docs/DECISIONS.md`), implemented Hermes detection (`~/.hermes`), a marked `hooks.pre_tool_call` entry in `~/.hermes/config.yaml` (`matcher: "terminal"`, `timeout: 30`, `fail_closed: true`), YAML validation before and after every text edit, removal of only the marked block, and doctor checks for missing/stale/`fail_closed: false`/unapproved (allowlist or `hooks_auto_accept: true`). Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Hermes session; CI for this commit.
+
+## 2026-12-21 — Agent hooks expansion: final verification
+
+- Refactor to one adapter table plus 11 new agents, one commit each: Gemini CLI, GitHub Copilot CLI / VS Code Copilot Chat, Cursor, Qwen Code, Kiro, Crush, Google Antigravity, Factory Droid, Amp, Grok, Hermes. Added `docs/HOOKS-TESTS.md`, README and `docs/AGENT-COMPATIBILITY.md` support tables, official doc links, and the README statement of what hooks never cover.
+- Local: `make check` passed in a clean environment (`PATH=/home/sam/.cargo/bin:/usr/bin:/bin TMPDIR=/var/tmp`), including all new `tests/agent_hook_*.rs` files.
+- CI: run `50767191235` on commit `7934811` passed `ubuntu-latest`, `rust-1.91`, `macos-15-intel`, `macos-latest` and `install.sh` on all three runners. The Factory Droid run `50763471611` had its `macos-latest` jobs cancelled when later commits were queued; its other jobs passed, and the final run covers Factory Droid on `macos-latest`.
+- Not verified: live sessions with any agent (no model calls or accounts were used; all rows are "config and payload tested only"); the throwaway VM agent install/run was not completed; Codex's per-hook trust state (Flash does not write it); libgit2; agents with hooks disabled; an agent that ignores a block.
