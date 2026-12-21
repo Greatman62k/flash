@@ -339,3 +339,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_factory.rs` (4 tests) failed bef
 ## 2026-12-21 — Amp plugin hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_amp.rs` (4 tests) failed before implementation. Implemented Amp detection (`~/.config/amp`), single-file `~/.config/amp/plugins/flash-guard.ts` (`tool.call` on `shell_command`/`bash`, `amp.helpers.shellCommandFromToolCall`, `reject-and-continue` with the Flash stderr), refusal to overwrite a foreign `flash-guard.ts`, idempotent install/remove, and doctor checks for missing/stale plugins. Setup prints a note to reload Amp configuration. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Amp session; CI for this commit.
+
+## 2026-12-21 — Grok agent hook
+
+Tests first: `crates/flash-cli/tests/agent_hook_grok.rs` (4 tests) failed before implementation. Implemented Grok detection (`~/.grok`), standalone `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, matcher `Bash`, `timeout: 30`, `failClosed: true`), refusal to overwrite a foreign/invalid file, camelCase payload parsing (`hookEventName`, `toolName`, `toolInput`, `workspaceRoot`), JSON deny (`{"decision":"deny","reason":...}`) with exit 0, and doctor checks for missing/stale/`failClosed` not true. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Grok session; CI for this commit.

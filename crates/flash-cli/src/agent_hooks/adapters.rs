@@ -15,6 +15,7 @@ use super::config::{self, NestedSpec};
 use super::crush;
 use super::factory;
 use super::files;
+use super::grok;
 use super::payload::{self, Payload};
 use super::plugins;
 use super::{Agent, OPENCODE_PLUGIN};
@@ -34,6 +35,7 @@ pub(crate) enum Deny {
     CursorJson,
     AntigravityJson,
     FactoryJson,
+    GrokJson,
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +234,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         ),
     },
     Adapter {
+        agent: Agent::Grok,
+        id: "grok",
+        name: "Grok",
+        docs_url: "https://docs.grok.com/build/features/hooks",
+        detect: detect_grok,
+        install: install_grok,
+        remove: remove_grok,
+        health: health_grok,
+        preflight: preflight_grok,
+        parse: payload::grok,
+        deny: Deny::GrokJson,
+        allow: AllowStyle::EmptyJson,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -320,6 +337,10 @@ fn detect_amp(home: &Path) -> bool {
     dir.is_dir() || dir.join("plugins").join(plugins::AMP_PLUGIN).is_file()
 }
 
+fn detect_grok(home: &Path) -> bool {
+    home.join(".grok").is_dir() || home.join(".grok/hooks").is_dir()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -377,6 +398,11 @@ fn install_amp(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_amp_plugin(home, exe)
 }
 
+fn install_grok(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Grok)?;
+    grok::install(home, &command)
+}
+
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_opencode_plugin(home, exe)
 }
@@ -428,6 +454,10 @@ fn remove_factory(home: &Path) -> Result<Option<PathBuf>> {
 
 fn remove_amp(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_amp_plugin(home)
+}
+
+fn remove_grok(home: &Path) -> Result<Option<PathBuf>> {
+    grok::remove(home)
 }
 
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
@@ -495,6 +525,10 @@ fn health_amp(home: &Path, exe: &Path) -> Health {
     }
 }
 
+fn health_grok(home: &Path, exe: &Path) -> Health {
+    grok::health(home, &exe.to_string_lossy())
+}
+
 fn health_opencode(home: &Path, exe: &Path) -> Health {
     let path = opencode_config_dir(home)
         .join("plugins")
@@ -557,6 +591,10 @@ fn preflight_amp(home: &Path) -> Result<()> {
         let _ = fs::read_to_string(&path)?;
     }
     Ok(())
+}
+
+fn preflight_grok(home: &Path) -> Result<()> {
+    grok::preflight(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

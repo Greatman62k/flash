@@ -133,6 +133,7 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | Google Antigravity | `~/.gemini/config/hooks.json` (top-level `flash-guard` group, `PreToolUse`, matcher `run_command`) | config and payload tested only | <https://antigravity.google/docs/hooks> |
 | Factory Droid | `~/.factory/hooks.json` (top-level `PreToolUse`, matcher `Execute`, `onFailure: block`) | config and payload tested only | <https://docs.factory.com/harness/hooks> |
 | Amp | `~/.config/amp/plugins/flash-guard.ts` (`tool.call`, `shell_command`, `reject-and-continue`) | config and payload tested only | <https://ampcode.com/docs/customize/plugins> |
+| Grok | `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, matcher `Bash`, `failClosed: true`) | config and payload tested only | <https://docs.grok.com/build/features/hooks> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 
@@ -149,6 +150,10 @@ Code and Cursor are detected, both hooks fire and a guarded command takes two
 identical checkpoints (the later one still restores the pre-command state).
 Flash installs its native `~/.cursor/hooks.json` entry so coverage does not
 depend on that import setting.
+
+Grok overlap: Grok also reads Claude Code hooks from `~/.claude/settings.json`
+and the desktop app's `~/.cursor/hooks.json`; the native `~/.grok/hooks/flash-guard.json`
+entry keeps coverage independent of those imports.
 
 "config and payload tested only" means the installer, removal, doctor checks
 and recorded payload fixtures pass the test suite, but no live agent session

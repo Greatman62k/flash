@@ -131,6 +131,33 @@ pub(crate) fn antigravity(value: &Value) -> Payload {
     }
 }
 
+pub(crate) fn grok(value: &Value) -> Payload {
+    if let Some(event) = event_name(value)
+        && event != "PreToolUse"
+        && event != "pre_tool_use"
+    {
+        return Payload::Allow;
+    }
+    let Some(tool) = value
+        .get("toolName")
+        .or_else(|| value.get("tool_name"))
+        .and_then(Value::as_str)
+    else {
+        return Payload::Allow;
+    };
+    if !is_shell_tool(tool) {
+        return Payload::Allow;
+    }
+    let input = value.get("toolInput").or_else(|| value.get("tool_input"));
+    match input.and_then(|input| extract_command(input, &["command", "cmd"])) {
+        Some(command) => Payload::Command {
+            command,
+            cwd: extract_cwd(value),
+        },
+        None => Payload::MissingCommand,
+    }
+}
+
 fn parse_tool(value: &Value, tool_keys: &[&str], input_keys: &[&str]) -> Payload {
     let tool = tool_keys
         .iter()

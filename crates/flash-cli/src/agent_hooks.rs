@@ -21,6 +21,7 @@ mod config;
 mod crush;
 mod factory;
 mod files;
+mod grok;
 mod payload;
 mod plugins;
 
@@ -45,6 +46,7 @@ pub enum Agent {
     Antigravity,
     Factory,
     Amp,
+    Grok,
 }
 
 impl Agent {
