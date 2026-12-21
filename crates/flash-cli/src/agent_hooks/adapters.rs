@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::antigravity;
 use super::config::{self, NestedSpec};
 use super::crush;
+use super::factory;
 use super::files;
 use super::payload::{self, Payload};
 use super::plugins;
@@ -32,6 +33,7 @@ pub(crate) enum Deny {
     CopilotJson,
     CursorJson,
     AntigravityJson,
+    FactoryJson,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +200,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Factory,
+        id: "factory",
+        name: "Factory Droid",
+        docs_url: "https://docs.factory.com/harness/hooks",
+        detect: detect_factory,
+        install: install_factory,
+        remove: remove_factory,
+        health: health_factory,
+        preflight: preflight_factory,
+        parse: payload::claude,
+        deny: Deny::FactoryJson,
+        allow: AllowStyle::EmptyJson,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -277,6 +294,10 @@ fn detect_antigravity(home: &Path) -> bool {
         || dir.join("antigravity-ide").is_dir()
 }
 
+fn detect_factory(home: &Path) -> bool {
+    home.join(".factory").is_dir() || home.join(".factory/hooks.json").is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -325,6 +346,11 @@ fn install_antigravity(home: &Path, exe: &Path) -> Result<()> {
     antigravity::install(home, &command)
 }
 
+fn install_factory(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Factory)?;
+    factory::install(home, &command)
+}
+
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_opencode_plugin(home, exe)
 }
@@ -368,6 +394,10 @@ fn remove_crush(home: &Path) -> Result<Option<PathBuf>> {
 
 fn remove_antigravity(home: &Path) -> Result<Option<PathBuf>> {
     antigravity::remove(home)
+}
+
+fn remove_factory(home: &Path) -> Result<Option<PathBuf>> {
+    factory::remove(home)
 }
 
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
@@ -415,6 +445,10 @@ fn health_crush(home: &Path, exe: &Path) -> Health {
 
 fn health_antigravity(home: &Path, exe: &Path) -> Health {
     antigravity::health(home, &exe.to_string_lossy())
+}
+
+fn health_factory(home: &Path, exe: &Path) -> Health {
+    factory::health(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -465,6 +499,10 @@ fn preflight_crush(home: &Path) -> Result<()> {
 
 fn preflight_antigravity(home: &Path) -> Result<()> {
     antigravity::preflight(home)
+}
+
+fn preflight_factory(home: &Path) -> Result<()> {
+    factory::preflight(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

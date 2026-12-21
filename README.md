@@ -148,6 +148,7 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 | Kiro | `~/.kiro/hooks/flash-guard.json` | config and payload tested only |
 | Crush | `~/.config/crush/crushrc` | config and payload tested only |
 | Google Antigravity | `~/.gemini/config/hooks.json` | config and payload tested only |
+| Factory Droid | `~/.factory/hooks.json` | config and payload tested only |
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 

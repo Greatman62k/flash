@@ -144,6 +144,19 @@ fn render_deny(adapter: &Adapter, command: &str, error: &anyhow::Error) -> u8 {
             );
             0
         }
+        Deny::FactoryJson => {
+            println!(
+                "{}",
+                json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": message
+                    }
+                })
+            );
+            0
+        }
         Deny::AntigravityJson => {
             println!("{}", json!({ "decision": "deny", "reason": message }));
             0

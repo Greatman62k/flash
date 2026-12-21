@@ -19,6 +19,7 @@ mod adapters;
 mod antigravity;
 mod config;
 mod crush;
+mod factory;
 mod files;
 mod payload;
 mod plugins;
@@ -42,6 +43,7 @@ pub enum Agent {
     Kiro,
     Crush,
     Antigravity,
+    Factory,
 }
 
 impl Agent {
