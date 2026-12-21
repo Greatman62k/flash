@@ -164,6 +164,11 @@ setting, so `flash doctor` reports the hook as untrusted until it is approved
 or `hooks_auto_accept` is set. Flash validates the YAML with `yaml-rust2`
 before and after its text edit and refuses to rewrite invalid YAML.
 
+Codex trust: Codex stores hook trust in its own state and requires `/hooks`
+once; Flash does not write that state. `flash doctor` reports a missing,
+stale or feature-disabled Codex hook (`[features] hooks = false` in
+`~/.codex/config.toml`) but cannot confirm Codex's per-hook trust.
+
 "config and payload tested only" means the installer, removal, doctor checks
 and recorded payload fixtures pass the test suite, but no live agent session
 with model calls was run. "verified in a real session" requires a saved
@@ -289,8 +294,8 @@ Not verified here:
 - The ext4 VM 10k first-snapshot timing (143.5 s on the old build) was not
   rerun in QEMU at the time of this plan; a later 2026-12-20 VM rerun measured
   11.49 s (see `docs/REAL-TESTS.md`).
-- Agent pre-command hooks were not implemented; `flash run` plus the optional
-  system wrapper is the supported interception point.
+- At the time of this plan, agent pre-command hooks were not implemented; see
+  section 1f and the support table for the current implementation.
 - `rm`/`mv` shims do not cover absolute paths, non-shell APIs, or commands run
   outside `flash run`; those remain timeline-only and can lose a file created
   and destroyed between saves.

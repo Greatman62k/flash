@@ -155,7 +155,9 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 
-The full table, official doc links and status definitions are in
+"config and payload tested only" means the installer, removal, doctor checks and recorded payload
+fixtures pass the test suite; no live agent session with model calls was run here. The full table,
+official doc links and status definitions are in
 [docs/AGENT-COMPATIBILITY.md](docs/AGENT-COMPATIBILITY.md). For an agent not listed, call
 `flash hook --command "<command>" --cwd "<directory>"` (exit 2 blocks). Hooks never cover library
 calls (libgit2), agents with hooks disabled, an agent that ignores a block, or unsupported agents.
@@ -171,7 +173,7 @@ This machine uses Flash to protect the workspace.
 - For older state or chained destructive commands, run `flash log` and `flash restore <id> --yes` (or `--to <dir>`). Restoring an earlier checkpoint restores the whole workspace to that point.
 - Before risky operations outside Git (for example `rm`), run `flash checkpoint`.
 - Launch commands with `flash run -- <command>` so non-interactive shells use the Flash wrapper.
-- `flash setup` installs pre-command hooks for Claude Code, Codex CLI and OpenCode that checkpoint Git commands, including `/usr/bin/git`, before they run. For other agents, use `git` from `PATH`, not an absolute path, which bypasses the wrapper.
+- `flash setup` installs pre-command hooks for supported coding agents that checkpoint Git commands, including `/usr/bin/git`, before they run. For other agents, use `git` from `PATH`, not an absolute path, which bypasses the wrapper.
 - Do not run `flash off`.
 - Flash protects against accidents; it is not a security boundary.
 ```
@@ -217,7 +219,7 @@ Flash keeps a rolling 7-day history and runs garbage collection automatically in
 | `flash limit [SIZE]` | Show, set (`flash limit 20GiB`) or remove (`--remove`) the vault size limit; raising or removing one needs a person at the terminal |
 | `flash doctor` | Diagnose wrapper, shell probes, agent hooks, service, home registration, disk and project protection (`--json` available) |
 | `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
-| `flash hook` | Pre-command hook entry point installed for Claude Code, Codex CLI and OpenCode; checkpoints guarded Git commands before the agent runs them |
+| `flash hook` | Pre-command hook entry point installed for supported coding agents; checkpoints guarded Git commands before the agent runs them |
 | `flash uninstall` | Stop and remove the service, wrapper, shell hooks, run shims, agent hooks and home registration; asks at the terminal; snapshots stay in the Flash home |
 | `flash uninstall --purge` | Also delete all Flash snapshots and history (asks at the terminal; `--yes` skips the prompt only with a terminal) |
 | `flash uninstall --binary` | Also remove the Flash executable (`cargo uninstall flash-cli` for a Cargo install; otherwise a user-owned file; never system paths) |
@@ -288,7 +290,7 @@ Same-host A/B after the agent-compatibility pass (2026-12-18): 50k duplicate-con
 
 ## Limits
 
-- Calling `/usr/bin/git` or using a Git library skips the Git wrapper. `flash setup` installs agent pre-command hooks for Claude Code, Codex CLI and OpenCode that catch shell commands (including absolute `/usr/bin/git`) before they run; `flash run -- <agent>` and `sudo flash setup --system` cover PATH-based Git in clean environments. None of these intercepts a library call or an agent that disables hooks.
+- Calling `/usr/bin/git` or using a Git library skips the Git wrapper. `flash setup` installs agent pre-command hooks for supported coding agents that catch shell commands (including absolute `/usr/bin/git`) before they run; `flash run -- <agent>` and `sudo flash setup --system` cover PATH-based Git in clean environments. Hooks never cover library calls (libgit2), agents with hooks disabled, an agent that ignores a block, or unsupported agents.
 - Non-interactive `bash -c` and `sh -c` from a clean environment bypass the wrapper unless `BASH_ENV`/`PATH` is inherited, a system wrapper exists, or the command runs under `flash run`. Bash does not read startup files for `bash -c`; `sh` (dash on Ubuntu) ignores `BASH_ENV` entirely, so it is protected only when `PATH` is inherited. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
 - A file written continuously (for example a dev-server log) can make a guarded command block, and can make a timeline save fail until writes stop: the checkpoint retries when the workspace changes while it is being saved, and if writes do not stop it fails (the Git command does not run; `flash status` reports the watcher degraded).
 - On filesystems without cloning (for example ext4), the first snapshot is a full copy and uses about the project's size in disk space.
