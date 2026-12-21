@@ -117,6 +117,32 @@ fn binary_removes_a_user_owned_executable_without_cargo() {
 }
 
 #[test]
+fn binary_uninstall_tells_how_to_delete_kept_snapshots_without_flash() {
+    let m = machine();
+    let fake_flash = m.temp.path().join("user-bin/flash");
+    write_executable(&fake_flash, "#!/bin/sh\nexit 0\n");
+
+    let out = m.flash_in_with(&m.workspace, "y\n", &["uninstall", "--binary"], |command| {
+        command.env("FLASH_TEST_EXE", &fake_flash);
+    });
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("snapshots kept in"), "{text}");
+    assert!(text.contains("rm -rf"), "{text}");
+    assert!(text.contains(&m.home.display().to_string()), "{text}");
+    assert!(
+        !text.contains("run `flash uninstall --purge`"),
+        "after removing the binary, Flash must not tell the user to run a flash command: {text}"
+    );
+    assert_real_binary_intact();
+}
+
+#[test]
 fn binary_refuses_a_system_path_and_does_not_claim_uninstalled() {
     let m = machine();
     let system_binary = Path::new("/usr/local/bin/flash");
@@ -269,6 +295,7 @@ fn uninstall_inline_ui_shows_the_steps() {
         text.contains("flash: uninstalled and purged data from"),
         "{text}"
     );
+    assert!(!text.contains("rm -rf"), "{text}");
     assert!(!fake_flash.exists());
     assert_real_binary_intact();
 }

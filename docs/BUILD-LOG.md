@@ -358,3 +358,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_hermes.rs` (4 tests) failed befo
 ## 2026-12-21 — Setup agent detection/install UI and installer steps
 
 Tests first: added `setup_ui.rs` tests for the `Detecting coding agents` step, the detected-agent list, per-agent `Installing agent hook: <name>` rows, and the `none detected` case; added `scripts/test-install.sh` checks for shell syntax, plain non-interactive output, and interactive colored step lines. Implemented per-agent setup steps and `install.sh` interactive step rendering. `scripts/test-install.sh` and `cargo test --locked -p flash-cli --test setup_ui` pass; `make check` and CI pending. Not verified: a real terminal capture on macOS.
+
+## 2026-12-21 — `flash uninstall --binary` leftover reporting
+
+Test first: added `tests/uninstall_binary.rs::binary_uninstall_tells_how_to_delete_kept_snapshots_without_flash` (failed before: output told the user to run `flash uninstall --purge` after deleting the binary). Moved the kept-data message after the binary outcome: with the binary gone it prints the manual `rm -rf` command for the quoted Flash home and warns that it removes anything else in that directory; with the binary still present it suggests `flash uninstall --purge` (and `--binary` to remove the program too). Added an assertion that `--purge --binary` does not print the manual cleanup hint. Updated README, REFERENCE and DECISIONS. Local: targeted test passes; `make check` pending. Not verified: CI and a real terminal run of the final message.

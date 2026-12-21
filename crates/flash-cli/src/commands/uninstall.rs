@@ -87,14 +87,26 @@ fn run_uninstall(system_home: bool, purge: bool, yes: bool, binary: bool) -> Res
     print_report(&mut ui, &report, &home, purge)?;
     let binary_removed = if binary {
         let target = binary_path()?;
-        let outcome = ui.long_step("Removing Flash binary", || {
+        match ui.long_step("Removing Flash binary", || {
             uninstall::remove_binary(&target)
-        })?;
-        print_binary_outcome(&mut ui, &outcome)?;
-        true
+        }) {
+            Ok(outcome) => {
+                print_binary_outcome(&mut ui, &outcome)?;
+                true
+            }
+            Err(error) => {
+                if !purge {
+                    print_kept(&mut ui, &home, false)?;
+                }
+                return Err(error);
+            }
+        }
     } else {
         false
     };
+    if !purge {
+        print_kept(&mut ui, &home, binary_removed)?;
+    }
     print_final(&mut ui, &report, &home, purge, binary_removed)?;
     Ok(())
 }
@@ -181,7 +193,6 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
         && report.purged.is_empty();
     if nothing && !purge {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: nothing to remove"))?;
-        print_kept(ui, home)?;
         return Ok(());
     }
     if let Some(path) = &report.service {
@@ -239,9 +250,6 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
             ),
         )?;
     }
-    if !purge {
-        print_kept(ui, home)?;
-    }
     if shell_uses_wrapper(home) {
         let _ = ui.styled_line(
             Tone::Muted,
@@ -298,12 +306,25 @@ fn print_final(
     Ok(())
 }
 
-fn print_kept(ui: &mut Ui, home: &Path) -> Result<()> {
-    if uninstall::purge_has_data(home) {
+fn print_kept(ui: &mut Ui, home: &Path, binary_removed: bool) -> Result<()> {
+    if !uninstall::purge_has_data(home) {
+        return Ok(());
+    }
+    if binary_removed {
+        let quoted =
+            setup::shell_quote_path(home).unwrap_or_else(|_| format!("'{}'", home.display()));
         let _ = ui.styled_line(
             Tone::Muted,
             format_args!(
-                "flash: snapshots kept in {}; run `flash uninstall --purge` with the same FLASH_HOME to delete them",
+                "flash: snapshots kept in {}; the Flash binary is gone, so delete them yourself with `rm -rf {quoted}` (this removes anything else in that directory) if you no longer need them",
+                home.display()
+            ),
+        )?;
+    } else {
+        let _ = ui.styled_line(
+            Tone::Muted,
+            format_args!(
+                "flash: snapshots kept in {}; run `flash uninstall --purge` with the same FLASH_HOME to delete them (add `--binary` to remove the program too)",
                 home.display()
             ),
         )?;

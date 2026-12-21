@@ -25,7 +25,7 @@ This page was moved out of the main README without changes to its content, so th
 | `flash hook` | Pre-command hook entry point installed for supported coding agents; checkpoints guarded Git commands before the agent runs them |
 | `flash uninstall` | Stop and remove the service, wrapper, shell hooks, run shims, agent hooks and home registration; asks at the terminal; snapshots stay in the Flash home |
 | `flash uninstall --purge` | Also delete all Flash snapshots and history (asks at the terminal; `--yes` skips the prompt only with a terminal) |
-| `flash uninstall --binary` | Also remove the Flash executable (`cargo uninstall flash-cli` for a Cargo install; otherwise a user-owned file; never system paths) |
+| `flash uninstall --binary` | Also remove the Flash executable (`cargo uninstall flash-cli` for a Cargo install; otherwise a user-owned file; never system paths). Without `--purge`, the snapshots remain and Flash prints the `rm -rf` command for the Flash home because the `flash` command is gone; `--purge --binary` removes both in one command |
 | `flash uninstall --system` | Remove only the `/usr/local/bin/git` wrapper installed by `setup --system` (run with sudo) |
 | `flash uninstall --system-home` | Also remove the `/etc/flash/HOME` container pin (run with sudo; asks at the terminal) |
 

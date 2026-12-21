@@ -235,7 +235,7 @@ The full list: [docs/LIMITS.md](docs/LIMITS.md).
 | `flash run -- <command>` | Run an agent or command with Flash active |
 | `flash doctor` | Diagnose problems |
 | `flash limit [SIZE]` | Show or set a size limit for the vault |
-| `flash uninstall` | Remove Flash (snapshots are kept unless you add `--purge`) |
+| `flash uninstall` | Remove Flash's integration; snapshots are kept unless you add `--purge`. Add `--binary` to remove the program too, or `--purge --binary` to remove both |
 
 Every command and flag: [docs/REFERENCE.md](docs/REFERENCE.md), or `flash --help`.
 
