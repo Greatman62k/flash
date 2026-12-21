@@ -151,6 +151,7 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 | Factory Droid | `~/.factory/hooks.json` | config and payload tested only |
 | Amp | `~/.config/amp/plugins/flash-guard.ts` | config and payload tested only |
 | Grok | `~/.grok/hooks/flash-guard.json` | config and payload tested only |
+| Hermes | `~/.hermes/config.yaml` | config and payload tested only |
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 

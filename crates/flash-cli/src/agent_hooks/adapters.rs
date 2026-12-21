@@ -16,6 +16,7 @@ use super::crush;
 use super::factory;
 use super::files;
 use super::grok;
+use super::hermes;
 use super::payload::{self, Payload};
 use super::plugins;
 use super::{Agent, OPENCODE_PLUGIN};
@@ -36,6 +37,7 @@ pub(crate) enum Deny {
     AntigravityJson,
     FactoryJson,
     GrokJson,
+    HermesJson,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +251,23 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Hermes,
+        id: "hermes",
+        name: "Hermes",
+        docs_url: "https://hermesagent.com/docs/user-guide/features/hooks",
+        detect: detect_hermes,
+        install: install_hermes,
+        remove: remove_hermes,
+        health: health_hermes,
+        preflight: preflight_hermes,
+        parse: payload::hermes,
+        deny: Deny::HermesJson,
+        allow: AllowStyle::EmptyJson,
+        note: Some(
+            "in Hermes, approve the Flash hook on first use or set `hooks_auto_accept: true`",
+        ),
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -341,6 +360,10 @@ fn detect_grok(home: &Path) -> bool {
     home.join(".grok").is_dir() || home.join(".grok/hooks").is_dir()
 }
 
+fn detect_hermes(home: &Path) -> bool {
+    home.join(".hermes").is_dir() || home.join(".hermes/config.yaml").is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -403,6 +426,11 @@ fn install_grok(home: &Path, exe: &Path) -> Result<()> {
     grok::install(home, &command)
 }
 
+fn install_hermes(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Hermes)?;
+    hermes::install(home, &command)
+}
+
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
     plugins::write_opencode_plugin(home, exe)
 }
@@ -458,6 +486,10 @@ fn remove_amp(home: &Path) -> Result<Option<PathBuf>> {
 
 fn remove_grok(home: &Path) -> Result<Option<PathBuf>> {
     grok::remove(home)
+}
+
+fn remove_hermes(home: &Path) -> Result<Option<PathBuf>> {
+    hermes::remove(home)
 }
 
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
@@ -529,6 +561,10 @@ fn health_grok(home: &Path, exe: &Path) -> Health {
     grok::health(home, &exe.to_string_lossy())
 }
 
+fn health_hermes(home: &Path, exe: &Path) -> Health {
+    hermes::health(home, &exe.to_string_lossy())
+}
+
 fn health_opencode(home: &Path, exe: &Path) -> Health {
     let path = opencode_config_dir(home)
         .join("plugins")
@@ -595,6 +631,10 @@ fn preflight_amp(home: &Path) -> Result<()> {
 
 fn preflight_grok(home: &Path) -> Result<()> {
     grok::preflight(home)
+}
+
+fn preflight_hermes(home: &Path) -> Result<()> {
+    hermes::preflight(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

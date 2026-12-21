@@ -134,6 +134,7 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | Factory Droid | `~/.factory/hooks.json` (top-level `PreToolUse`, matcher `Execute`, `onFailure: block`) | config and payload tested only | <https://docs.factory.com/harness/hooks> |
 | Amp | `~/.config/amp/plugins/flash-guard.ts` (`tool.call`, `shell_command`, `reject-and-continue`) | config and payload tested only | <https://ampcode.com/docs/customize/plugins> |
 | Grok | `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, matcher `Bash`, `failClosed: true`) | config and payload tested only | <https://docs.grok.com/build/features/hooks> |
+| Hermes | `~/.hermes/config.yaml` (`hooks.pre_tool_call`, matcher `terminal`, `fail_closed: true`) | config and payload tested only | <https://hermesagent.com/docs/user-guide/features/hooks> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 
@@ -154,6 +155,14 @@ depend on that import setting.
 Grok overlap: Grok also reads Claude Code hooks from `~/.claude/settings.json`
 and the desktop app's `~/.cursor/hooks.json`; the native `~/.grok/hooks/flash-guard.json`
 entry keeps coverage independent of those imports.
+
+Hermes consent: Hermes asks for approval of a new `(event, command)` pair on
+first use and stores it in `~/.hermes/shell-hooks-allowlist.json`; setting
+`hooks_auto_accept: true` in `~/.hermes/config.yaml` also trusts it. Flash
+writes the hook with `fail_closed: true` but does not change Hermes's consent
+setting, so `flash doctor` reports the hook as untrusted until it is approved
+or `hooks_auto_accept` is set. Flash validates the YAML with `yaml-rust2`
+before and after its text edit and refuses to rewrite invalid YAML.
 
 "config and payload tested only" means the installer, removal, doctor checks
 and recorded payload fixtures pass the test suite, but no live agent session

@@ -22,6 +22,7 @@ mod crush;
 mod factory;
 mod files;
 mod grok;
+mod hermes;
 mod payload;
 mod plugins;
 
@@ -47,6 +48,7 @@ pub enum Agent {
     Factory,
     Amp,
     Grok,
+    Hermes,
 }
 
 impl Agent {

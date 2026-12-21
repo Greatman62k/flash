@@ -343,3 +343,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_amp.rs` (4 tests) failed before 
 ## 2026-12-21 — Grok agent hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_grok.rs` (4 tests) failed before implementation. Implemented Grok detection (`~/.grok`), standalone `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, matcher `Bash`, `timeout: 30`, `failClosed: true`), refusal to overwrite a foreign/invalid file, camelCase payload parsing (`hookEventName`, `toolName`, `toolInput`, `workspaceRoot`), JSON deny (`{"decision":"deny","reason":...}`) with exit 0, and doctor checks for missing/stale/`failClosed` not true. Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Grok session; CI for this commit.
+
+## 2026-12-21 — Hermes agent hook
+
+Tests first: `crates/flash-cli/tests/agent_hook_hermes.rs` (4 tests) failed before implementation. Added `yaml-rust2` (reason in `docs/DECISIONS.md`), implemented Hermes detection (`~/.hermes`), a marked `hooks.pre_tool_call` entry in `~/.hermes/config.yaml` (`matcher: "terminal"`, `timeout: 30`, `fail_closed: true`), YAML validation before and after every text edit, removal of only the marked block, and doctor checks for missing/stale/`fail_closed: false`/unapproved (allowlist or `hooks_auto_accept: true`). Official docs linked. Local: targeted tests green; `make check` pending. Not verified: a live Hermes session; CI for this commit.
