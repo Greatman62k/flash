@@ -27,13 +27,20 @@ flash setup
 ```
 
 On an interactive terminal, `flash setup` prints `… Setting up Flash, please wait`, then a `…`
-running line and a `✓` completed line for each step. `flash on` does the same with
-`… Loading your project, please wait`, and `flash uninstall`, `flash checkpoint`, `flash restore`,
-`flash undo` and `flash doctor` show their own waiting header or running lines. `flash status`,
-`flash off` and `flash allow-once` use colour on a terminal; `flash log`, `flash run`,
-`flash daemon` and `flash agent-instructions` stay plain because they print data, pass output
-through to another command, or run as a service. When output is piped or `TERM=dumb`, everything
-stays plain for scripts and CI.
+running line and a `✓` completed line for each step. It also shows a `Detecting coding agents`
+step, lists the detected agents on the `agent hooks:` line (or `none detected`), and prints a
+separate `Installing agent hook: <name>` running/done pair for each detected agent. `flash on`
+does the same with `… Loading your project, please wait`, and `flash uninstall`, `flash
+checkpoint`, `flash restore`, `flash undo` and `flash doctor` show their own waiting header or
+running lines. `flash status`, `flash off` and `flash allow-once` use colour on a terminal;
+`flash log`, `flash run`, `flash daemon` and `flash agent-instructions` stay plain because they
+print data, pass output through to another command, or run as a service. When output is piped or
+`TERM=dumb`, everything stays plain for scripts and CI.
+
+`install.sh` shows coloured `…`/`✓` steps on an interactive terminal (`Detecting platform`,
+`Finding the Flash release`, `Downloading Flash <version>`, `Verifying checksum` and
+`Installing Flash to <dir>`). It prints plain output when piped, in CI, with `TERM=dumb`, or with
+`NO_COLOR` set.
 
 Reload your shell with `exec $SHELL -l` (or open a new terminal) so the Git wrapper is active,
 then in your project:

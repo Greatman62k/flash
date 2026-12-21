@@ -154,6 +154,53 @@ fn setup_inline_ui_shows_a_waiting_header_and_running_and_done_lines() {
 }
 
 #[test]
+fn setup_shows_agent_detection_and_per_agent_install_steps() {
+    let fixture = fixture();
+    fs::create_dir_all(fixture.user_home.join(".claude")).expect("create claude dir");
+    fs::create_dir_all(fixture.user_home.join(".codex")).expect("create codex dir");
+    let out = run_setup_with(&fixture, &fixture.user_home, true, None, None);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("… Detecting coding agents"), "{text}");
+    assert!(text.contains("✓ Detecting coding agents"), "{text}");
+    assert!(
+        text.contains("agent hooks: Claude Code, Codex CLI"),
+        "{text}"
+    );
+    for name in ["Claude Code", "Codex CLI"] {
+        assert!(
+            text.contains(&format!("… Installing agent hook: {name}")),
+            "missing running install line for {name:?} in:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("✓ Installing agent hook: {name}")),
+            "missing done install line for {name:?} in:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn setup_reports_when_no_coding_agents_are_detected() {
+    let (out, _temp) = run_setup(true);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("… Detecting coding agents"), "{text}");
+    assert!(text.contains("✓ Detecting coding agents"), "{text}");
+    assert!(text.contains("agent hooks: none detected"), "{text}");
+    assert!(!text.contains("Installing agent hook:"), "{text}");
+}
+
+#[test]
 fn setup_piped_output_stays_plain_without_step_lines_or_escapes() {
     let (out, _temp) = run_setup(false);
     assert!(

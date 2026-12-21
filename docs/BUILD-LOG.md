@@ -354,3 +354,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_hermes.rs` (4 tests) failed befo
 - Local: `make check` passed in a clean environment (`PATH=/home/sam/.cargo/bin:/usr/bin:/bin TMPDIR=/var/tmp`), including all new `tests/agent_hook_*.rs` files.
 - CI: run `50767191235` on commit `7934811` passed `ubuntu-latest`, `rust-1.91`, `macos-15-intel`, `macos-latest` and `install.sh` on all three runners. The Factory Droid run `50763471611` had its `macos-latest` jobs cancelled when later commits were queued; its other jobs passed, and the final run covers Factory Droid on `macos-latest`.
 - Not verified: live sessions with any agent (no model calls or accounts were used; all rows are "config and payload tested only"); the throwaway VM agent install/run was not completed; Codex's per-hook trust state (Flash does not write it); libgit2; agents with hooks disabled; an agent that ignores a block.
+
+## 2026-12-21 — Setup agent detection/install UI and installer steps
+
+Tests first: added `setup_ui.rs` tests for the `Detecting coding agents` step, the detected-agent list, per-agent `Installing agent hook: <name>` rows, and the `none detected` case; added `scripts/test-install.sh` checks for shell syntax, plain non-interactive output, and interactive colored step lines. Implemented per-agent setup steps and `install.sh` interactive step rendering. `scripts/test-install.sh` and `cargo test --locked -p flash-cli --test setup_ui` pass; `make check` and CI pending. Not verified: a real terminal capture on macOS.

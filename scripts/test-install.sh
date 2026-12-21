@@ -24,6 +24,7 @@ assert_contains() {
 }
 
 [ -f "$INSTALL" ] || fail "install.sh not found at $INSTALL"
+sh -n "$INSTALL" || fail "install.sh has a shell syntax error"
 if grep -q 'sudo' "$INSTALL"; then
   fail "install.sh must not mention or use sudo"
 fi
@@ -127,6 +128,9 @@ run_case() {
       FAKE_OS="$os" FAKE_ARCH="$arch" FAKE_RELEASE_DIR="$release_dir" \
       FAKE_LATEST_TAG=v0.1.0 sh "$INSTALL" 2>&1) || code=$?
   fi
+  case "$out" in
+    *"$(printf '\033')"*) fail "non-interactive install.sh emitted ANSI escapes: $out" ;;
+  esac
   [ "$(cat "$home/.bashrc")" = "export KEEP=1" ] || fail "install.sh edited .bashrc"
   [ "$(cat "$home/.zshrc")" = "export KEEP=2" ] || fail "install.sh edited .zshrc"
   [ "$(cat "$home/.profile")" = "export KEEP=3" ] || fail "install.sh edited .profile"
@@ -140,6 +144,28 @@ assert_contains "$out" "flash setup" "installer did not tell the user to run fla
 installed=$("$TMP/home-$case_count/.local/bin/flash")
 assert_contains "$installed" "flash 0.1.0 x86_64-unknown-linux-gnu" "latest Linux target was wrong"
 pass "Linux x86_64 latest release installs to ~/.local/bin and says flash setup"
+
+# Interactive terminal: step lines and colour.
+interactive_home="$TMP/home-interactive"
+mkdir -p "$interactive_home"
+code=0
+interactive_out=$(env CI= NO_COLOR= TERM=xterm-256color FLASH_TEST_UI_TTY=1 \
+  PATH="$FAKEBIN:/usr/bin:/bin" HOME="$interactive_home" \
+  FAKE_OS=Linux FAKE_ARCH=x86_64 FAKE_RELEASE_DIR="$RELEASE" \
+  FAKE_LATEST_TAG=v0.1.0 sh "$INSTALL" 2>&1) || code=$?
+[ "$code" -eq 0 ] || fail "interactive install failed: $interactive_out"
+esc=$(printf '\033')
+assert_contains "$interactive_out" "… Detecting platform" "interactive installer missing platform running step"
+assert_contains "$interactive_out" "✓ Detecting platform" "interactive installer missing platform done step"
+assert_contains "$interactive_out" "… Finding the Flash release" "interactive installer missing release running step"
+assert_contains "$interactive_out" "… Downloading Flash 0.1.0" "interactive installer missing download running step"
+assert_contains "$interactive_out" "… Verifying checksum" "interactive installer missing checksum running step"
+assert_contains "$interactive_out" "… Installing Flash to $interactive_home/.local/bin" "interactive installer missing install running step"
+case "$interactive_out" in
+  *"$esc[32m"*) ;;
+  *) fail "interactive installer did not color completed steps: $interactive_out" ;;
+esac
+pass "interactive installer shows colored step lines"
 
 # macOS arm64 and x86_64.
 run_case Darwin arm64 "" "$RELEASE"

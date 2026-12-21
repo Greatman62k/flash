@@ -179,20 +179,27 @@ pub(crate) fn run_setup_for_home(
     ui.long_step("Installing run shims", || {
         crate::setup::setup_run_shims(&paths)
     })?;
-    if !crate::agent_hooks::detect(&home).is_empty() {
-        let installed = ui.long_step("Installing agent hooks", || {
-            crate::agent_hooks::install_all(&home, &paths.current_exe)
+    let agents = ui.long_step("Detecting coding agents", || {
+        Ok(crate::agent_hooks::detect(&home))
+    })?;
+    let names = agents
+        .iter()
+        .map(|agent| agent.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let summary = if names.is_empty() {
+        "none detected".to_string()
+    } else {
+        names
+    };
+    let _ = ui.styled_line(Tone::Muted, format_args!("  agent hooks: {summary}"))?;
+    for agent in &agents {
+        let label = format!("Installing agent hook: {}", agent.name());
+        ui.long_step(&label, || {
+            crate::agent_hooks::install(&home, &paths.current_exe, *agent)
         })?;
-        let names = installed
-            .iter()
-            .map(|agent| agent.name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = ui.styled_line(Tone::Muted, format_args!("  agent hooks: {names}"))?;
-        for agent in &installed {
-            if let Some(note) = agent.adapter().note {
-                let _ = ui.styled_line(Tone::Muted, format_args!("  note: {note}"))?;
-            }
+        if let Some(note) = agent.adapter().note {
+            let _ = ui.styled_line(Tone::Muted, format_args!("  note: {note}"))?;
         }
     }
     if !(system_registration && system_home) {
