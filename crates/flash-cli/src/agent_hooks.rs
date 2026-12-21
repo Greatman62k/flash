@@ -16,6 +16,7 @@ use std::path::Path;
 use anyhow::Result;
 
 mod adapters;
+mod agents;
 mod antigravity;
 mod config;
 mod crush;
