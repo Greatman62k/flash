@@ -65,6 +65,18 @@ pub(super) fn gemini_spec(home: &Path) -> NestedSpec {
     }
 }
 
+pub(super) fn qwen_spec(home: &Path) -> NestedSpec {
+    NestedSpec {
+        path: home.join(".qwen/settings.json"),
+        event: "PreToolUse",
+        matcher: "^run_shell_command$",
+        timeout: 300,
+        name: Some("flash-guard"),
+        marker: "hook --agent qwen",
+        disabled: qwen_disabled,
+    }
+}
+
 pub(super) fn install_nested(spec: &NestedSpec, command: &str) -> Result<()> {
     let mut root = read_json_object(&spec.path)?;
     let hooks = root
@@ -196,6 +208,22 @@ fn gemini_disabled(root: &Map<String, Value>) -> Option<String> {
         }
     }
     hook_disabled(root, "BeforeTool", "hook --agent gemini")
+}
+
+fn qwen_disabled(root: &Map<String, Value>) -> Option<String> {
+    if root.get("disableAllHooks").and_then(Value::as_bool) == Some(true) {
+        return Some("disableAllHooks is true".to_string());
+    }
+    let disabled = root
+        .get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|hooks| hooks.get("disabled"))
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.iter().any(|name| name == "flash-guard"));
+    if disabled {
+        return Some("flash-guard is listed in hooks.disabled".to_string());
+    }
+    hook_disabled(root, "PreToolUse", "hook --agent qwen")
 }
 
 fn hook_disabled(root: &Map<String, Value>, event: &str, marker: &str) -> Option<String> {

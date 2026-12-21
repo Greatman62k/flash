@@ -135,6 +135,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Qwen,
+        id: "qwen",
+        name: "Qwen Code",
+        docs_url: "https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/hooks.md",
+        detect: detect_qwen,
+        install: install_qwen,
+        remove: remove_qwen,
+        health: health_qwen,
+        preflight: preflight_qwen,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: AllowStyle::Silent,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -193,6 +208,10 @@ fn detect_cursor(home: &Path) -> bool {
     home.join(".cursor").is_dir() || home.join(".cursor/hooks.json").is_file()
 }
 
+fn detect_qwen(home: &Path) -> bool {
+    home.join(".qwen").is_dir() || home.join(".qwen/settings.json").is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -220,6 +239,10 @@ fn install_copilot(home: &Path, exe: &Path) -> Result<()> {
 fn install_cursor(home: &Path, exe: &Path) -> Result<()> {
     let command = config::hook_command(exe, Agent::Cursor)?;
     files::install_cursor(home, &command)
+}
+
+fn install_qwen(home: &Path, exe: &Path) -> Result<()> {
+    install_nested(&config::qwen_spec(home), home, exe, Agent::Qwen)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -251,6 +274,10 @@ fn remove_cursor(home: &Path) -> Result<Option<PathBuf>> {
     files::remove_cursor(home)
 }
 
+fn remove_qwen(home: &Path) -> Result<Option<PathBuf>> {
+    config::remove_nested(&config::qwen_spec(home))
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -280,6 +307,10 @@ fn health_copilot(home: &Path, exe: &Path) -> Health {
 
 fn health_cursor(home: &Path, exe: &Path) -> Health {
     files::health_cursor(home, &exe.to_string_lossy())
+}
+
+fn health_qwen(home: &Path, exe: &Path) -> Health {
+    config::health_nested(&config::qwen_spec(home), &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -314,6 +345,10 @@ fn preflight_copilot(home: &Path) -> Result<()> {
 
 fn preflight_cursor(home: &Path) -> Result<()> {
     files::preflight_cursor(home)
+}
+
+fn preflight_qwen(home: &Path) -> Result<()> {
+    config::preflight_json(&home.join(".qwen/settings.json"))
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

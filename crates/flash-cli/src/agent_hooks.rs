@@ -36,6 +36,7 @@ pub enum Agent {
     Gemini,
     Copilot,
     Cursor,
+    Qwen,
 }
 
 impl Agent {
