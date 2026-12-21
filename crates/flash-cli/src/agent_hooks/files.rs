@@ -162,6 +162,101 @@ pub(super) fn preflight_copilot(home: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) const CURSOR_MARKER: &str = "hook --agent cursor";
+
+pub(super) fn cursor_hooks_path(home: &Path) -> PathBuf {
+    home.join(".cursor/hooks.json")
+}
+
+pub(super) fn install_cursor(home: &Path, command: &str) -> Result<()> {
+    let path = cursor_hooks_path(home);
+    let mut root = if path.exists() {
+        read_json_object(&path)?
+    } else {
+        Map::new()
+    };
+    root.entry("version".to_string()).or_insert(Value::from(1));
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks = hooks.as_object_mut().with_context(|| {
+        format!(
+            "{}: hooks must be an object; Flash did not change it",
+            path.display()
+        )
+    })?;
+    let entries = hooks
+        .entry("beforeShellExecution")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let entries = entries.as_array_mut().with_context(|| {
+        format!(
+            "{}: hooks.beforeShellExecution must be an array; Flash did not change it",
+            path.display()
+        )
+    })?;
+    entries.retain(|entry| !command_contains(entry, CURSOR_MARKER));
+    entries.push(json!({
+        "command": command,
+        "timeout": 30,
+        "failClosed": true
+    }));
+    write_json_object(&path, &root)
+}
+
+pub(super) fn remove_cursor(home: &Path) -> Result<Option<PathBuf>> {
+    let path = cursor_hooks_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut root = read_json_object(&path)?;
+    let Some(entries) = root
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .and_then(|hooks| hooks.get_mut("beforeShellExecution"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(None);
+    };
+    let before = entries.len();
+    entries.retain(|entry| !command_contains(entry, CURSOR_MARKER));
+    if entries.len() == before {
+        return Ok(None);
+    }
+    write_json_object(&path, &root)?;
+    Ok(Some(path))
+}
+
+pub(super) fn health_cursor(home: &Path, exe: &str) -> Health {
+    let path = cursor_hooks_path(home);
+    if !path.exists() {
+        return Health::Missing;
+    }
+    let root = match read_json_object(&path) {
+        Ok(root) => root,
+        Err(error) => return Health::Unreadable(error.to_string()),
+    };
+    let Some(entry) = find_entry(&root, "beforeShellExecution", CURSOR_MARKER) else {
+        return Health::Missing;
+    };
+    if !command_contains(entry, exe) {
+        return Health::Stale;
+    }
+    if entry.get("failClosed").and_then(Value::as_bool) == Some(false) {
+        return Health::Disabled(
+            "the Flash hook is not fail-closed (failClosed: false)".to_string(),
+        );
+    }
+    Health::Ok
+}
+
+pub(super) fn preflight_cursor(home: &Path) -> Result<()> {
+    let path = cursor_hooks_path(home);
+    if path.exists() {
+        let _ = read_json_object(&path)?;
+    }
+    Ok(())
+}
+
 pub(super) fn find_entry<'a>(
     root: &'a Map<String, Value>,
     event: &str,

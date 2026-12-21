@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::agent_hooks::{Adapter, Agent, Allow, Deny, Payload};
+use crate::agent_hooks::{Adapter, Agent, AllowStyle, Deny, Payload};
 use crate::guard::hint;
 use crate::guard::hook::{HookGuard, git_invocations};
 
@@ -119,10 +119,11 @@ fn block_message(command: &str, error: &anyhow::Error) -> String {
     )
 }
 
-fn render_allow(allow: Allow) {
+fn render_allow(allow: AllowStyle) {
     match allow {
-        Allow::Silent => {}
-        Allow::EmptyJson => println!("{{}}"),
+        AllowStyle::Silent => {}
+        AllowStyle::EmptyJson => println!("{{}}"),
+        AllowStyle::Permission => println!("{}", json!({ "permission": "allow" })),
     }
 }
 
@@ -139,6 +140,17 @@ fn render_deny(adapter: &Adapter, command: &str, error: &anyhow::Error) -> u8 {
                 json!({
                     "permissionDecision": "deny",
                     "permissionDecisionReason": message
+                })
+            );
+            0
+        }
+        Deny::CursorJson => {
+            println!(
+                "{}",
+                json!({
+                    "permission": "deny",
+                    "user_message": message,
+                    "agent_message": message
                 })
             );
             0

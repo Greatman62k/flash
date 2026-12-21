@@ -28,12 +28,14 @@ pub(crate) enum Health {
 pub(crate) enum Deny {
     Exit2Stderr,
     CopilotJson,
+    CursorJson,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Allow {
+pub(crate) enum AllowStyle {
     Silent,
     EmptyJson,
+    Permission,
 }
 
 pub(crate) struct Adapter {
@@ -48,7 +50,7 @@ pub(crate) struct Adapter {
     pub preflight: fn(&Path) -> Result<()>,
     pub parse: fn(&Value) -> Payload,
     pub deny: Deny,
-    pub allow: Allow,
+    pub allow: AllowStyle,
     pub note: Option<&'static str>,
 }
 
@@ -69,7 +71,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         preflight: preflight_claude,
         parse: payload::claude,
         deny: Deny::Exit2Stderr,
-        allow: Allow::Silent,
+        allow: AllowStyle::Silent,
         note: None,
     },
     Adapter {
@@ -84,7 +86,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         preflight: preflight_codex,
         parse: payload::claude,
         deny: Deny::Exit2Stderr,
-        allow: Allow::Silent,
+        allow: AllowStyle::Silent,
         note: Some("in Codex CLI run `/hooks` once to trust the Flash hook"),
     },
     Adapter {
@@ -99,7 +101,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         preflight: preflight_gemini,
         parse: payload::gemini,
         deny: Deny::Exit2Stderr,
-        allow: Allow::EmptyJson,
+        allow: AllowStyle::EmptyJson,
         note: None,
     },
     Adapter {
@@ -114,7 +116,22 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         preflight: preflight_copilot,
         parse: payload::copilot,
         deny: Deny::CopilotJson,
-        allow: Allow::Silent,
+        allow: AllowStyle::Silent,
+        note: None,
+    },
+    Adapter {
+        agent: Agent::Cursor,
+        id: "cursor",
+        name: "Cursor",
+        docs_url: "https://cursor.com/docs/agent/hooks",
+        detect: detect_cursor,
+        install: install_cursor,
+        remove: remove_cursor,
+        health: health_cursor,
+        preflight: preflight_cursor,
+        parse: payload::cursor,
+        deny: Deny::CursorJson,
+        allow: AllowStyle::Permission,
         note: None,
     },
     Adapter {
@@ -129,7 +146,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         preflight: preflight_opencode,
         parse: payload::claude,
         deny: Deny::Exit2Stderr,
-        allow: Allow::Silent,
+        allow: AllowStyle::Silent,
         note: None,
     },
 ];
@@ -172,6 +189,10 @@ fn detect_copilot(home: &Path) -> bool {
         || dir.join("settings.json").is_file()
 }
 
+fn detect_cursor(home: &Path) -> bool {
+    home.join(".cursor").is_dir() || home.join(".cursor/hooks.json").is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -194,6 +215,11 @@ fn install_gemini(home: &Path, exe: &Path) -> Result<()> {
 fn install_copilot(home: &Path, exe: &Path) -> Result<()> {
     let command = config::hook_command(exe, Agent::Copilot)?;
     files::install_copilot(home, &command)
+}
+
+fn install_cursor(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Cursor)?;
+    files::install_cursor(home, &command)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -221,6 +247,10 @@ fn remove_copilot(home: &Path) -> Result<Option<PathBuf>> {
     files::remove_copilot(home)
 }
 
+fn remove_cursor(home: &Path) -> Result<Option<PathBuf>> {
+    files::remove_cursor(home)
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -246,6 +276,10 @@ fn health_gemini(home: &Path, exe: &Path) -> Health {
 
 fn health_copilot(home: &Path, exe: &Path) -> Health {
     files::health_copilot(home, &exe.to_string_lossy())
+}
+
+fn health_cursor(home: &Path, exe: &Path) -> Health {
+    files::health_cursor(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -276,6 +310,10 @@ fn preflight_gemini(home: &Path) -> Result<()> {
 
 fn preflight_copilot(home: &Path) -> Result<()> {
     files::preflight_copilot(home)
+}
+
+fn preflight_cursor(home: &Path) -> Result<()> {
+    files::preflight_cursor(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

@@ -69,6 +69,43 @@ pub(crate) fn copilot(value: &Value) -> Payload {
     parse_tool(value, &["tool_name"], &["tool_input"])
 }
 
+pub(crate) fn cursor(value: &Value) -> Payload {
+    if let Some(event) = event_name(value)
+        && event != "preToolUse"
+        && event != "beforeShellExecution"
+        && event != "PreToolUse"
+    {
+        return Payload::Allow;
+    }
+    if let Some(command) = value.get("command").and_then(Value::as_str) {
+        return Payload::Command {
+            command: command.to_string(),
+            cwd: extract_cwd(value),
+        };
+    }
+    if let Some(tool) = value
+        .get("tool_name")
+        .or_else(|| value.get("toolName"))
+        .and_then(Value::as_str)
+    {
+        if !is_shell_tool(tool) {
+            return Payload::Allow;
+        }
+        let command = value
+            .get("tool_input")
+            .or_else(|| value.get("toolInput"))
+            .and_then(|input| extract_command(input, &["command", "cmd"]));
+        return match command {
+            Some(command) => Payload::Command {
+                command,
+                cwd: extract_cwd(value),
+            },
+            None => Payload::MissingCommand,
+        };
+    }
+    Payload::MissingCommand
+}
+
 fn parse_tool(value: &Value, tool_keys: &[&str], input_keys: &[&str]) -> Payload {
     let tool = tool_keys
         .iter()

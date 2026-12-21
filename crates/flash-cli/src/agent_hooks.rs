@@ -21,7 +21,7 @@ mod files;
 mod payload;
 mod plugins;
 
-pub(crate) use adapters::{Adapter, Allow, Deny, Health};
+pub(crate) use adapters::{Adapter, AllowStyle, Deny, Health};
 pub(crate) use payload::Payload;
 
 pub(super) const OPENCODE_MARKER: &str = "// flash-agent-hook opencode";
@@ -35,6 +35,7 @@ pub enum Agent {
     OpenCode,
     Gemini,
     Copilot,
+    Cursor,
 }
 
 impl Agent {
