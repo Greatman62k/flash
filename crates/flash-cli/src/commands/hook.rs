@@ -122,6 +122,7 @@ fn block_message(command: &str, error: &anyhow::Error) -> String {
 fn render_allow(allow: Allow) {
     match allow {
         Allow::Silent => {}
+        Allow::EmptyJson => println!("{{}}"),
     }
 }
 

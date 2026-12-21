@@ -30,6 +30,15 @@ pub(crate) fn claude(value: &Value) -> Payload {
     parse_tool(value, &["tool_name"], &["tool_input"])
 }
 
+pub(crate) fn gemini(value: &Value) -> Payload {
+    if let Some(event) = event_name(value)
+        && event != "BeforeTool"
+    {
+        return Payload::Allow;
+    }
+    parse_tool(value, &["tool_name"], &["tool_input"])
+}
+
 fn parse_tool(value: &Value, tool_keys: &[&str], input_keys: &[&str]) -> Payload {
     let tool = tool_keys
         .iter()

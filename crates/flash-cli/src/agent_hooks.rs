@@ -32,6 +32,7 @@ pub enum Agent {
     Claude,
     Codex,
     OpenCode,
+    Gemini,
 }
 
 impl Agent {

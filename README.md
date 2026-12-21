@@ -128,16 +128,27 @@ and ignores `BASH_ENV`) separately and reports any mode that resolves to real Gi
 puts `rm` and `mv` shims first on `PATH`; they take a Guard checkpoint for every enrolled workspace
 affected by the command's source, removal, or destination paths, even when invoked from elsewhere.
 
-`flash setup` also installs a pre-command hook for each detected agent: Claude Code
-(`~/.claude/settings.json`), Codex CLI (`~/.codex/hooks.json`) and OpenCode
-(`~/.config/opencode/plugins/flash-guard.js`). Each hook calls `flash hook` before the agent runs a
-shell command; `flash hook` parses the command string (including `/usr/bin/git`, `env`, `sudo`,
-`bash -c`, `eval`, chains and command substitutions), runs the same classifier as the Git wrapper,
-and takes a Guard checkpoint before the command is allowed. If the checkpoint fails, the hook exits
-2 and the agent sees the reason and does not run the command. Codex CLI asks you to trust new hooks:
-run `/hooks` in Codex once after `flash setup`. For another agent that supports a pre-command hook,
-call `flash hook --command "<command>" --cwd "<directory>"` (exit 2 blocks). Hooks do not cover
-library calls (libgit2), agents that disable hooks, or tools that execute commands without a hook.
+`flash setup` also installs a pre-command hook for each detected agent. Each hook calls
+`flash hook` before the agent runs a shell command; `flash hook` parses the command string
+(including `/usr/bin/git`, `env`, `sudo`, `bash -c`, `eval`, chains and command substitutions),
+runs the same classifier as the Git wrapper, and takes a Guard checkpoint before the command is
+allowed. If the checkpoint fails, the hook answers "deny" in the form the agent understands and
+the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in Codex once after
+`flash setup`.
+
+| Agent | Hook config | Status |
+| --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` | config and payload tested only |
+| Codex CLI | `~/.codex/hooks.json` | config and payload tested only |
+| OpenCode | `~/.config/opencode/plugins/flash-guard.js` | config and payload tested only |
+| Gemini CLI | `~/.gemini/settings.json` | config and payload tested only |
+| Continue | none | not supported: no official pre-command hook |
+| Aider | none | not supported: no pre-command hook |
+
+The full table, official doc links and status definitions are in
+[docs/AGENT-COMPATIBILITY.md](docs/AGENT-COMPATIBILITY.md). For an agent not listed, call
+`flash hook --command "<command>" --cwd "<directory>"` (exit 2 blocks). Hooks never cover library
+calls (libgit2), agents with hooks disabled, an agent that ignores a block, or unsupported agents.
 
 Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `CLAUDE.md`:
 

@@ -100,17 +100,38 @@ precedes real Git.
 
 ### 1f. Agent pre-command hooks
 
-Implemented for the three agents present in this environment: Claude Code,
-Codex CLI and OpenCode. `flash setup` installs a `PreToolUse` hook (Claude and
-Codex) or a `tool.execute.before` plugin (OpenCode) that calls `flash hook`
-before a shell command runs. `flash hook` parses the shell command, classifies
-every Git invocation with the same classifier as the wrapper, and checkpoints
-the affected workspace before allowing the command; a failed checkpoint exits 2
-and blocks the tool call. This catches absolute `/usr/bin/git`, `bash -c`,
-`env`, `sudo`, chains and command substitutions. It cannot see library calls
-(libgit2), agents that disable hooks, or tools that do not run a hook. Codex
-asks the user to trust new hooks with `/hooks` once. `flash run` and
-`flash setup --system` remain the fallback for agents without hooks.
+Each supported agent is one row in the adapter table
+(`crates/flash-cli/src/agent_hooks/adapters.rs`): how to detect it, where its
+hook config lives and how to merge or remove Flash's entry, how to parse its
+payload and how to answer "deny". The shell parser, classifier, checkpoint
+logic and fail-closed rules are shared.
+
+`flash setup` installs a hook for each detected agent; `flash uninstall`
+removes only Flash's entry; `flash doctor` reports a missing, stale, disabled
+or untrusted hook. Flash never rewrites invalid JSON, TOML or YAML and preserves
+every other setting and hook. Tests use payload fixtures taken from the
+official docs plus malformed input, in a temporary `HOME`.
+
+This catches absolute `/usr/bin/git`, `bash -c`, `env`, `sudo`, chains and
+command substitutions. Hooks never cover: library calls (libgit2), agents with
+hooks disabled, an agent that ignores a block, or agents that have no
+pre-command hook. `flash run` and `flash setup --system` remain the fallback.
+
+#### Agent support
+
+| Agent | Hook config | Status | Official docs |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` (`PreToolUse`, matcher `Bash`) | config and payload tested only | <https://code.claude.com/docs/en/hooks> |
+| Codex CLI | `~/.codex/hooks.json` (`PreToolUse`); trust with `/hooks` | config and payload tested only | <https://developers.openai.com/codex/hooks/> |
+| OpenCode | `~/.config/opencode/plugins/flash-guard.js` (`tool.execute.before`) | config and payload tested only | <https://opencode.ai/docs/plugins/> |
+| Gemini CLI | `~/.gemini/settings.json` (`hooks.BeforeTool`, matcher `run_shell_command`) | config and payload tested only | <https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md> |
+| Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
+| Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
+
+"config and payload tested only" means the installer, removal, doctor checks
+and recorded payload fixtures pass the test suite, but no live agent session
+with model calls was run. "verified in a real session" requires a saved
+transcript and agent version.
 
 ## 2. `rm` and scripts losing transient changes
 

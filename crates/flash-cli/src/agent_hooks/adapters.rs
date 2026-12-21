@@ -31,6 +31,7 @@ pub(crate) enum Deny {
 #[derive(Clone, Copy)]
 pub(crate) enum Allow {
     Silent,
+    EmptyJson,
 }
 
 pub(crate) struct Adapter {
@@ -85,6 +86,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: Some("in Codex CLI run `/hooks` once to trust the Flash hook"),
     },
     Adapter {
+        agent: Agent::Gemini,
+        id: "gemini",
+        name: "Gemini CLI",
+        docs_url: "https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md",
+        detect: detect_gemini,
+        install: install_gemini,
+        remove: remove_gemini,
+        health: health_gemini,
+        preflight: preflight_gemini,
+        parse: payload::gemini,
+        deny: Deny::Exit2Stderr,
+        allow: Allow::EmptyJson,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -116,6 +132,22 @@ fn detect_codex(home: &Path) -> bool {
     home.join(".codex").is_dir() || home.join(".codex/hooks.json").is_file()
 }
 
+fn detect_gemini(home: &Path) -> bool {
+    let dir = home.join(".gemini");
+    if home.join(".gemini/settings.json").is_file() {
+        return true;
+    }
+    if !dir.is_dir() {
+        return false;
+    }
+    // Antigravity also keeps state under ~/.gemini; do not treat its directory
+    // alone as a Gemini CLI install.
+    !dir.join("config").is_dir()
+        && !dir.join("antigravity").exists()
+        && !dir.join("antigravity-cli").exists()
+        && !dir.join("antigravity-ide").exists()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -129,6 +161,10 @@ fn install_claude(home: &Path, exe: &Path) -> Result<()> {
 
 fn install_codex(home: &Path, exe: &Path) -> Result<()> {
     install_nested(&config::codex_spec(home), home, exe, Agent::Codex)
+}
+
+fn install_gemini(home: &Path, exe: &Path) -> Result<()> {
+    install_nested(&config::gemini_spec(home), home, exe, Agent::Gemini)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -148,6 +184,10 @@ fn remove_codex(home: &Path) -> Result<Option<PathBuf>> {
     config::remove_nested(&config::codex_spec(home))
 }
 
+fn remove_gemini(home: &Path) -> Result<Option<PathBuf>> {
+    config::remove_nested(&config::gemini_spec(home))
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -165,6 +205,10 @@ fn health_codex(home: &Path, exe: &Path) -> Health {
         },
         other => other,
     }
+}
+
+fn health_gemini(home: &Path, exe: &Path) -> Health {
+    config::health_nested(&config::gemini_spec(home), &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -187,6 +231,10 @@ fn preflight_claude(home: &Path) -> Result<()> {
 
 fn preflight_codex(home: &Path) -> Result<()> {
     config::preflight_json(&home.join(".codex/hooks.json"))
+}
+
+fn preflight_gemini(home: &Path) -> Result<()> {
+    config::preflight_json(&home.join(".gemini/settings.json"))
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

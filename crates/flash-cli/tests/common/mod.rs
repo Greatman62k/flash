@@ -6,10 +6,11 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use flash_cli::enrolled;
 use flash_cli::project::{self, vault_path};
@@ -248,4 +249,34 @@ pub fn without_ambient_tools(command: &mut Command) {
             command.env_remove(name);
         }
     }
+}
+
+/// Run `flash hook --agent <agent>` with JSON on stdin, as an agent does.
+pub fn hook_with_stdin(machine: &Machine, agent: &str, input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&machine.workspace)
+        .env_clear()
+        .env("HOME", machine.temp.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("FLASH_TRUST_DIR", &machine.home)
+        .args(["hook", "--agent", agent])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn flash hook");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write hook input");
+    child.wait_with_output().expect("wait for flash hook")
+}
+
+/// Number of Guard/timeline snapshots in the machine's vault.
+pub fn snapshot_count(machine: &Machine) -> usize {
+    machine.snapshots().len()
 }

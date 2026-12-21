@@ -53,6 +53,18 @@ pub(super) fn codex_spec(home: &Path) -> NestedSpec {
     }
 }
 
+pub(super) fn gemini_spec(home: &Path) -> NestedSpec {
+    NestedSpec {
+        path: home.join(".gemini/settings.json"),
+        event: "BeforeTool",
+        matcher: "run_shell_command",
+        timeout: 30_000,
+        name: Some("flash-guard"),
+        marker: "hook --agent gemini",
+        disabled: gemini_disabled,
+    }
+}
+
 pub(super) fn install_nested(spec: &NestedSpec, command: &str) -> Result<()> {
     let mut root = read_json_object(&spec.path)?;
     let hooks = root
@@ -168,6 +180,30 @@ fn find_marker_hook<'a>(
                 })
             })
         })
+}
+
+fn gemini_disabled(root: &Map<String, Value>) -> Option<String> {
+    if let Some(config) = root.get("hooksConfig") {
+        if config.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Some("hooksConfig.enabled is false".to_string());
+        }
+        let disabled = config
+            .get("disabled")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == "flash-guard"));
+        if disabled {
+            return Some("flash-guard is listed in hooksConfig.disabled".to_string());
+        }
+    }
+    hook_disabled(root, "BeforeTool", "hook --agent gemini")
+}
+
+fn hook_disabled(root: &Map<String, Value>, event: &str, marker: &str) -> Option<String> {
+    let hook = find_marker_hook(root, event, marker)?;
+    if hook.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Some("the flash-guard hook has enabled = false".to_string());
+    }
+    None
 }
 
 pub(super) fn codex_config_disabled(home: &Path) -> Option<String> {
