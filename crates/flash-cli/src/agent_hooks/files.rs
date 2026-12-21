@@ -257,6 +257,128 @@ pub(super) fn preflight_cursor(home: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) const KIRO_MARKER: &str = "hook --agent kiro";
+pub(super) const KIRO_PLUGIN: &str = "flash-guard.json";
+
+pub(super) fn kiro_hooks_path(home: &Path) -> PathBuf {
+    home.join(".kiro/hooks").join(KIRO_PLUGIN)
+}
+
+fn kiro_command_contains(entry: &Value, needle: &str) -> bool {
+    entry
+        .get("action")
+        .and_then(|action| action.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|command| command.contains(needle))
+}
+
+pub(super) fn install_kiro(home: &Path, command: &str) -> Result<()> {
+    let path = kiro_hooks_path(home);
+    let mut root = if path.exists() {
+        read_json_object(&path)?
+    } else {
+        Map::new()
+    };
+    let had_marker = root
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks
+                .iter()
+                .any(|entry| kiro_command_contains(entry, KIRO_MARKER))
+        });
+    if path.exists() && !had_marker {
+        bail!(
+            "{} exists and was not written by Flash; move it aside before installing the Flash hook",
+            path.display()
+        );
+    }
+    root.entry("version".to_string())
+        .or_insert_with(|| Value::String("v1".to_string()));
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let hooks = hooks.as_array_mut().with_context(|| {
+        format!(
+            "{}: hooks must be an array; Flash did not change it",
+            path.display()
+        )
+    })?;
+    hooks.retain(|entry| !kiro_command_contains(entry, KIRO_MARKER));
+    hooks.push(json!({
+        "name": "flash-guard",
+        "description": "Checkpoint guarded Git commands before the agent runs them",
+        "trigger": "PreToolUse",
+        "matcher": "shell",
+        "action": {
+            "type": "command",
+            "command": command,
+            "timeout": 30
+        },
+        "enabled": true
+    }));
+    write_json_object(&path, &root)
+}
+
+pub(super) fn remove_kiro(home: &Path) -> Result<Option<PathBuf>> {
+    let path = kiro_hooks_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut root = read_json_object(&path)?;
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_array_mut) else {
+        return Ok(None);
+    };
+    let before = hooks.len();
+    hooks.retain(|entry| !kiro_command_contains(entry, KIRO_MARKER));
+    if hooks.len() == before {
+        return Ok(None);
+    }
+    if hooks.is_empty() {
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    } else {
+        write_json_object(&path, &root)?;
+    }
+    Ok(Some(path))
+}
+
+pub(super) fn health_kiro(home: &Path, exe: &str) -> Health {
+    let path = kiro_hooks_path(home);
+    if !path.exists() {
+        return Health::Missing;
+    }
+    let root = match read_json_object(&path) {
+        Ok(root) => root,
+        Err(error) => return Health::Unreadable(error.to_string()),
+    };
+    let Some(entry) = root
+        .get("hooks")
+        .and_then(Value::as_array)
+        .and_then(|hooks| {
+            hooks
+                .iter()
+                .find(|entry| kiro_command_contains(entry, KIRO_MARKER))
+        })
+    else {
+        return Health::Missing;
+    };
+    if !kiro_command_contains(entry, exe) {
+        return Health::Stale;
+    }
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return Health::Disabled("the flash-guard hook has enabled = false".to_string());
+    }
+    Health::Ok
+}
+
+pub(super) fn preflight_kiro(home: &Path) -> Result<()> {
+    let path = kiro_hooks_path(home);
+    if path.exists() {
+        let _ = read_json_object(&path)?;
+    }
+    Ok(())
+}
+
 pub(super) fn find_entry<'a>(
     root: &'a Map<String, Value>,
     event: &str,

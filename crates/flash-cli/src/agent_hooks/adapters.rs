@@ -150,6 +150,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Kiro,
+        id: "kiro",
+        name: "Kiro",
+        docs_url: "https://kiro.dev/docs/hooks/",
+        detect: detect_kiro,
+        install: install_kiro,
+        remove: remove_kiro,
+        health: health_kiro,
+        preflight: preflight_kiro,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: AllowStyle::Silent,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -212,6 +227,10 @@ fn detect_qwen(home: &Path) -> bool {
     home.join(".qwen").is_dir() || home.join(".qwen/settings.json").is_file()
 }
 
+fn detect_kiro(home: &Path) -> bool {
+    home.join(".kiro").is_dir() || home.join(".kiro/hooks").is_dir()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -243,6 +262,11 @@ fn install_cursor(home: &Path, exe: &Path) -> Result<()> {
 
 fn install_qwen(home: &Path, exe: &Path) -> Result<()> {
     install_nested(&config::qwen_spec(home), home, exe, Agent::Qwen)
+}
+
+fn install_kiro(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Kiro)?;
+    files::install_kiro(home, &command)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -278,6 +302,10 @@ fn remove_qwen(home: &Path) -> Result<Option<PathBuf>> {
     config::remove_nested(&config::qwen_spec(home))
 }
 
+fn remove_kiro(home: &Path) -> Result<Option<PathBuf>> {
+    files::remove_kiro(home)
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -311,6 +339,10 @@ fn health_cursor(home: &Path, exe: &Path) -> Health {
 
 fn health_qwen(home: &Path, exe: &Path) -> Health {
     config::health_nested(&config::qwen_spec(home), &exe.to_string_lossy())
+}
+
+fn health_kiro(home: &Path, exe: &Path) -> Health {
+    files::health_kiro(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -349,6 +381,10 @@ fn preflight_cursor(home: &Path) -> Result<()> {
 
 fn preflight_qwen(home: &Path) -> Result<()> {
     config::preflight_json(&home.join(".qwen/settings.json"))
+}
+
+fn preflight_kiro(home: &Path) -> Result<()> {
+    files::preflight_kiro(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

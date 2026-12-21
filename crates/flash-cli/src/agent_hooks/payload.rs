@@ -184,5 +184,6 @@ pub(crate) fn is_shell_tool(tool: &str) -> bool {
             | "run_command"
             | "run_terminal_command"
             | "Execute"
+            | "execute_bash"
     )
 }

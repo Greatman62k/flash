@@ -319,3 +319,7 @@ Tests first: `crates/flash-cli/tests/agent_hook_cursor.rs` (6 tests) failed befo
 ## 2026-12-21 — Qwen Code agent hook
 
 Tests first: `crates/flash-cli/tests/agent_hook_qwen.rs` (4 tests; the payload test passed as a regression guard because the shared parser already handled `PreToolUse`/`run_shell_command`; the three config/doctor tests failed before implementation). Implemented Qwen Code detection (`~/.qwen`), `~/.qwen/settings.json` `hooks.PreToolUse` merge/remove (`matcher: ^run_shell_command$`, `name: flash-guard`, `timeout: 300` seconds), invalid-JSON refusal, and doctor checks for `disableAllHooks`, `hooks.disabled`, and `enabled: false`. Local: targeted tests green; `make check` pending. Not verified: a live Qwen Code session; CI for this commit.
+
+## 2026-12-21 — Kiro agent hook
+
+Tests first: `crates/flash-cli/tests/agent_hook_kiro.rs` (4 tests; payload test passed as a regression guard after adding `execute_bash` to shell tool names; config/doctor tests failed before implementation). Implemented Kiro detection (`~/.kiro`), standalone `~/.kiro/hooks/flash-guard.json` (`version: v1`, `trigger: PreToolUse`, `matcher: shell`, `action.type: command`, `timeout: 30`, `enabled: true`), merge/remove preserving other hook files and entries, refusal to overwrite a foreign/invalid `flash-guard.json`, and doctor checks for missing/stale/`enabled:false`. Local: targeted tests green; `make check` pending. Not verified: a live Kiro session; CI for this commit.

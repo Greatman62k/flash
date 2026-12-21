@@ -145,6 +145,7 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 | GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` | config and payload tested only |
 | Cursor | `~/.cursor/hooks.json` | config and payload tested only |
 | Qwen Code | `~/.qwen/settings.json` | config and payload tested only |
+| Kiro | `~/.kiro/hooks/flash-guard.json` | config and payload tested only |
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 

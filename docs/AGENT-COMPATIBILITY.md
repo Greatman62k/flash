@@ -128,6 +128,7 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` (`preToolUse`, matcher `bash`) | config and payload tested only | <https://docs.github.com/en/copilot/reference/hooks-reference> |
 | Cursor | `~/.cursor/hooks.json` (`beforeShellExecution`) | config and payload tested only | <https://cursor.com/docs/agent/hooks> |
 | Qwen Code | `~/.qwen/settings.json` (`hooks.PreToolUse`, matcher `^run_shell_command$`) | config and payload tested only | <https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/hooks.md> |
+| Kiro | `~/.kiro/hooks/flash-guard.json` (`trigger: PreToolUse`, matcher `shell`) | config and payload tested only | <https://kiro.dev/docs/hooks/> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 
