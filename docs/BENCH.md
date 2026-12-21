@@ -251,6 +251,8 @@ stays flat for a 1 GiB file), and a 4 KiB edit to a large file stores the whole 
 is about 20 times cheaper than a cold one. macOS has not been run: memory and CPU come from `ps` there, and
 that path is untested.
 
+Note (2026-12-21): the 256 MiB default timeline cutoff described in this section was later removed (see `docs/DECISIONS.md`); large files are now included in timeline snapshots by default. The measurements above were taken before that change.
+
 ### Baseline before the consistency-check change (2026-12-18)
 
 Run on the pre-change build before any engine change in this step. Linux x86_64

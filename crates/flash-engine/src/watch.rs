@@ -858,7 +858,8 @@ fn save_if_changed_events(
         skip_directories: config.skip_directories.clone(),
         tracked_files: config.tracked_files.clone(),
         skip_git_locks: true,
-        max_file_bytes: Some(config.max_timeline_bytes),
+        max_file_bytes: (config.max_timeline_bytes != u64::MAX)
+            .then_some(config.max_timeline_bytes),
     };
     let Some(previous_root) = previous_root.filter(|_| !full) else {
         return save_full_tree(vault, workspace, &policy);

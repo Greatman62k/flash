@@ -87,8 +87,12 @@ fn report(results: &Results) {
         mib(results.growth.1)
     );
     println!(
-        "   timeline cutoff {} MiB: file is {}",
-        mib(results.cutoff),
+        "   timeline cutoff {}: file is {}",
+        if results.cutoff == u64::MAX {
+            "none".to_string()
+        } else {
+            format!("{} MiB", mib(results.cutoff))
+        },
         if results.skipped { "SKIPPED" } else { "kept" }
     );
 
@@ -118,7 +122,14 @@ fn report(results: &Results) {
         )
         .put("edit_vault_growth_apparent_mib", mib(results.growth.0))
         .put("edit_vault_growth_allocated_mib", mib(results.growth.1))
-        .put("timeline_cutoff_mib", mib(results.cutoff))
+        .put(
+            "timeline_cutoff_mib",
+            if results.cutoff == u64::MAX {
+                "none".to_string()
+            } else {
+                mib(results.cutoff)
+            },
+        )
         .put("timeline_skips_file", results.skipped);
     line.finish();
 }
@@ -152,7 +163,7 @@ fn edit_in_the_middle(path: &Path, len: u64) {
 /// Would a timeline scan with the default cutoff leave the workspace's files out?
 fn timeline_skips(workspace: &Path, cutoff: u64) -> bool {
     let policy = ScanPolicy {
-        max_file_bytes: Some(cutoff),
+        max_file_bytes: (cutoff != u64::MAX).then_some(cutoff),
         ..ScanPolicy::checkpoint()
     };
     !scan_workspace_report(workspace, &policy)

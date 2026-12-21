@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use flash_engine::vault::Vault;
 use flash_engine::watch::{WatchConfig, WatcherHandle, WatcherStatus};
-use flash_engine::{HistoryEntry, history, restore_to_new_dir};
+use flash_engine::{HistoryEntry, ScanPolicy, history, restore_to_new_dir, scan_workspace_report};
 use tempfile::tempdir;
 
 fn fast_config() -> WatchConfig {
@@ -82,6 +83,39 @@ fn s10_nested_file_and_rescan_are_captured() {
     assert_eq!(
         fs::read(restored.join("a/b/c/deep.txt")).expect("read nested file"),
         b"deep"
+    );
+}
+
+#[test]
+fn default_timeline_includes_files_over_256_mib() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let large = workspace.join("large.img");
+    let file = fs::File::create(&large).expect("create large file");
+    file.set_len(260 * 1024 * 1024)
+        .expect("make sparse large file");
+    drop(file);
+
+    let config = WatchConfig::default();
+    let policy = ScanPolicy {
+        skip_directories: config.skip_directories.clone(),
+        tracked_files: config.tracked_files.clone(),
+        skip_git_locks: true,
+        max_file_bytes: Some(config.max_timeline_bytes),
+    };
+    let report = scan_workspace_report(&workspace, &policy).expect("scan");
+    assert!(
+        report.skipped_files.is_empty(),
+        "unexpected skipped files: {:?}",
+        report.skipped_files
+    );
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|entry| entry.relative_path() == Path::new("large.img")),
+        "large file was not included in the timeline scan"
     );
 }
 

@@ -103,6 +103,8 @@ recovered by undo; plain-script deletion recovered by `flash restore`. Result: *
   `y`; the first guarded `git clean -fdx` ran and removed the untracked file; a second attempt was
   `BLOCKED` and kept the file. PASS.
 
+Note (2026-12-21): the default 256 MiB timeline cutoff was later removed after a bypass test showed a new large file could be lost; the auto timeline now includes large files. The historical results above are unchanged.
+
 ### 7. One-hour soak
 
 `soak.py` ran for 3600 s with only `~/projects/soak` protected and the daemon active, writing 10 files

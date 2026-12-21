@@ -19,6 +19,9 @@ pub(super) fn path_should_react(path: &Path, workspace: &Path, config: &WatchCon
     if !path_should_enqueue(path, workspace, config) {
         return false;
     }
+    if config.max_timeline_bytes == u64::MAX {
+        return true;
+    }
     !matches!(
         fs::symlink_metadata(path),
         Ok(metadata) if metadata.is_file() && metadata.len() > config.max_timeline_bytes
