@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,18 +19,18 @@ use super::SnapshotFile;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static RESTORE_FILE_SYNCS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static RESTORE_BATCH_SYNCS: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn reset_restore_sync_counts() {
     RESTORE_FILE_SYNCS.store(0, Ordering::Relaxed);
     RESTORE_BATCH_SYNCS.store(0, Ordering::Relaxed);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn restore_sync_counts() -> (usize, usize) {
     (
         RESTORE_FILE_SYNCS.load(Ordering::Relaxed),
@@ -420,7 +420,7 @@ fn sync_pending(pending: &mut [PendingWrite], root: &Path) -> Result<()> {
     let _ = root;
     for item in pending.iter_mut() {
         if let Some(file) = &item.temp_file {
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             RESTORE_FILE_SYNCS.fetch_add(1, Ordering::Relaxed);
             platform::sync_file(file).map_err(|error| {
                 io_error("sync", &item.parent_path.join(&item.target_name), error)
