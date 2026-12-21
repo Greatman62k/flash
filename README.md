@@ -9,7 +9,7 @@ so you can get it back with one command.
 [![CI](https://github.com/Greatman62k/flash/actions/workflows/ci.yml/badge.svg)](https://github.com/Greatman62k/flash/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Greatman62k/flash?label=release)](https://github.com/Greatman62k/flash/releases)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-![Language: Rust](https://img.shields.io/badge/language-Rust-000000?logo=rust&logoColor=white)
+![Language: Rust](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey)
 ![Local only](https://img.shields.io/badge/runs-100%25%20local-brightgreen)
 
