@@ -8,72 +8,97 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::{
-    Agent, CLAUDE_MARKER, CODEX_MARKER, OPENCODE_MARKER, OPENCODE_PLUGIN, opencode_config_dir,
-};
+use super::Agent;
+use super::adapters::Health;
 use crate::setup::shell_quote_path;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+pub(super) struct NestedSpec {
+    pub(super) path: PathBuf,
+    pub(super) event: &'static str,
+    pub(super) matcher: &'static str,
+    pub(super) timeout: u64,
+    pub(super) name: Option<&'static str>,
+    pub(super) marker: &'static str,
+    pub(super) disabled: fn(&Map<String, Value>) -> Option<String>,
+}
+
 pub(super) fn hook_command(current_exe: &Path, agent: Agent) -> Result<String> {
     let quoted = shell_quote_path(current_exe)?;
-    let name = match agent {
-        Agent::Claude => "claude",
-        Agent::Codex => "codex",
-        Agent::OpenCode => "opencode",
-    };
-    Ok(format!("{quoted} hook --agent {name}"))
+    Ok(format!("{quoted} hook --agent {}", agent.id()))
 }
 
-pub(super) fn update_claude(path: &Path, command: &str) -> Result<()> {
-    update_json_hook(path, "Bash", command, CLAUDE_MARKER)
+pub(super) fn claude_spec(home: &Path) -> NestedSpec {
+    NestedSpec {
+        path: home.join(".claude/settings.json"),
+        event: "PreToolUse",
+        matcher: "Bash",
+        timeout: 300,
+        name: None,
+        marker: "hook --agent claude",
+        disabled: |_| None,
+    }
 }
 
-pub(super) fn update_codex(path: &Path, command: &str) -> Result<()> {
-    update_json_hook(path, ".*", command, CODEX_MARKER)
+pub(super) fn codex_spec(home: &Path) -> NestedSpec {
+    NestedSpec {
+        path: home.join(".codex/hooks.json"),
+        event: "PreToolUse",
+        matcher: ".*",
+        timeout: 300,
+        name: None,
+        marker: "hook --agent codex",
+        disabled: |_| None,
+    }
 }
 
-fn update_json_hook(path: &Path, matcher: &str, command: &str, marker: &str) -> Result<()> {
-    let mut root = read_json_object(path)?;
+pub(super) fn install_nested(spec: &NestedSpec, command: &str) -> Result<()> {
+    let mut root = read_json_object(&spec.path)?;
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| Value::Object(Map::new()));
     let hooks = hooks.as_object_mut().with_context(|| {
         format!(
             "{}: hooks must be an object; Flash did not change it",
-            path.display()
+            spec.path.display()
         )
     })?;
     let groups = hooks
-        .entry("PreToolUse")
+        .entry(spec.event)
         .or_insert_with(|| Value::Array(Vec::new()));
     let groups = groups.as_array_mut().with_context(|| {
         format!(
-            "{}: hooks.PreToolUse must be an array; Flash did not change it",
-            path.display()
+            "{}: hooks.{} must be an array; Flash did not change it",
+            spec.path.display(),
+            spec.event
         )
     })?;
-    remove_marker_groups(groups, marker);
+    remove_marker_groups(groups, spec.marker);
+    let mut hook = json!({
+        "type": "command",
+        "command": command,
+        "timeout": spec.timeout
+    });
+    if let Some(name) = spec.name {
+        hook["name"] = Value::String(name.to_string());
+    }
     groups.push(json!({
-        "matcher": matcher,
-        "hooks": [{
-            "type": "command",
-            "command": command,
-            "timeout": 300
-        }]
+        "matcher": spec.matcher,
+        "hooks": [hook]
     }));
-    write_json_object(path, &root)
+    write_json_object(&spec.path, &root)
 }
 
-pub(super) fn remove_from_json(path: &Path, marker: &str) -> Result<Option<PathBuf>> {
-    if !path.exists() {
+pub(super) fn remove_nested(spec: &NestedSpec) -> Result<Option<PathBuf>> {
+    if !spec.path.exists() {
         return Ok(None);
     }
-    let mut root = read_json_object(path)?;
+    let mut root = read_json_object(&spec.path)?;
     let Some(groups) = root
         .get_mut("hooks")
         .and_then(Value::as_object_mut)
-        .and_then(|hooks| hooks.get_mut("PreToolUse"))
+        .and_then(|hooks| hooks.get_mut(spec.event))
         .and_then(Value::as_array_mut)
     else {
         return Ok(None);
@@ -83,7 +108,7 @@ pub(super) fn remove_from_json(path: &Path, marker: &str) -> Result<Option<PathB
         .iter()
         .map(|group| group["hooks"].as_array().map_or(0, Vec::len))
         .sum();
-    remove_marker_groups(groups, marker);
+    remove_marker_groups(groups, spec.marker);
     let hooks_after: usize = groups
         .iter()
         .map(|group| group["hooks"].as_array().map_or(0, Vec::len))
@@ -91,8 +116,81 @@ pub(super) fn remove_from_json(path: &Path, marker: &str) -> Result<Option<PathB
     if groups.len() == before && hooks_after == hooks_before {
         return Ok(None);
     }
-    write_json_object(path, &root)?;
-    Ok(Some(path.to_path_buf()))
+    write_json_object(&spec.path, &root)?;
+    Ok(Some(spec.path.clone()))
+}
+
+pub(super) fn health_nested(spec: &NestedSpec, exe: &str) -> Health {
+    let root = match read_json_object(&spec.path) {
+        Ok(root) => root,
+        Err(error) => return Health::Unreadable(error.to_string()),
+    };
+    let Some(hook) = find_marker_hook(&root, spec.event, spec.marker) else {
+        return Health::Missing;
+    };
+    if !hook
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| command.contains(exe))
+    {
+        return Health::Stale;
+    }
+    if let Some(reason) = (spec.disabled)(&root) {
+        return Health::Disabled(reason);
+    }
+    Health::Ok
+}
+
+pub(super) fn preflight_json(path: &Path) -> Result<()> {
+    if path.exists() {
+        let _ = read_json_object(path)?;
+    }
+    Ok(())
+}
+
+fn find_marker_hook<'a>(
+    root: &'a Map<String, Value>,
+    event: &str,
+    marker: &str,
+) -> Option<&'a Value> {
+    root.get("hooks")
+        .and_then(Value::as_object)
+        .and_then(|hooks| hooks.get(event))
+        .and_then(Value::as_array)
+        .and_then(|groups| {
+            groups.iter().find_map(|group| {
+                group["hooks"].as_array().and_then(|hooks| {
+                    hooks.iter().find(|hook| {
+                        hook.get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|command| command.contains(marker))
+                    })
+                })
+            })
+        })
+}
+
+pub(super) fn codex_config_disabled(home: &Path) -> Option<String> {
+    let path = home.join(".codex/config.toml");
+    let text = fs::read_to_string(path).ok()?;
+    let mut in_features = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_features = line.eq_ignore_ascii_case("[features]");
+            continue;
+        }
+        if in_features
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "hooks"
+            && value.trim() == "false"
+        {
+            return Some(
+                "hooks are disabled in ~/.codex/config.toml ([features] hooks = false)".to_string(),
+            );
+        }
+    }
+    None
 }
 
 fn remove_marker_groups(groups: &mut Vec<Value>, marker: &str) {
@@ -111,103 +209,6 @@ fn remove_marker_groups(groups: &mut Vec<Value>, marker: &str) {
         });
         !hooks.is_empty()
     });
-}
-
-pub(super) fn json_has_hook(path: &Path, marker: &str, exe: &str) -> bool {
-    let Ok(root) = read_json_object(path) else {
-        return false;
-    };
-    root.get("hooks")
-        .and_then(Value::as_object)
-        .and_then(|hooks| hooks.get("PreToolUse"))
-        .and_then(Value::as_array)
-        .is_some_and(|groups| {
-            groups.iter().any(|group| {
-                group["hooks"].as_array().is_some_and(|hooks| {
-                    hooks.iter().any(|hook| {
-                        hook.get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|command| {
-                                command.contains(marker) && command.contains(exe)
-                            })
-                    })
-                })
-            })
-        })
-}
-
-pub(super) fn write_opencode_plugin(home: &Path, current_exe: &Path) -> Result<()> {
-    let dir = opencode_config_dir(home).join("plugins");
-    let path = dir.join(OPENCODE_PLUGIN);
-    if path.exists() {
-        let existing =
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        if !existing.contains(OPENCODE_MARKER) {
-            bail!(
-                "{} exists and was not written by Flash; move it aside before installing the Flash hook",
-                path.display()
-            );
-        }
-    }
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let exe = current_exe
-        .to_str()
-        .context("Flash binary path is not valid UTF-8")?;
-    let literal = serde_json::to_string(exe).context("quote Flash binary path")?;
-    let script = format!(
-        r#"{OPENCODE_MARKER}
-import {{ spawnSync }} from "node:child_process"
-
-const FLASH = {literal}
-
-export const FlashGuard = async ({{ directory }}) => ({{
-  "tool.execute.before": async (input, output) => {{
-    if (input.tool !== "bash" && input.tool !== "shell") return
-    const command = output.args?.command ?? output.args?.cmd
-    if (typeof command !== "string" || command.length === 0) return
-    const payload = JSON.stringify({{
-      hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      cwd: directory,
-      tool_input: {{ command }},
-    }})
-    const result = spawnSync(FLASH, ["hook", "--agent", "opencode"], {{
-      input: payload,
-      encoding: "utf8",
-    }})
-    if (result.error) {{
-      throw new Error(`Flash hook failed: ${{result.error.message}}`)
-    }}
-    if (result.status !== 0) {{
-      throw new Error((result.stderr || "Flash blocked this command").trim())
-    }}
-  }},
-}})
-"#
-    );
-    write_config_atomic(&path, script.as_bytes())
-}
-
-pub(super) fn remove_opencode_plugin(home: &Path) -> Result<Option<PathBuf>> {
-    let path = opencode_config_dir(home)
-        .join("plugins")
-        .join(OPENCODE_PLUGIN);
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
-    if !existing.contains(OPENCODE_MARKER) {
-        return Ok(None);
-    }
-    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-    Ok(Some(path))
-}
-
-pub(super) fn plugin_is_current(path: &Path, exe: &str) -> bool {
-    fs::read_to_string(path)
-        .map(|text| text.contains(OPENCODE_MARKER) && text.contains(exe))
-        .unwrap_or(false)
 }
 
 pub(super) fn read_json_object(path: &Path) -> Result<Map<String, Value>> {
@@ -234,14 +235,14 @@ pub(super) fn read_json_object(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
-fn write_json_object(path: &Path, root: &Map<String, Value>) -> Result<()> {
+pub(super) fn write_json_object(path: &Path, root: &Map<String, Value>) -> Result<()> {
     let mut text =
         serde_json::to_string_pretty(&Value::Object(root.clone())).context("render JSON config")?;
     text.push('\n');
     write_config_atomic(path, text.as_bytes())
 }
 
-fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_config_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             fs::canonicalize(path).with_context(|| format!("resolve symlink {}", path.display()))?

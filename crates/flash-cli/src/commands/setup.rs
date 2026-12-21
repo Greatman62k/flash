@@ -189,11 +189,10 @@ pub(crate) fn run_setup_for_home(
             .collect::<Vec<_>>()
             .join(", ");
         let _ = ui.styled_line(Tone::Muted, format_args!("  agent hooks: {names}"))?;
-        if installed.contains(&crate::agent_hooks::Agent::Codex) {
-            let _ = ui.styled_line(
-                Tone::Muted,
-                format_args!("  note: in Codex CLI run `/hooks` once to trust the Flash hook"),
-            )?;
+        for agent in &installed {
+            if let Some(note) = agent.adapter().note {
+                let _ = ui.styled_line(Tone::Muted, format_args!("  note: {note}"))?;
+            }
         }
     }
     if !(system_registration && system_home) {

@@ -1,0 +1,200 @@
+//! The adapter table: one row per coding agent.
+//!
+//! The classifier, checkpoint logic and fail-open/fail-closed rules are shared.
+//! Each row only says how to find the agent, where its hook lives, how to parse
+//! its payload and how to answer "deny".
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde_json::Value;
+
+use super::config::{self, NestedSpec};
+use super::payload::{self, Payload};
+use super::plugins;
+use super::{Agent, OPENCODE_PLUGIN};
+
+pub(crate) enum Health {
+    Ok,
+    Missing,
+    Stale,
+    Disabled(String),
+    Unreadable(String),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Deny {
+    Exit2Stderr,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Allow {
+    Silent,
+}
+
+pub(crate) struct Adapter {
+    pub agent: Agent,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub docs_url: &'static str,
+    pub detect: fn(&Path) -> bool,
+    pub install: fn(&Path, &Path) -> Result<()>,
+    pub remove: fn(&Path) -> Result<Option<PathBuf>>,
+    pub health: fn(&Path, &Path) -> Health,
+    pub preflight: fn(&Path) -> Result<()>,
+    pub parse: fn(&Value) -> Payload,
+    pub deny: Deny,
+    pub allow: Allow,
+    pub note: Option<&'static str>,
+}
+
+pub(super) fn opencode_config_dir(home: &Path) -> PathBuf {
+    plugins::opencode_config_dir(home)
+}
+
+pub(crate) const ADAPTERS: &[Adapter] = &[
+    Adapter {
+        agent: Agent::Claude,
+        id: "claude",
+        name: "Claude Code",
+        docs_url: "https://code.claude.com/docs/en/hooks",
+        detect: detect_claude,
+        install: install_claude,
+        remove: remove_claude,
+        health: health_claude,
+        preflight: preflight_claude,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: Allow::Silent,
+        note: None,
+    },
+    Adapter {
+        agent: Agent::Codex,
+        id: "codex",
+        name: "Codex CLI",
+        docs_url: "https://developers.openai.com/codex/hooks/",
+        detect: detect_codex,
+        install: install_codex,
+        remove: remove_codex,
+        health: health_codex,
+        preflight: preflight_codex,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: Allow::Silent,
+        note: Some("in Codex CLI run `/hooks` once to trust the Flash hook"),
+    },
+    Adapter {
+        agent: Agent::OpenCode,
+        id: "opencode",
+        name: "OpenCode",
+        docs_url: "https://opencode.ai/docs/plugins/",
+        detect: detect_opencode,
+        install: install_opencode,
+        remove: remove_opencode,
+        health: health_opencode,
+        preflight: preflight_opencode,
+        parse: payload::claude,
+        deny: Deny::Exit2Stderr,
+        allow: Allow::Silent,
+        note: None,
+    },
+];
+
+pub(crate) fn adapter(agent: Agent) -> &'static Adapter {
+    ADAPTERS
+        .iter()
+        .find(|adapter| adapter.agent == agent)
+        .expect("adapter table covers every agent")
+}
+
+fn detect_claude(home: &Path) -> bool {
+    home.join(".claude").is_dir() || home.join(".claude/settings.json").is_file()
+}
+
+fn detect_codex(home: &Path) -> bool {
+    home.join(".codex").is_dir() || home.join(".codex/hooks.json").is_file()
+}
+
+fn detect_opencode(home: &Path) -> bool {
+    let opencode = opencode_config_dir(home);
+    opencode.is_dir()
+        || home.join(".opencode").is_dir()
+        || opencode.join("plugins").join(OPENCODE_PLUGIN).is_file()
+}
+
+fn install_claude(home: &Path, exe: &Path) -> Result<()> {
+    install_nested(&config::claude_spec(home), home, exe, Agent::Claude)
+}
+
+fn install_codex(home: &Path, exe: &Path) -> Result<()> {
+    install_nested(&config::codex_spec(home), home, exe, Agent::Codex)
+}
+
+fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
+    plugins::write_opencode_plugin(home, exe)
+}
+
+fn install_nested(spec: &NestedSpec, _home: &Path, exe: &Path, agent: Agent) -> Result<()> {
+    let command = config::hook_command(exe, agent)?;
+    config::install_nested(spec, &command)
+}
+
+fn remove_claude(home: &Path) -> Result<Option<PathBuf>> {
+    config::remove_nested(&config::claude_spec(home))
+}
+
+fn remove_codex(home: &Path) -> Result<Option<PathBuf>> {
+    config::remove_nested(&config::codex_spec(home))
+}
+
+fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
+    plugins::remove_opencode_plugin(home)
+}
+
+fn health_claude(home: &Path, exe: &Path) -> Health {
+    config::health_nested(&config::claude_spec(home), &exe.to_string_lossy())
+}
+
+fn health_codex(home: &Path, exe: &Path) -> Health {
+    let health = config::health_nested(&config::codex_spec(home), &exe.to_string_lossy());
+    match health {
+        Health::Ok => match config::codex_config_disabled(home) {
+            Some(reason) => Health::Disabled(reason),
+            None => Health::Ok,
+        },
+        other => other,
+    }
+}
+
+fn health_opencode(home: &Path, exe: &Path) -> Health {
+    let path = opencode_config_dir(home)
+        .join("plugins")
+        .join(OPENCODE_PLUGIN);
+    if !path.exists() {
+        return Health::Missing;
+    }
+    if plugins::plugin_is_current(&path, &exe.to_string_lossy()) {
+        Health::Ok
+    } else {
+        Health::Stale
+    }
+}
+
+fn preflight_claude(home: &Path) -> Result<()> {
+    config::preflight_json(&home.join(".claude/settings.json"))
+}
+
+fn preflight_codex(home: &Path) -> Result<()> {
+    config::preflight_json(&home.join(".codex/hooks.json"))
+}
+
+fn preflight_opencode(home: &Path) -> Result<()> {
+    let path = opencode_config_dir(home)
+        .join("plugins")
+        .join(OPENCODE_PLUGIN);
+    if path.exists() {
+        let _ = fs::read_to_string(&path)?;
+    }
+    Ok(())
+}
