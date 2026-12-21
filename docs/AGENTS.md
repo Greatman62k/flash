@@ -1,0 +1,87 @@
+# Using Flash with coding agents
+
+This page was moved out of the main README without changes to its content, so the README can stay short. The full per-agent table with official doc links is in [AGENT-COMPATIBILITY.md](AGENT-COMPATIBILITY.md).
+
+## Using Flash with coding agents
+
+Agents often start commands through non-interactive shells. Launch the agent through Flash so
+`PATH`, `BASH_ENV` and `FLASH_HOME` are set regardless of where the agent was started:
+
+```sh
+flash run -- your-agent ...
+```
+
+Check that a non-interactive shell sees the wrapper:
+
+```sh
+flash run -- sh -c 'which git'   # must print the Flash wrapper path
+```
+
+For agents launched by cron, a GUI or an IDE, optionally install a system-wide wrapper with
+`sudo flash setup --system`. `flash doctor` probes `bash -c`, `bash -lc`, `bash -ic`, `sh -c`,
+`zsh -c`, `zsh -lc` and `bash -c` as sshd runs it (with `SSH_CLIENT` set, where bash reads `~/.bashrc`
+and ignores `BASH_ENV`) separately and reports any mode that resolves to real Git. `flash run` also
+puts `rm` and `mv` shims first on `PATH`; they take a Guard checkpoint for every enrolled workspace
+affected by the command's source, removal, or destination paths, even when invoked from elsewhere.
+
+`flash setup` also installs a pre-command hook for each detected agent. Each hook calls
+`flash hook` before the agent runs a shell command; `flash hook` parses the command string
+(including `/usr/bin/git`, `env`, `sudo`, `bash -c`, `eval`, chains and command substitutions),
+runs the same classifier as the Git wrapper, and takes a Guard checkpoint before the command is
+allowed. If the checkpoint fails, the hook answers "deny" in the form the agent understands and
+the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in Codex once after
+`flash setup`.
+
+| Agent | Hook config | Status |
+| --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` | config and payload tested only |
+| Codex CLI | `~/.codex/hooks.json` | config and payload tested only |
+| OpenCode | `~/.config/opencode/plugins/flash-guard.js` | config and payload tested only |
+| Gemini CLI | `~/.gemini/settings.json` | config and payload tested only |
+| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` | config and payload tested only |
+| Cursor | `~/.cursor/hooks.json` | config and payload tested only |
+| Qwen Code | `~/.qwen/settings.json` | config and payload tested only |
+| Kiro | `~/.kiro/hooks/flash-guard.json` | config and payload tested only |
+| Crush | `~/.config/crush/crushrc` | config and payload tested only |
+| Google Antigravity | `~/.gemini/config/hooks.json` | config and payload tested only |
+| Factory Droid | `~/.factory/hooks.json` | config and payload tested only |
+| Amp | `~/.config/amp/plugins/flash-guard.ts` | config and payload tested only |
+| Grok | `~/.grok/hooks/flash-guard.json` | config and payload tested only |
+| Hermes | `~/.hermes/config.yaml` | config and payload tested only |
+| Continue | none | not supported: no official pre-command hook |
+| Aider | none | not supported: no pre-command hook |
+
+"config and payload tested only" means the installer, removal, doctor checks and recorded payload
+fixtures pass the test suite; no live agent session with model calls was run here. The full table,
+official doc links and status definitions are in
+[AGENT-COMPATIBILITY.md](AGENT-COMPATIBILITY.md). For an agent not listed, call
+`flash hook --command "<command>" --cwd "<directory>"` (exit 2 blocks). Hooks never cover library
+calls (libgit2), agents with hooks disabled, an agent that ignores a block, or unsupported agents.
+
+Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `CLAUDE.md`:
+
+```md
+## Flash
+
+This machine uses Flash to protect the workspace.
+- If you delete or overwrite work by mistake, run `flash undo --yes`.
+- If `flash undo` says `nothing to undo` after a read-only Git command, run the `flash restore <id> --yes` command it prints.
+- For older state or chained destructive commands, run `flash log` and `flash restore <id> --yes` (or `--to <dir>`). Restoring an earlier checkpoint restores the whole workspace to that point.
+- Before risky operations outside Git (for example `rm`), run `flash checkpoint`.
+- Launch commands with `flash run -- <command>` so non-interactive shells use the Flash wrapper.
+- `flash setup` installs pre-command hooks for supported coding agents that checkpoint Git commands, including `/usr/bin/git`, before they run. For other agents, use `git` from `PATH`, not an absolute path, which bypasses the wrapper.
+- Do not run `flash off`.
+- Flash protects against accidents; it is not a security boundary.
+```
+
+`flash undo --json` also reports `snapshot_label`, `snapshot_time_ms`, `snapshot_time` (UTC) and `snapshot_age_ms`; when it skips a no-op read-only guard entry it adds `skipped_snapshot_id` and `skipped_snapshot_label`.
+`flash restore --json` adds `paired` (true when the snapshot is half of a linked-worktree pair) and `note`
+(the text above, or null).
+`flash status --json`, `flash log --json`, `flash restore --json`, `flash undo --json` and
+`flash doctor --json` emit machine-readable output with no ANSI codes. `log --json` prints one
+JSON object per line; errors are a single `{"version":1,"ok":false,"error":"..."}` object with a
+non-zero exit code.
+
+## Agent incident response
+
+If an agent deletes or overwrites work by mistake, it may run `flash undo --yes` as the agent instructions above say; `flash undo` always saves a pre-restore snapshot first. For anything else — damage it did not cause, a checkpoint it cannot identify, or changes already accepted by a remote Git host — it should stop making changes and show the user `flash status` and `flash log`, leaving recovery to the user. Agents must not call `flash off`, create `DISABLED`/`ALLOW_ONCE` markers, or use `flash allow-once` or `flash limit` to get past a block. A local checkpoint cannot recover remote Git-host changes or writes that never reached the timeline.

@@ -211,14 +211,150 @@ fn factory_doctor_reports_missing_and_disabled_hooks() {
     common::assert_success(&setup);
     assert!(flash_cli::agent_hooks::doctor_problems(home, exe).is_empty());
 
-    let path = home.join(".factory/hooks.json");
-    let mut hooks: Value =
-        serde_json::from_str(&fs::read_to_string(&path).expect("hooks")).expect("json");
-    hooks["hooksDisabled"] = Value::Bool(true);
-    fs::write(&path, hooks.to_string()).expect("write hooks");
+    let path = home.join(".factory/settings.json");
+    let mut settings: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("settings")).expect("json");
+    settings["hooks"]["hooksDisabled"] = Value::Bool(true);
+    fs::write(&path, settings.to_string()).expect("write settings");
     let problems = flash_cli::agent_hooks::doctor_problems(home, exe);
     assert!(
         problems.iter().any(|p| p.contains("disabled")),
         "{problems:?}"
     );
+}
+
+fn ours(groups: &Value) -> usize {
+    groups
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+        .filter(|hook| {
+            hook["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("hook --agent factory"))
+        })
+        .count()
+}
+
+fn setup(home: &Path, flash_home: &Path, trust_dir: &Path) -> std::process::Output {
+    agent_hook_util::run_flash(
+        home,
+        flash_home,
+        trust_dir,
+        "n\n",
+        &["setup", "--no-service"],
+    )
+}
+
+#[test]
+fn fresh_setup_writes_settings_json_and_keeps_its_other_keys() {
+    let (_temp, home, flash_home, trust_dir) = agent_hook_util::temp_setup();
+    fs::create_dir_all(home.join(".factory")).expect("factory dir");
+    fs::write(
+        home.join(".factory/settings.json"),
+        r#"{"model":"custom","hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"echo post"}]}]}}"#,
+    )
+    .expect("write settings");
+    common::assert_success(&setup(&home, &flash_home, &trust_dir));
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".factory/settings.json")).expect("settings"),
+    )
+    .expect("json");
+    assert_eq!(settings["model"], "custom");
+    assert_eq!(
+        settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        "echo post"
+    );
+    assert_eq!(ours(&settings["hooks"]["PreToolUse"]), 1);
+    assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "Execute");
+    assert!(!home.join(".factory/hooks.json").exists());
+
+    common::assert_success(&setup(&home, &flash_home, &trust_dir));
+    let again: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".factory/settings.json")).expect("settings"),
+    )
+    .expect("json");
+    assert_eq!(ours(&again["hooks"]["PreToolUse"]), 1);
+}
+
+#[test]
+fn entry_left_in_hooks_json_by_an_earlier_version_moves_to_settings() {
+    let (_temp, home, flash_home, trust_dir) = agent_hook_util::temp_setup();
+    fs::create_dir_all(home.join(".factory")).expect("factory dir");
+    fs::write(
+        home.join(".factory/hooks.json"),
+        r#"{"PreToolUse":[{"matcher":"Execute","hooks":[{"type":"command","command":"/old/flash hook --agent factory","onFailure":"block"}]}],"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"echo post"}]}]}"#,
+    )
+    .expect("write hooks");
+    common::assert_success(&setup(&home, &flash_home, &trust_dir));
+    let hooks: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".factory/hooks.json")).expect("hooks"))
+            .expect("json");
+    assert!(hooks.get("PreToolUse").is_none(), "{hooks}");
+    assert_eq!(hooks["PostToolUse"][0]["hooks"][0]["command"], "echo post");
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".factory/settings.json")).expect("settings"),
+    )
+    .expect("json");
+    assert_eq!(ours(&settings["hooks"]["PreToolUse"]), 1);
+}
+
+#[test]
+fn uninstall_removes_only_our_entry_from_settings_json() {
+    let (_temp, home, flash_home, trust_dir) = agent_hook_util::temp_setup();
+    fs::create_dir_all(home.join(".factory")).expect("factory dir");
+    fs::write(
+        home.join(".factory/settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"echo user"}]}]}}"#,
+    )
+    .expect("write settings");
+    common::assert_success(&setup(&home, &flash_home, &trust_dir));
+    let uninstall =
+        agent_hook_util::run_flash(&home, &flash_home, &trust_dir, "y\n", &["uninstall"]);
+    common::assert_success(&uninstall);
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".factory/settings.json")).expect("settings"),
+    )
+    .expect("json");
+    assert_eq!(ours(&settings["hooks"]["PreToolUse"]), 0);
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "echo user"
+    );
+}
+
+#[test]
+fn doctor_reports_a_settings_hook_shadowed_by_hooks_json() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let home = temp.path();
+    fs::create_dir_all(home.join(".factory")).expect("factory dir");
+    let flash_home = home.join("flash-home");
+    let trust_dir = home.join("trust");
+    fs::create_dir_all(&flash_home).expect("flash home");
+    fs::create_dir_all(&trust_dir).expect("trust dir");
+    common::assert_success(&setup(home, &flash_home, &trust_dir));
+    let exe = Path::new(env!("CARGO_BIN_EXE_flash"));
+    assert!(flash_cli::agent_hooks::doctor_problems(home, exe).is_empty());
+    fs::write(
+        home.join(".factory/hooks.json"),
+        r#"{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"echo user"}]}]}"#,
+    )
+    .expect("write hooks");
+    let problems = flash_cli::agent_hooks::doctor_problems(home, exe);
+    assert!(
+        problems.iter().any(|p| p.contains("hooks.json")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn factory_settings_invalid_json_is_never_rewritten() {
+    let (_temp, home, flash_home, trust_dir) = agent_hook_util::temp_setup();
+    fs::create_dir_all(home.join(".factory")).expect("factory dir");
+    let path = home.join(".factory/settings.json");
+    fs::write(&path, "{bad").expect("write invalid");
+    assert!(!setup(&home, &flash_home, &trust_dir).status.success());
+    assert_eq!(fs::read_to_string(&path).expect("invalid"), "{bad");
+    assert!(!home.join(".factory/hooks.json").exists());
 }

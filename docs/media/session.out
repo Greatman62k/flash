@@ -1,0 +1,38 @@
+#SCENE undo
+$ cat tracked.txt
+uncommitted work
+$ git status --short
+ M tracked.txt
+?? notes.txt
+$ git reset --hard
+HEAD is now at 6950d7e initial
+$ cat tracked.txt
+committed version
+$ flash undo --yes
+flash: undoing guard: git reset --hard (2026-12-21T07:53:21Z, 0s ago)
+- .git/ORIG_HEAD
+~ .git/index
+~ .git/logs/HEAD
+~ tracked.txt
+flash: restored 5 path(s); pre-restore snapshot 582fce69b5d87604f6fed8b678155b83d259314600d159ac13c09ec81ab5e259
+$ cat tracked.txt
+uncommitted work
+#SCENE delete
+$ rm notes.txt
+$ ls
+tracked.txt
+$ flash log notes.txt
+a114df8ae6a26e737ec47938d7ac915255c83b2f559679b0c7dff59f909bf929 auto 1797839601648 notes.txt deleted
+4e21eda16227d4919925da6bd17ea227ba22caf334a067322842c56fb5e32695 baseline 1797839599136 notes.txt file:bec5b145f6a4370bf77d1ecd6457dad9ec7eee7d87fe37b1046440da3a4f96be
+$ flash restore --at 1797839599136 notes.txt --yes
++ notes.txt
+flash: restored 1 path(s); pre-restore snapshot 3b277fc334c62d5337194503c3e898bb25ce77b08786b05263afcc56b9d50314
+$ cat notes.txt
+notes I forgot to commit
+#SCENE block
+$ mkfifo pipe
+$ git clean -fdx
+flash: BLOCKED git clean -fdx
+  reason: checkpoint failed; Git was not run: workspace path /tmp/fl.TZyvB4/h/demo-project/pipe is a FIFO, which Flash does not support; remove it or move it outside the workspace and retry
+  next:   fix the problem and retry; if it keeps failing, tell the user why Git was blocked and let them decide. Do not work around Flash
+$ rm pipe

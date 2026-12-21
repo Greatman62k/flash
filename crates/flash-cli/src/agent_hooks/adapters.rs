@@ -154,7 +154,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
     Adapter {
         agent: Agent::Kiro,
         id: "kiro",
-        name: "Kiro",
+        name: "Kiro CLI v3",
         docs_url: "https://kiro.dev/docs/hooks/",
         detect: detect_kiro,
         install: install_kiro,
@@ -200,7 +200,7 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         agent: Agent::Factory,
         id: "factory",
         name: "Factory Droid",
-        docs_url: "https://docs.factory.com/harness/hooks",
+        docs_url: "https://docs.factory.ai/harness/hooks",
         detect: detect_factory,
         install: install_factory,
         remove: remove_factory,

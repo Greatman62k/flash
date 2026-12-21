@@ -234,3 +234,9 @@ Real-Git verification (review follow-up, 2026-12-20): the `git --version` probe 
 - Hermes `~/.hermes/config.yaml` is YAML. Flash validates the file with `yaml-rust2` before and after a textual edit so an invalid YAML file is never rewritten; the crate was added with the one-line reason in this entry.
 
 - Hermes config is YAML: `yaml-rust2` (0.13) validates `~/.hermes/config.yaml` before and after a textual edit, so Flash never rewrites an invalid file. The comment marker `# flash-agent-hook hermes` is used only for text removal; the YAML lookup matches the command string `hook --agent hermes`. Hermes consent is left to the user (allowlist or `hooks_auto_accept`), and doctor reports the hook as untrusted until approved.
+
+## Factory Droid install location and Kiro version (2026-12-21)
+
+- Factory Droid: the docs list `~/.factory/hooks.json` as the user-level hook file, and one tool reports verifying it against Droid v0.153.1, but a Factory bug report (Factory-AI/factory#3) says hooks in `hooks.json` never fire and only the `hooks` key of `settings.json` does. Flash now installs into `~/.factory/settings.json` (`hooks.PreToolUse`) and uses `hooks.json` only when that file already has foreign `PreToolUse` hooks, since an event defined there overrides `settings.json`. A Flash entry left in `hooks.json` by the earlier version is moved on the next `flash setup`; uninstall cleans both files; `flash doctor` reports a `settings.json` hook shadowed by `hooks.json`. Which account is right has not been checked in a live Droid session.
+- Factory docs URL corrected to `docs.factory.ai`.
+- Kiro: global hooks in `~/.kiro/hooks/` are a Kiro CLI v3 feature; CLI 2.x embeds hooks in agent configs. The adapter is named "Kiro CLI v3" and the support table says so. Flash does not detect the installed version yet; 2.x support is not planned until asked for.
