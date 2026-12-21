@@ -179,6 +179,23 @@ pub(crate) fn run_setup_for_home(
     ui.long_step("Installing run shims", || {
         crate::setup::setup_run_shims(&paths)
     })?;
+    if !crate::agent_hooks::detect(&home).is_empty() {
+        let installed = ui.long_step("Installing agent hooks", || {
+            crate::agent_hooks::install_all(&home, &paths.current_exe)
+        })?;
+        let names = installed
+            .iter()
+            .map(|agent| agent.name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = ui.styled_line(Tone::Muted, format_args!("  agent hooks: {names}"))?;
+        if installed.contains(&crate::agent_hooks::Agent::Codex) {
+            let _ = ui.styled_line(
+                Tone::Muted,
+                format_args!("  note: in Codex CLI run `/hooks` once to trust the Flash hook"),
+            )?;
+        }
+    }
     if !(system_registration && system_home) {
         ui.long_step("Registering Flash home", || {
             trust::register_home(trust_dir.as_deref(), &paths.flash_home).map(|_| ())

@@ -1,0 +1,123 @@
+use std::path::Path;
+
+use tempfile::tempdir;
+
+use super::git_invocations;
+
+fn args(command: &str) -> Vec<Vec<String>> {
+    git_invocations(command, Path::new("/work"))
+        .into_iter()
+        .map(|invocation| {
+            invocation
+                .args
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn finds_plain_and_absolute_git() {
+    assert_eq!(
+        args("/usr/bin/git reset --hard"),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(args("git status --short"), vec![vec!["status", "--short"]]);
+}
+
+#[test]
+fn ignores_git_text_in_quotes() {
+    assert!(args("echo \"git reset --hard\"").is_empty());
+    assert!(args("printf 'git reset --hard'").is_empty());
+}
+
+#[test]
+fn finds_git_in_command_substitutions() {
+    assert_eq!(
+        args("echo \"$(/usr/bin/git reset --hard)\""),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(args("echo `git clean -fdx`"), vec![vec!["clean", "-fdx"]]);
+}
+
+#[test]
+fn finds_git_in_chains_and_shells() {
+    assert_eq!(
+        args("git reset --hard && /usr/bin/git clean -fdx"),
+        vec![vec!["reset", "--hard"], vec!["clean", "-fdx"]]
+    );
+    assert_eq!(
+        args("bash -c '/usr/bin/git clean -fdx'"),
+        vec![vec!["clean", "-fdx"]]
+    );
+    assert_eq!(
+        args("sh -lc \"bash -c 'git reset --hard'\""),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(
+        args("if true; then /usr/bin/git reset --hard; fi"),
+        vec![vec!["reset", "--hard"]]
+    );
+}
+
+#[test]
+fn finds_git_through_wrappers() {
+    assert_eq!(
+        args("env PATH=/usr/bin:/bin /usr/bin/git reset --hard"),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(
+        args("sudo -u root /usr/bin/git reset --hard"),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(
+        args("FOO=1 xargs -0 git reset --hard"),
+        vec![vec!["reset", "--hard"]]
+    );
+    assert_eq!(
+        args("timeout 30 nice -n 5 /usr/bin/git clean -fdx"),
+        vec![vec!["clean", "-fdx"]]
+    );
+    assert_eq!(
+        args("eval 'git reset --hard'"),
+        vec![vec!["reset", "--hard"]]
+    );
+}
+
+#[test]
+fn tracks_cd_for_following_commands() {
+    let temp = tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let repo = repo.canonicalize().expect("canonical repo");
+    let command = format!("cd {} && /usr/bin/git reset --hard", repo.display());
+    let invocations = git_invocations(&command, temp.path());
+    assert_eq!(invocations.len(), 1);
+    assert_eq!(invocations[0].cwd, repo);
+    assert_eq!(
+        invocations[0]
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+        vec!["reset", "--hard"]
+    );
+}
+
+#[test]
+fn tracks_env_chdir_for_the_command() {
+    let temp = tempdir().expect("temp dir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let repo = repo.canonicalize().expect("canonical repo");
+    let command = format!("env -C {} git reset --hard", repo.display());
+    let invocations = git_invocations(&command, temp.path());
+    assert_eq!(invocations.len(), 1);
+    assert_eq!(invocations[0].cwd, repo);
+}
+
+#[test]
+fn git_dash_helpers_are_checked_conservatively() {
+    assert_eq!(args("/usr/bin/git-lfs pull"), vec![vec!["lfs", "pull"]]);
+}

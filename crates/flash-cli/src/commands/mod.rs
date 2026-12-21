@@ -10,6 +10,7 @@ pub mod allow_once;
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
+pub mod hook;
 pub mod limit;
 pub mod log;
 pub mod off;
@@ -147,6 +148,19 @@ pub enum Command {
     /// Run the background watcher daemon (normally started by the service).
     Daemon,
 
+    /// Checkpoint a Git command reported by an agent's pre-command hook.
+    Hook {
+        /// Agent name recorded by the installed hook (for example claude, codex, opencode).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Command string to inspect instead of reading a JSON tool call on stdin.
+        #[arg(long)]
+        command: Option<String>,
+        /// Working directory for the command (defaults to the hook payload or current directory).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+
     /// Let the next blocked guarded Git command run once (interactive terminal only).
     AllowOnce,
 
@@ -220,6 +234,11 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Doctor { json } => doctor::run(json),
         Command::Limit { size, remove } => limit::run(size.as_deref(), remove),
         Command::Daemon => daemon::run(),
+        Command::Hook {
+            agent,
+            command,
+            cwd,
+        } => hook::run(agent, command, cwd),
         Command::AllowOnce => allow_once::run(),
         Command::AgentInstructions => agent_instructions::run(),
         Command::Uninstall {

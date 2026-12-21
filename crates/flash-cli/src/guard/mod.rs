@@ -6,6 +6,7 @@ mod branch;
 pub mod classify;
 mod config;
 pub(crate) mod hint;
+pub(crate) mod hook;
 pub(crate) mod linked_worktree;
 mod locks;
 mod options;

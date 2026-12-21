@@ -66,6 +66,7 @@ fn run_uninstall(system_home: bool, purge: bool, yes: bool, binary: bool) -> Res
     let paths = UninstallPaths {
         flash_home: home.clone(),
         shell_files: setup::shell_files_for(&user_home),
+        user_home,
         current_exe: std::env::current_exe().context("find current executable")?,
     };
     if !confirm_uninstall(&mut ui, &home, purge, yes)? {
@@ -113,7 +114,7 @@ fn confirm_uninstall(ui: &mut Ui, home: &Path, purge: bool, yes: bool) -> Result
         )
     } else {
         (
-            "Remove Flash's integration (service, Git wrapper, shell hooks, run shims and home registration)? Snapshots stay. [y/N] "
+            "Remove Flash's integration (service, Git wrapper, shell hooks, run shims, agent hooks and home registration)? Snapshots stay. [y/N] "
                 .to_string(),
             "`flash uninstall`",
         )
@@ -175,6 +176,7 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
     let nothing = report.service.is_none()
         && report.shell_files.is_empty()
         && report.wrappers.is_empty()
+        && report.agent_hooks.is_empty()
         && report.registration.is_empty()
         && report.purged.is_empty();
     if nothing && !purge {
@@ -196,6 +198,12 @@ fn print_report(ui: &mut Ui, report: &UninstallReport, home: &Path, purge: bool)
     }
     for path in &report.wrappers {
         let _ = ui.styled_line(Tone::Ok, format_args!("flash: removed {}", path.display()))?;
+    }
+    for path in &report.agent_hooks {
+        let _ = ui.styled_line(
+            Tone::Ok,
+            format_args!("flash: removed agent hook from {}", path.display()),
+        )?;
     }
     for path in &report.registration {
         let _ = ui.styled_line(

@@ -123,7 +123,16 @@ pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
     setup_wrapper(paths)?;
     setup_env(paths)?;
     setup_shell_hooks(paths)?;
-    setup_run_shims(paths)
+    setup_run_shims(paths)?;
+    if let Some(home) = home_from_shell_files(&paths.shell_files) {
+        let _ = crate::agent_hooks::install_all(home, &paths.current_exe)?;
+    }
+    Ok(())
+}
+
+/// The user's home directory, when setup has a shell file there.
+pub(crate) fn home_from_shell_files(files: &[PathBuf]) -> Option<&Path> {
+    files.first().and_then(|file| file.parent())
 }
 
 /// Record an explicit choice not to install a background service.
@@ -271,6 +280,15 @@ pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorRep
         &mut path_problems,
     );
     report.add("Git on PATH", path_problems);
+
+    if let Some(home) = home_from_shell_files(&paths.shell_files)
+        && !crate::agent_hooks::detect(home).is_empty()
+    {
+        report.add(
+            "Agent hooks",
+            crate::agent_hooks::doctor_problems(home, &paths.current_exe),
+        );
+    }
 
     let mut disk_problems = Vec::new();
     match crate::project::available_bytes(&paths.flash_home) {
@@ -589,6 +607,11 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     {
         true
     }
+}
+
+pub(crate) fn shell_quote_path(path: &Path) -> Result<String> {
+    let bytes = shell_quote(path)?;
+    String::from_utf8(bytes).context("path is not valid UTF-8")
 }
 
 fn shell_quote(path: &Path) -> Result<Vec<u8>> {

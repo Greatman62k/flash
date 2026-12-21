@@ -100,10 +100,17 @@ precedes real Git.
 
 ### 1f. Agent pre-command hooks
 
-Not implemented as the primary fix. Agent hook formats differ, hooks receive
-shell text that requires a shell parser to classify, and they cannot see
-absolute `/usr/bin/git` or library calls. `flash run` plus the optional system
-wrapper is the sturdier interception point.
+Implemented for the three agents present in this environment: Claude Code,
+Codex CLI and OpenCode. `flash setup` installs a `PreToolUse` hook (Claude and
+Codex) or a `tool.execute.before` plugin (OpenCode) that calls `flash hook`
+before a shell command runs. `flash hook` parses the shell command, classifies
+every Git invocation with the same classifier as the wrapper, and checkpoints
+the affected workspace before allowing the command; a failed checkpoint exits 2
+and blocks the tool call. This catches absolute `/usr/bin/git`, `bash -c`,
+`env`, `sudo`, chains and command substitutions. It cannot see library calls
+(libgit2), agents that disable hooks, or tools that do not run a hook. Codex
+asks the user to trust new hooks with `/hooks` once. `flash run` and
+`flash setup --system` remain the fallback for agents without hooks.
 
 ## 2. `rm` and scripts losing transient changes
 

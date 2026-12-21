@@ -122,7 +122,7 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
 
 /// A paired checkpoint waiting for the command to finish so the branch heads
 /// it left behind can be recorded.
-struct PendingPair {
+pub(crate) struct PendingPair {
     vault_root: PathBuf,
     snapshot: ObjectId,
 }
@@ -154,7 +154,7 @@ struct LinkedContext {
 /// the workspace and its existing `.git` directory so the checkpoint covers the
 /// files that the bare init will create. The original arguments are still passed
 /// unchanged to real Git after the checkpoint.
-fn guard_context_globals(args: &[OsString]) -> Vec<OsString> {
+pub(crate) fn guard_context_globals(args: &[OsString]) -> Vec<OsString> {
     let mut globals = global_options(args);
     let command_index = globals.len();
     if args
@@ -166,7 +166,7 @@ fn guard_context_globals(args: &[OsString]) -> Vec<OsString> {
     globals
 }
 
-fn resolve_with_config(
+pub(crate) fn resolve_with_config(
     real_git: &Path,
     git_args: &[OsString],
 ) -> Result<(GitConfig, Resolution, CommandSet)> {
@@ -203,7 +203,7 @@ fn resolve_with_config(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn guarded_steps(
+pub(crate) fn guarded_steps(
     home: &Path,
     real_git: &Path,
     config: &GitConfig,
@@ -546,7 +546,11 @@ fn validate_worktree_add_target(globals: &[OsString], root: &Path, target: &OsSt
     Ok(())
 }
 
-fn command_hook_may_run(real_git: &Path, globals: &[OsString], args: &[OsString]) -> Result<bool> {
+pub(crate) fn command_hook_may_run(
+    real_git: &Path,
+    globals: &[OsString],
+    args: &[OsString],
+) -> Result<bool> {
     let command_index = global_options(args).len();
     let command = args.get(command_index).and_then(|arg| arg.to_str());
     let hooks: &[&str] = match command {
@@ -814,7 +818,7 @@ pub(crate) fn read_real_git(home: &Path) -> Result<PathBuf> {
     Ok(real_git)
 }
 
-fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<PathBuf>> {
+pub(crate) fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<PathBuf>> {
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command

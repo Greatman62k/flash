@@ -168,6 +168,7 @@ fn help_subcommand_shows_each_commands_options() {
         "status",
         "doctor",
         "daemon",
+        "hook",
         "allow-once",
         "agent-instructions",
         "uninstall",

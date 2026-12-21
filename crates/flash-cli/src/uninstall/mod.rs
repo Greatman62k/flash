@@ -48,6 +48,7 @@ impl Progress for NoProgress {
 /// from the Flash home.
 pub struct UninstallPaths {
     pub flash_home: PathBuf,
+    pub user_home: PathBuf,
     pub shell_files: Vec<PathBuf>,
     pub current_exe: PathBuf,
 }
@@ -58,6 +59,7 @@ pub struct UninstallReport {
     pub service: Option<PathBuf>,
     pub shell_files: Vec<PathBuf>,
     pub wrappers: Vec<PathBuf>,
+    pub agent_hooks: Vec<PathBuf>,
     pub registration: Vec<PathBuf>,
     pub purged: Vec<PathBuf>,
     pub home_removed: bool,
@@ -73,6 +75,7 @@ pub fn preflight(
 ) -> Result<()> {
     check_shell_files(&paths.shell_files)?;
     check_wrappers(paths)?;
+    crate::agent_hooks::preflight_remove(&paths.user_home)?;
     trust::check_unregister_home(trust_dir, &paths.flash_home)?;
     if system_home {
         trust::check_unregister_system_home(&paths.flash_home)?;
@@ -114,6 +117,12 @@ pub fn apply(
     })?;
     progress.long_step("Removing Git wrapper and run shims", || {
         remove_installed_files(paths, &mut report)
+    })?;
+    progress.long_step("Removing agent hooks", || {
+        report
+            .agent_hooks
+            .extend(crate::agent_hooks::remove_all(&paths.user_home)?);
+        Ok(())
     })?;
     progress.long_step("Removing Flash home registration", || {
         report

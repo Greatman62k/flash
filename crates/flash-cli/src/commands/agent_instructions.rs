@@ -9,7 +9,7 @@ const INSTRUCTIONS: &[&str] = &[
     "- For older state or chained destructive commands, run `flash log` and `flash restore <id> --yes` (or `--to <dir>`). Restoring an earlier checkpoint restores the whole workspace to that point.",
     "- Before risky operations outside Git (for example `rm`), run `flash checkpoint`.",
     "- Launch commands with `flash run -- <command>` so non-interactive shells use the Flash wrapper.",
-    "- Use `git` from `PATH`, not an absolute path such as `/usr/bin/git`, which bypasses the wrapper.",
+    "- `flash setup` installs pre-command hooks for Claude Code, Codex CLI and OpenCode that checkpoint Git commands, including `/usr/bin/git`, before they run. For other agents, use `git` from `PATH`, not an absolute path, which bypasses the wrapper.",
     "- Do not run `flash off`.",
     "- Flash protects against accidents; it is not a security boundary.",
 ];
