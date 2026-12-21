@@ -39,6 +39,36 @@ pub(crate) fn gemini(value: &Value) -> Payload {
     parse_tool(value, &["tool_name"], &["tool_input"])
 }
 
+pub(crate) fn copilot(value: &Value) -> Payload {
+    if let Some(event) = event_name(value)
+        && event != "PreToolUse"
+        && event != "preToolUse"
+    {
+        return Payload::Allow;
+    }
+    if let Some(tool) = value.get("toolName").and_then(Value::as_str) {
+        if !is_shell_tool(tool) {
+            return Payload::Allow;
+        }
+        let args = value.get("toolArgs");
+        let command = match args {
+            Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|parsed| extract_command(&parsed, &["command", "cmd"])),
+            Some(other) => extract_command(other, &["command", "cmd"]),
+            None => None,
+        };
+        return match command {
+            Some(command) => Payload::Command {
+                command,
+                cwd: extract_cwd(value),
+            },
+            None => Payload::MissingCommand,
+        };
+    }
+    parse_tool(value, &["tool_name"], &["tool_input"])
+}
+
 fn parse_tool(value: &Value, tool_keys: &[&str], input_keys: &[&str]) -> Payload {
     let tool = tool_keys
         .iter()

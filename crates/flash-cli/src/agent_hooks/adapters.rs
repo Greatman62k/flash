@@ -11,6 +11,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::config::{self, NestedSpec};
+use super::files;
 use super::payload::{self, Payload};
 use super::plugins;
 use super::{Agent, OPENCODE_PLUGIN};
@@ -26,6 +27,7 @@ pub(crate) enum Health {
 #[derive(Clone, Copy)]
 pub(crate) enum Deny {
     Exit2Stderr,
+    CopilotJson,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,21 @@ pub(crate) const ADAPTERS: &[Adapter] = &[
         note: None,
     },
     Adapter {
+        agent: Agent::Copilot,
+        id: "copilot",
+        name: "GitHub Copilot",
+        docs_url: "https://docs.github.com/en/copilot/reference/hooks-reference",
+        detect: detect_copilot,
+        install: install_copilot,
+        remove: remove_copilot,
+        health: health_copilot,
+        preflight: preflight_copilot,
+        parse: payload::copilot,
+        deny: Deny::CopilotJson,
+        allow: Allow::Silent,
+        note: None,
+    },
+    Adapter {
         agent: Agent::OpenCode,
         id: "opencode",
         name: "OpenCode",
@@ -148,6 +165,13 @@ fn detect_gemini(home: &Path) -> bool {
         && !dir.join("antigravity-ide").exists()
 }
 
+fn detect_copilot(home: &Path) -> bool {
+    let dir = files::copilot_config_dir(home);
+    dir.is_dir()
+        || dir.join("hooks").join(files::COPILOT_PLUGIN).is_file()
+        || dir.join("settings.json").is_file()
+}
+
 fn detect_opencode(home: &Path) -> bool {
     let opencode = opencode_config_dir(home);
     opencode.is_dir()
@@ -165,6 +189,11 @@ fn install_codex(home: &Path, exe: &Path) -> Result<()> {
 
 fn install_gemini(home: &Path, exe: &Path) -> Result<()> {
     install_nested(&config::gemini_spec(home), home, exe, Agent::Gemini)
+}
+
+fn install_copilot(home: &Path, exe: &Path) -> Result<()> {
+    let command = config::hook_command(exe, Agent::Copilot)?;
+    files::install_copilot(home, &command)
 }
 
 fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -188,6 +217,10 @@ fn remove_gemini(home: &Path) -> Result<Option<PathBuf>> {
     config::remove_nested(&config::gemini_spec(home))
 }
 
+fn remove_copilot(home: &Path) -> Result<Option<PathBuf>> {
+    files::remove_copilot(home)
+}
+
 fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
     plugins::remove_opencode_plugin(home)
 }
@@ -209,6 +242,10 @@ fn health_codex(home: &Path, exe: &Path) -> Health {
 
 fn health_gemini(home: &Path, exe: &Path) -> Health {
     config::health_nested(&config::gemini_spec(home), &exe.to_string_lossy())
+}
+
+fn health_copilot(home: &Path, exe: &Path) -> Health {
+    files::health_copilot(home, &exe.to_string_lossy())
 }
 
 fn health_opencode(home: &Path, exe: &Path) -> Health {
@@ -235,6 +272,10 @@ fn preflight_codex(home: &Path) -> Result<()> {
 
 fn preflight_gemini(home: &Path) -> Result<()> {
     config::preflight_json(&home.join(".gemini/settings.json"))
+}
+
+fn preflight_copilot(home: &Path) -> Result<()> {
+    files::preflight_copilot(home)
 }
 
 fn preflight_opencode(home: &Path) -> Result<()> {

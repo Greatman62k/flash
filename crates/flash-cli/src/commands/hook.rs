@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::agent_hooks::{Adapter, Agent, Allow, Deny, Payload};
 use crate::guard::hint;
@@ -132,6 +132,16 @@ fn render_deny(adapter: &Adapter, command: &str, error: &anyhow::Error) -> u8 {
         Deny::Exit2Stderr => {
             eprintln!("{message}");
             2
+        }
+        Deny::CopilotJson => {
+            println!(
+                "{}",
+                json!({
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": message
+                })
+            );
+            0
         }
     }
 }

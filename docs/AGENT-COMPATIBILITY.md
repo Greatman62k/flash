@@ -125,8 +125,15 @@ pre-command hook. `flash run` and `flash setup --system` remain the fallback.
 | Codex CLI | `~/.codex/hooks.json` (`PreToolUse`); trust with `/hooks` | config and payload tested only | <https://developers.openai.com/codex/hooks/> |
 | OpenCode | `~/.config/opencode/plugins/flash-guard.js` (`tool.execute.before`) | config and payload tested only | <https://opencode.ai/docs/plugins/> |
 | Gemini CLI | `~/.gemini/settings.json` (`hooks.BeforeTool`, matcher `run_shell_command`) | config and payload tested only | <https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md> |
+| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` (`preToolUse`, matcher `bash`) | config and payload tested only | <https://docs.github.com/en/copilot/reference/hooks-reference> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
+
+VS Code Copilot Chat coverage: the VS Code docs list the same user hook
+directory, `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/` when `COPILOT_HOME`
+is set), so one `flash.json` covers both the CLI and the VS Code chat. Copilot
+does not read user-level `~/.claude/settings.json`; only repository
+`.claude/settings.json` is read as a cross-tool source.
 
 "config and payload tested only" means the installer, removal, doctor checks
 and recorded payload fixtures pass the test suite, but no live agent session

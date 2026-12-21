@@ -17,6 +17,7 @@ use anyhow::Result;
 
 mod adapters;
 mod config;
+mod files;
 mod payload;
 mod plugins;
 
@@ -33,6 +34,7 @@ pub enum Agent {
     Codex,
     OpenCode,
     Gemini,
+    Copilot,
 }
 
 impl Agent {

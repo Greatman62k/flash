@@ -142,6 +142,7 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 | Codex CLI | `~/.codex/hooks.json` | config and payload tested only |
 | OpenCode | `~/.config/opencode/plugins/flash-guard.js` | config and payload tested only |
 | Gemini CLI | `~/.gemini/settings.json` | config and payload tested only |
+| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` | config and payload tested only |
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 
