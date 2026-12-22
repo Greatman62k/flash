@@ -90,3 +90,20 @@ fn formats_ages_with_one_coarse_unit() {
     assert_eq!(format_age_ms(86_400_000), "1d");
     assert_eq!(format_age_ms(u64::MAX), "213503982334d");
 }
+
+#[test]
+fn log_ages_use_two_units_so_old_copies_stay_apart() {
+    for (seconds, expected) in [
+        (0, "0s ago"),
+        (59, "59s ago"),
+        (60, "1m ago"),
+        (3599, "59m ago"),
+        (3600, "1h ago"),
+        (9600, "2h 40m ago"),
+        (86_399, "23h 59m ago"),
+        (86_400, "1d ago"),
+        (194_400, "2d 6h ago"),
+    ] {
+        assert_eq!(flash_cli::time::format_ago_ms(seconds * 1000), expected);
+    }
+}

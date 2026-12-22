@@ -11,11 +11,12 @@ use serde_json::json;
 use crate::json;
 use crate::output::{Tone, Ui};
 use crate::project;
-use crate::time::parse_time_ms;
+use crate::time::parse_at_ms;
 use crate::trust;
 
 use super::prompt::{confirm, print_preview};
 use super::restore_note::paired_note;
+use super::snapshot_id;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -175,7 +176,7 @@ fn resolve_snapshot(
 ) -> Result<(ObjectId, Vec<PathBuf>)> {
     match at {
         Some(time) => {
-            let time_ms = parse_time_ms(time)?;
+            let time_ms = parse_at_ms(time)?;
             let id = snapshot_at_or_before(vault, time_ms)?.with_context(|| {
                 format!("no snapshot at or before {time}; run `flash log` to see snapshot times")
             })?;
@@ -189,7 +190,7 @@ fn resolve_snapshot(
             let text = snapshot
                 .to_str()
                 .context("snapshot id is not valid UTF-8")?;
-            let id = ObjectId::from_hex(text).context("parse snapshot id")?;
+            let id = snapshot_id::resolve(vault, text)?;
             let paths = paths.iter().map(PathBuf::from).collect();
             Ok((id, paths))
         }

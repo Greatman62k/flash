@@ -109,32 +109,130 @@ copied where the filesystem supports it. History is kept for 7 days and cleaned 
 
 ## Install
 
-Prebuilt binaries exist for Linux x86_64 and macOS (Apple Silicon and Intel). Download the installer, read it,
-then run it:
+Flash works on **Linux** (64-bit Intel or AMD) and **Mac**. It does not work on Windows.
+You need Git and `curl` installed.
+
+### Step 1: Open a terminal
+
+The terminal is the app where you type commands. On a Mac, open the app called **Terminal**.
+On Linux, look for **Terminal** in your apps.
+
+### Step 2: Install Flash
+
+Copy this whole line, paste it into the terminal, and press **Enter**:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Greatman62k/flash/main/install.sh -o install.sh
-less install.sh
-sh install.sh
-flash setup
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Greatman62k/flash/main/install.sh -o install.sh && sh install.sh && ~/.local/bin/flash setup
 ```
 
-The installer checks the release checksum and installs to `~/.local/bin` without `sudo` or shell-file edits.
-Prefer building from source? You need Rust 1.91 or newer:
+This downloads the installer, installs Flash and sets it up. Setup may ask you a question or two.
+For each one, type `y` for yes and press **Enter**. Pressing **Enter** alone means no.
+
+The question that starts with **"Start a new login shell now"** switches Flash on in this
+terminal, so say `y` and you do not need to close it.
+
+Want to check the installer before running it? [Read install.sh](install.sh).
+
+### Step 3: Only if you were not asked, or you said no
+
+Close the terminal and open it again.
+
+### Step 4: Turn Flash on for your project
+
+Try it on a practice folder or a copy of your project first. Type `cd ` (with a space after it),
+drag your project folder into the terminal window, and press **Enter**. Then type these, one at
+a time, pressing **Enter** after each:
+
+```sh
+flash on
+flash doctor
+```
+
+`flash on` saves a first copy of your project. `flash doctor` checks your setup.
+
+### If an AI agent or Git deletes your work
+
+In the same project folder, type:
+
+```sh
+flash undo
+```
+
+Flash shows what will change and asks first. Type `y` and press **Enter**.
+
+`flash undo` only reverses the **last** risky Git command.
+
+### To choose exactly what comes back
+
+First, list your saved copies. The newest is at the top:
+
+```sh
+flash log
+```
+
+Each line starts with a short ID, then how long ago it was saved, then what happened.
+A line ending in `git checkout app.py` holds your files as they were **just before** that
+command. (To see the copies of one file only, type `flash log app.py`.)
+
+Copy the ID. Then type this, with your ID in place of `ID` and your file name in place of
+`app.py`:
+
+```sh
+flash restore ID app.py
+```
+
+Read what will change, type `y` and press **Enter**. Only that file is restored. If you leave
+out the file name, the **whole project** goes back to that copy.
+
+**Only know the time?** You can bring back one file as it was then, without an ID:
+
+```sh
+flash restore --at "2026-12-22 11:30" app.py
+```
+
+This picks the newest copy saved at or before that time. The time is **UTC**, so take 3 hours
+off Kenya time (2:30 pm in Nairobi is `11:30`).
+
+Not sure? Put the copy in a new, separate folder and look at it first:
+
+```sh
+flash restore ID --to ../recovered
+```
+
+More help: [recovering work](docs/RECOVERY.md).
+
+### If something looks wrong
+
+**It says `flash: command not found`.** Paste the line for your computer, press **Enter**,
+then close the terminal and open it again.
+
+Mac:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Linux:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+```
+
+**`flash doctor` mentions `sh -c` or `bash -c`.** Some programs can run Git in a way that skips
+Flash. To cover an AI agent, start it through Flash, for example `flash run -- claude`.
+
+**You want to remove Flash.** Type `flash uninstall`. Your saved copies are kept.
+
+<details>
+<summary>For developers: build from source instead (Rust 1.91 or newer)</summary>
 
 ```sh
 cargo install --locked --git https://github.com/Greatman62k/flash.git --bin flash
 flash setup
-```
-
-Then reload your shell and protect a project:
-
-```sh
 exec $SHELL -l
-cd your-project
-flash on        # saves the first snapshot and starts the watcher
-flash doctor    # checks that protection is working
 ```
+
+</details>
 
 More detail, including pinning versions and containers: [docs/INSTALL.md](docs/INSTALL.md).
 

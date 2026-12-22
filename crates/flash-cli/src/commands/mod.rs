@@ -20,6 +20,7 @@ pub mod restore;
 mod restore_note;
 pub mod run;
 pub mod setup;
+mod snapshot_id;
 pub mod status;
 mod status_headline;
 pub mod undo;
@@ -85,7 +86,7 @@ pub enum Command {
 
     /// Restore a snapshot by id or --at time, in place or into --to DIR.
     Restore {
-        /// Snapshot id, or workspace-relative paths when --at is used.
+        /// Snapshot id (8 or more characters), or workspace-relative paths when --at is used.
         #[arg(value_name = "ID_OR_PATH")]
         targets: Vec<OsString>,
         /// Restore the newest snapshot at or before this time (Unix seconds/ms or UTC date/time).

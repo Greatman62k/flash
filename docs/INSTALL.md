@@ -4,26 +4,132 @@ This page was moved out of the main README without changes to its content, so th
 
 ## Installation and first run
 
-Prebuilt binaries are available for Linux x86_64 and macOS arm64/x86_64. You need Git, `curl`, and
-`sha256sum` or `shasum -a 256`. Download the installer, inspect it, then run it:
+Flash works on **Linux** (64-bit Intel or AMD) and **Mac**. It does not work on Windows.
+You need Git and `curl` installed.
+
+### Step 1: Open a terminal
+
+The terminal is the app where you type commands. On a Mac, open the app called **Terminal**.
+On Linux, look for **Terminal** in your apps.
+
+### Step 2: Install Flash
+
+Copy this whole line, paste it into the terminal, and press **Enter**:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Greatman62k/flash/main/install.sh -o install.sh
-less install.sh
-sh install.sh
-flash setup          # once per machine: wrapper, shell hooks, run shims, home registration and service
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Greatman62k/flash/main/install.sh -o install.sh && sh install.sh && ~/.local/bin/flash setup
 ```
 
+This downloads the installer, installs Flash and sets it up. Setup may ask you a question or two.
+For each one, type `y` for yes and press **Enter**. Pressing **Enter** alone means no.
+
+The question that starts with **"Start a new login shell now"** switches Flash on in this
+terminal, so say `y` and you do not need to close it.
+
+Want to check the installer before running it? [Read install.sh](../install.sh).
+
+### Step 3: Only if you were not asked, or you said no
+
+Close the terminal and open it again.
+
+### Step 4: Turn Flash on for your project
+
+Try it on a practice folder or a copy of your project first. Type `cd ` (with a space after it),
+drag your project folder into the terminal window, and press **Enter**. Then type these, one at
+a time, pressing **Enter** after each:
+
+```sh
+flash on
+flash doctor
+```
+
+`flash on` saves a first copy of your project. `flash doctor` checks your setup.
+
+### If an AI agent or Git deletes your work
+
+In the same project folder, type:
+
+```sh
+flash undo
+```
+
+Flash shows what will change and asks first. Type `y` and press **Enter**.
+
+`flash undo` only reverses the **last** risky Git command.
+
+### To choose exactly what comes back
+
+First, list your saved copies. The newest is at the top:
+
+```sh
+flash log
+```
+
+Each line starts with a short ID, then how long ago it was saved, then what happened.
+A line ending in `git checkout app.py` holds your files as they were **just before** that
+command. (To see the copies of one file only, type `flash log app.py`.)
+
+Copy the ID. Then type this, with your ID in place of `ID` and your file name in place of
+`app.py`:
+
+```sh
+flash restore ID app.py
+```
+
+Read what will change, type `y` and press **Enter**. Only that file is restored. If you leave
+out the file name, the **whole project** goes back to that copy.
+
+**Only know the time?** You can bring back one file as it was then, without an ID:
+
+```sh
+flash restore --at "2026-12-22 11:30" app.py
+```
+
+This picks the newest copy saved at or before that time. The time is **UTC**, so take 3 hours
+off Kenya time (2:30 pm in Nairobi is `11:30`).
+
+Not sure? Put the copy in a new, separate folder and look at it first:
+
+```sh
+flash restore ID --to ../recovered
+```
+
+More help: [recovering work](RECOVERY.md).
+
+### If something looks wrong
+
+**It says `flash: command not found`.** Paste the line for your computer, press **Enter**,
+then close the terminal and open it again.
+
+Mac:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Linux:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+```
+
+**`flash doctor` mentions `sh -c` or `bash -c`.** Some programs can run Git in a way that skips
+Flash. To cover an AI agent, start it through Flash, for example `flash run -- claude`.
+
+**You want to remove Flash.** Type `flash uninstall`. Your saved copies are kept.
+
+### For developers
+
 The installer verifies the release checksum and installs to `~/.local/bin/flash` without requiring
-root or editing shell files. To pin a release, set `FLASH_VERSION` (for example
-`FLASH_VERSION=v0.1.0 sh install.sh`). If `~/.local/bin` is not on your `PATH`, add it or run
-`~/.local/bin/flash setup`.
+root or editing shell files (`flash setup` does write shell startup files). You also need `sha256sum`
+or `shasum -a 256`. To pin a release, set `FLASH_VERSION` (for example
+`FLASH_VERSION=v0.1.0 sh install.sh`).
 
 On success, `flash setup` prints the exact `flash home:` path where Flash keeps its local state and
 snapshots. Later, `flash status` prints both the Flash home and the current project's vault path;
 `flash status --json` exposes them as `flash_home` and `vault`.
 
-Alternative: build from source with Rust 1.91 or newer:
+To build from source instead, use Rust 1.91 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/Greatman62k/flash.git --bin flash

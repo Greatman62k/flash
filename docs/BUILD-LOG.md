@@ -366,3 +366,11 @@ Test first: added `tests/uninstall_binary.rs::binary_uninstall_tells_how_to_dele
 ## 2026-12-22 — Show users where Flash stores local data
 
 Tests first: extended `tests/status_cli.rs` to assert both `flash home:` and the expected per-project `vault:` paths in text and JSON when no vault exists; the new test passed against the already-implemented status fields. Existing tests assert the same fields for a protected project, and `setup_ui.rs` verifies setup prints its Flash home. Implementation: successful `flash setup` now prints the exact Flash home; `flash status` prints Flash home and current project vault in protected and no-vault states, and `status --json` includes `flash_home` and `vault`. README, INSTALL, HOW-IT-WORKS and REFERENCE now explain the on-disk layout and advise using `flash log`/`flash restore` rather than editing vault internals. Local focused tests passed; full `make check` pending. Not verified: CI or a real-user install after this change.
+
+## 2026-12-22 — readable `flash log` and short snapshot ids
+
+Agent: Claude (configured as claude-sonnet-5-6). Tests first: added four tests to `tests/restore_cli.rs`; three failed before the change and the piped-format test passed. Added terminal output to `flash log` and short-id lookup in `commands/snapshot_id.rs`. Then added a test that pastes a displayed time into `restore --at` (failed before) and fixed it. Run on Linux only; macOS and CI not run.
+
+## 2026-12-22 — Apply flash-restore-patch-v4
+
+Applied the supplied patch to make terminal `flash log` output easier to read (short IDs and relative ages), accept unique snapshot ID prefixes for restore, and make `restore --at` include the full displayed second. Updated the README and install guide for novice users. The new `restore_cli` tests (7/7) and `time` tests (8/8) passed, followed by full local `make check` (fmt, clippy, all workspace targets). Not verified: macOS or CI for this patch; not committed/pushed yet at time of this log entry.

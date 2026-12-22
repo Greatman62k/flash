@@ -26,6 +26,24 @@ pub fn parse_time_ms(input: &str) -> Result<u64> {
     parse_utc(trimmed)
 }
 
+/// Parse an `--at` value as the last millisecond it names.
+///
+/// Times are shown to the second, so a time typed to the second (or less) takes
+/// in that whole second. A value given in milliseconds is exact.
+pub fn parse_at_ms(input: &str) -> Result<u64> {
+    let time_ms = parse_time_ms(input)?;
+    let trimmed = input.trim();
+    let in_milliseconds = trimmed
+        .parse::<u64>()
+        .is_ok_and(|value| value >= MILLISECOND_THRESHOLD);
+    let has_fraction = trimmed.contains('.');
+    Ok(if in_milliseconds || has_fraction {
+        time_ms
+    } else {
+        time_ms.saturating_add(999)
+    })
+}
+
 /// Format Unix milliseconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC, milliseconds truncated).
 ///
 /// The text is accepted by [`parse_time_ms`], so it can be pasted into `--at`.
@@ -51,6 +69,21 @@ pub fn format_age_ms(ms: u64) -> String {
         3600..=86_399 => format!("{}h", seconds / 3600),
         _ => format!("{}d", seconds / 86_400),
     }
+}
+
+/// Format an age for `flash log`: `30s ago`, `5m ago`, `2h 40m ago`, `2d 6h ago`.
+pub fn format_ago_ms(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let (major, minor) = match seconds {
+        0..=3599 => return format!("{} ago", format_age_ms(ms)),
+        3600..=86_399 => ((seconds / 3600, 'h'), (seconds % 3600 / 60, 'm')),
+        _ => ((seconds / 86_400, 'd'), (seconds % 86_400 / 3600, 'h')),
+    };
+    let rest = match minor {
+        (0, _) => String::new(),
+        (value, unit) => format!(" {value}{unit}"),
+    };
+    format!("{}{}{rest} ago", major.0, major.1)
 }
 
 fn parse_utc(input: &str) -> Result<u64> {
