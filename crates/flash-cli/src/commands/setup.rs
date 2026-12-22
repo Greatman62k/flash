@@ -237,6 +237,10 @@ pub(crate) fn run_setup_for_home(
             paths.flash_home.join("bin/git").display()
         ),
     )?;
+    let _ = ui.styled_line(
+        Tone::Muted,
+        format_args!("  flash home: {}", paths.flash_home.display()),
+    )?;
     if no_service {
         let _ = ui.styled_line(
             Tone::Warn,

@@ -12,7 +12,7 @@ This page was moved out of the main README without changes to its content, so th
 | `flash setup --system` | Install only `/usr/local/bin/git` for fresh non-interactive shells (run with sudo) |
 | `flash run -- <command>` | Run an agent or command with the wrapper, run shims, `BASH_ENV` and the registered home active |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, last check age, capture lag, disk use, skipped files and Git-bypass warnings (`--json` available) |
+| `flash status` | Health, Flash home and project vault paths, last check age, capture lag, disk use, skipped files and Git-bypass warnings (`--json` available) |
 | `flash daemon` | Run the filesystem timeline watcher in the foreground (normally started by the service or a supervisor); successful guarded Git commands warn when its heartbeat is stale, because ordinary filesystem changes are not being captured |
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off) |

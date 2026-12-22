@@ -37,6 +37,16 @@ If you run agents on real projects, you have either lost work this way or you ar
 | 🎞️ **Timeline** | A background watcher records file changes as they happen, so work deleted by a plain script or `rm` can come back too. |
 | ⏪ **Recover** | `flash undo` reverses the last risky command. `flash restore` reaches anything earlier. Restores are verified, and the state before a restore is saved first. |
 
+## Where your data lives
+
+Flash keeps all data locally in its **Flash home**. `flash setup` prints the exact `flash home:` path
+when setup completes, and `flash status` shows both that path and the current project's `vault:` path.
+With `flash status --json`, these are the `flash_home` and `vault` fields. Each project's vault is
+under `<flash home>/projects/<project-id>/` and contains Flash's snapshot store; it is not meant to
+be edited by hand. Use `flash log` to inspect history or `flash restore <id> --to <empty-directory>`
+to extract a snapshot as ordinary files. The registered home is authoritative, so setting
+`FLASH_HOME` later does not redirect an already-set-up installation.
+
 Flash covers what Git does not: uncommitted files, untracked files and ignored files such as `.env`.
 It runs entirely on your machine. There is no cloud, no account and no AI in the protection path.
 
@@ -227,7 +237,7 @@ The full list: [docs/LIMITS.md](docs/LIMITS.md).
 |---|---|
 | `flash setup` | Install the wrapper, shell hooks, agent hooks and background service |
 | `flash on` / `off` | Start or stop protecting this project |
-| `flash status` | Health, last save, disk use and warnings |
+| `flash status` | Health, Flash home and project vault paths, last save, disk use and warnings |
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command |
 | `flash log [path]` | List snapshots or file versions |

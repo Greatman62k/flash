@@ -119,6 +119,8 @@ fn status_json_reports_protection_and_errors() {
             .to_string()
     );
     assert_eq!(value["skipped_files"][0], "huge.bin");
+    assert_eq!(value["flash_home"], home.display().to_string());
+    assert_eq!(value["vault"], vault_root.display().to_string());
     assert!(value["disk_bytes"].is_u64());
     assert!(value["free_bytes"].is_u64());
 

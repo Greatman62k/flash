@@ -201,6 +201,23 @@ fn setup_reports_when_no_coding_agents_are_detected() {
 }
 
 #[test]
+fn setup_prints_where_flash_keeps_its_data() {
+    let fixture = fixture();
+    let out = run_setup_with(&fixture, &fixture.user_home, true, None, None);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("flash home: {}", fixture.flash_home.display())),
+        "setup must tell the user where Flash keeps data:\n{text}"
+    );
+}
+
+#[test]
 fn setup_piped_output_stays_plain_without_step_lines_or_escapes() {
     let (out, _temp) = run_setup(false);
     assert!(

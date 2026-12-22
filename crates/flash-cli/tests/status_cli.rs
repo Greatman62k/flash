@@ -104,6 +104,14 @@ fn status_lists_skipped_timeline_files() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("flash: protected"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("flash home: {}", home.display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("vault: {}", vault_root.display())),
+        "{stdout}"
+    );
     assert!(stdout.contains("last check age:"), "{stdout}");
     assert!(stdout.contains("skipped files: 1"), "{stdout}");
     assert!(stdout.contains("big.bin"), "{stdout}");
@@ -111,6 +119,45 @@ fn status_lists_skipped_timeline_files() {
         !stdout.contains('\x1b'),
         "piped output must stay plain: {stdout}"
     );
+}
+
+#[test]
+fn status_without_a_vault_shows_flash_home_and_expected_vault_paths() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault_root = vault_path(&home, &workspace).expect("vault path");
+
+    let text = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .arg("status")
+        .output()
+        .expect("run status");
+    assert_eq!(text.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains(&format!("flash home: {}", home.display())),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("vault: {}", vault_root.display())),
+        "{stdout}"
+    );
+
+    let json = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["status", "--json"])
+        .output()
+        .expect("run status json");
+    assert_eq!(json.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).expect("status json");
+    assert_eq!(value["flash_home"], home.display().to_string());
+    assert_eq!(value["vault"], vault_root.display().to_string());
 }
 
 #[test]

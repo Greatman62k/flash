@@ -19,6 +19,10 @@ root or editing shell files. To pin a release, set `FLASH_VERSION` (for example
 `FLASH_VERSION=v0.1.0 sh install.sh`). If `~/.local/bin` is not on your `PATH`, add it or run
 `~/.local/bin/flash setup`.
 
+On success, `flash setup` prints the exact `flash home:` path where Flash keeps its local state and
+snapshots. Later, `flash status` prints both the Flash home and the current project's vault path;
+`flash status --json` exposes them as `flash_home` and `vault`.
+
 Alternative: build from source with Rust 1.91 or newer:
 
 ```sh

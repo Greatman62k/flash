@@ -35,6 +35,8 @@ fn run_status(json_output: bool) -> Result<u8> {
                 "exit_code": 1,
                 "reason": format!("no vault for {}", workspace.display()),
                 "workspace": json::path_value(&workspace),
+                "flash_home": json::path_value(&home),
+                "vault": json::path_value(&vault_root),
             });
             if !json::write_line(&value)? {
                 return Ok(0);
@@ -46,7 +48,13 @@ fn run_status(json_output: bool) -> Result<u8> {
             Tone::Fail,
             format_args!("flash: not protected: no vault for {}", workspace.display()),
         )?;
-        return Ok(if printed { 1 } else { 0 });
+        if !printed
+            || !ui.line(format_args!("  flash home: {}", home.display()))?
+            || !ui.line(format_args!("  vault: {}", vault_root.display()))?
+        {
+            return Ok(0);
+        }
+        return Ok(1);
     }
     let vault = Vault::open(&vault_root)?;
     let status = project_status(&vault, current_ms(), 5_000)?;
@@ -71,13 +79,21 @@ fn run_status(json_output: bool) -> Result<u8> {
         warnings.push(warning);
     }
     if json_output {
-        let value = status_json(&status, &headline, guard_blocked, &workspace, &warnings);
+        let value = status_json(
+            &status,
+            &headline,
+            guard_blocked,
+            &workspace,
+            &home,
+            &vault_root,
+            &warnings,
+        );
         if !json::write_line(&value)? {
             return Ok(0);
         }
         return Ok(headline.exit_code());
     }
-    if !print_status(&status, &headline, &warnings)? {
+    if !print_status(&status, &headline, &warnings, &home, &vault_root)? {
         return Ok(0);
     }
     Ok(headline.exit_code())
@@ -88,6 +104,8 @@ fn status_json(
     headline: &Headline,
     guard_blocked: bool,
     workspace: &std::path::Path,
+    home: &std::path::Path,
+    vault_root: &std::path::Path,
     warnings: &[String],
 ) -> Value {
     json!({
@@ -100,6 +118,8 @@ fn status_json(
         "guard_blocked": guard_blocked,
         "warnings": warnings,
         "workspace": json::path_value(workspace),
+        "flash_home": json::path_value(home),
+        "vault": json::path_value(vault_root),
         "last_snapshot_ms": status.last_snapshot_ms,
         "last_check_age_ms": status.last_check_age_ms,
         "capture_lag_ms": status.capture_lag_ms,
@@ -119,7 +139,13 @@ fn status_json(
     })
 }
 
-fn print_status(status: &ProjectStatus, headline: &Headline, warnings: &[String]) -> Result<bool> {
+fn print_status(
+    status: &ProjectStatus,
+    headline: &Headline,
+    warnings: &[String],
+    home: &std::path::Path,
+    vault_root: &std::path::Path,
+) -> Result<bool> {
     let mut ui = Ui::detect();
     if !ui.styled_line(headline.tone(), format_args!("{}", headline.line()))? {
         return Ok(false);
@@ -128,6 +154,11 @@ fn print_status(status: &ProjectStatus, headline: &Headline, warnings: &[String]
         if !ui.styled_line(Tone::Warn, format_args!("  warning: {warning}"))? {
             return Ok(false);
         }
+    }
+    if !ui.line(format_args!("  flash home: {}", home.display()))?
+        || !ui.line(format_args!("  vault: {}", vault_root.display()))?
+    {
+        return Ok(false);
     }
     match status.last_snapshot_ms {
         Some(last) => {
