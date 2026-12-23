@@ -85,8 +85,8 @@ out the file name, the **whole project** goes back to that copy.
 flash restore --at "2026-12-22 11:30" app.py
 ```
 
-This picks the newest copy saved at or before that time. The time is **UTC**, so take 3 hours
-off Kenya time (2:30 pm in Nairobi is `11:30`).
+This picks the newest copy saved at or before that time. The time is **UTC**. Convert your local
+time to UTC before entering it, accounting for daylight-saving time where applicable.
 
 Not sure? Put the copy in a new, separate folder and look at it first:
 

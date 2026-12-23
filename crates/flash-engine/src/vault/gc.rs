@@ -15,6 +15,11 @@ use crate::vault::tree::{EntryKind, Tree};
 /// Default retention window: seven days.
 pub const DEFAULT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Snapshots the background collector keeps however old the clock says they
+/// are. Age comes from the wall clock, so a forward jump (a wrong date, a
+/// flat clock battery, a resumed VM) makes the whole history look expired.
+pub const MIN_KEPT_SNAPSHOTS: usize = 100;
+
 /// How long a legacy pin file stays live without a lock to prove it.
 ///
 /// Older versions pinned a snapshot with a plain `pins/<id>` file and no OS
@@ -55,6 +60,19 @@ pub fn collect_garbage_keeping(
     retention_ms: u64,
     keep: &[ObjectId],
 ) -> Result<GcReport> {
+    collect_garbage_with_floor(vault, now_ms, retention_ms, keep, 0)
+}
+
+/// [`collect_garbage_keeping`], also retaining the `floor` newest snapshots in
+/// the HEAD chain whatever their age. Newest means nearest to HEAD, so the
+/// choice does not depend on the clock.
+pub fn collect_garbage_with_floor(
+    vault: &Vault,
+    now_ms: u64,
+    retention_ms: u64,
+    keep: &[ObjectId],
+    floor: usize,
+) -> Result<GcReport> {
     let _lock = vault.lock()?;
     let entries = history(vault)?;
     let latest_guard = entries
@@ -64,8 +82,9 @@ pub fn collect_garbage_keeping(
     for (index, entry) in entries.iter().enumerate() {
         let recent = entry.snapshot.time_ms.saturating_add(retention_ms) >= now_ms;
         let latest = index == 0;
+        let within_floor = index < floor;
         let required_to_reach_guard = latest_guard.is_some_and(|guard_index| index <= guard_index);
-        if recent || latest || required_to_reach_guard {
+        if recent || latest || within_floor || required_to_reach_guard {
             kept.insert(entry.id);
         }
     }

@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use flash_engine::{
-    ObjectId, RestorePreview, Vault, preview_restore_filtered, restore_in_place_filtered,
+    ObjectId, RestorePreview, Vault, preview_restore_filtered, restore_in_place,
+    restore_in_place_filtered,
 };
 use serde_json::{Value, json};
 
@@ -200,6 +201,18 @@ impl PairedUndo {
         self.partner.as_ref().map(|partner| partner.snapshot)
     }
 
+    /// The main repository's vault can take the safety copy its side needs.
+    pub(super) fn ensure_restore_possible(&self) -> Result<()> {
+        if let Some(partner) = &self.partner {
+            flash_engine::ensure_restore_possible(&partner.vault).map_err(|error| {
+                anyhow::anyhow!(
+                    "nothing was restored: the main repository's vault cannot take its safety copy: {error}"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Branch heads first (one Git transaction, checked against what the
     /// command left), then the main repository's record of the worktree.
     pub(super) fn restore_shared_side(&self) -> Result<SharedReport> {
@@ -298,4 +311,40 @@ fn open_partner(home: &Path, record: &PairRecord) -> Result<Partner> {
 
 fn short(oid: &str) -> String {
     oid.chars().take(9).collect()
+}
+
+/// Restore the shared side of a pair (branch heads, the main repository's
+/// record of the worktree), then this worktree's files. Two operations, not
+/// one: a failure of the second says the first was done.
+pub(super) fn restore_both(
+    vault: &Vault,
+    guard: ObjectId,
+    workspace: &std::path::Path,
+    paired: Option<&PairedUndo>,
+) -> Result<(flash_engine::RestoreReport, Option<SharedReport>)> {
+    if let Some(paired) = paired {
+        // Checked before a branch moves: refused later, the undo is half done.
+        flash_engine::ensure_restore_possible(vault)
+            .map_err(|error| anyhow::anyhow!("nothing was restored: {error}"))?;
+        paired.ensure_restore_possible()?;
+    }
+    let shared = paired.map(PairedUndo::restore_shared_side).transpose()?;
+    match restore_in_place(vault, guard, workspace, true) {
+        Ok(report) => Ok((report, shared)),
+        Err(error) => match &shared {
+            None => Err(error.into()),
+            Some(shared) => {
+                let cause = error.to_string();
+                Err(anyhow::Error::new(error).context(format!(
+                "this worktree's files were not restored ({cause}), but the shared side already was ({} branch head(s), {} path(s) of the main repository's record{}); the two checkouts may now disagree. Fix the cause, then run `flash undo --force` to finish",
+                shared.refs.len(),
+                shared.admin_restored + shared.admin_removed,
+                shared
+                    .partner_pre_restore
+                    .map(|id| format!("; main repository pre-restore snapshot {id}"))
+                    .unwrap_or_default()
+            )))
+            }
+        },
+    }
 }

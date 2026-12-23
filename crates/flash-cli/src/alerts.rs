@@ -8,6 +8,7 @@
 //! - the Git wrapper or `real-git` is missing from the home, or the wrapper no
 //!   longer leads to this Flash binary, or was swapped and put back between two
 //!   passes, or the system wrapper once seen is gone or redirected;
+//! - a shell file loses the managed hook block;
 //! - the home registration is missing, unreadable or names another home;
 //! - `events.log` records `off`, `allow-once`, `allow-once-used`,
 //!   `unprotected-run` or `home-mismatch`.
@@ -39,6 +40,7 @@ use crate::notify;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
 
+mod hooks;
 mod runs;
 mod wrapper;
 
@@ -87,12 +89,17 @@ pub struct Alerts {
     system_dir: Option<PathBuf>,
     /// How each watched wrapper looked on the last pass it looked right.
     identities: HashMap<&'static str, wrapper::Identity>,
+    /// The shell files watched for the hook `flash setup` writes.
+    hooks: hooks::ShellHooks,
 }
 
 impl Default for Alerts {
     fn default() -> Self {
         let mut alerts = Self::with_sink(Box::new(notify::send));
         alerts.watch_system_wrapper(crate::setup::system_bin_dir());
+        if let Ok(user_home) = crate::setup::home_dir() {
+            alerts.watch_shell_files(crate::setup::shell_files_for(&user_home));
+        }
         alerts
     }
 }
@@ -114,6 +121,7 @@ impl Alerts {
             save_warned: false,
             system_dir: None,
             identities: HashMap::new(),
+            hooks: hooks::ShellHooks::default(),
         }
     }
 
@@ -194,6 +202,7 @@ impl Alerts {
         self.home_problems(home, trust_dir);
         self.watch_home_wrapper(home);
         self.watch_system(home);
+        self.watch_shell_hooks(home);
         self.save_position(home);
     }
 

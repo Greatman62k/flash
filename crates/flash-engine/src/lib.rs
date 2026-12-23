@@ -13,6 +13,7 @@ pub mod vault;
 pub mod watch;
 pub mod workspace;
 
+pub use checkpoint::ensure_restore_possible;
 pub use checkpoint::{
     BuiltSnapshot, SnapshotBuildReport, build_snapshot, build_snapshot_report, checkpoint,
     commit_snapshot,
@@ -30,8 +31,9 @@ pub use restore::{
 pub use status::{ProjectStatus, project_status};
 pub use types::{ObjectId, Snapshot, SnapshotKind};
 pub use vault::{
-    DEFAULT_RETENTION_MS, EntryKind, GcReport, ObjectKind, SnapshotPin, StatCache, Tree, TreeEntry,
-    Vault, VaultLock, collect_garbage, collect_garbage_keeping,
+    DEFAULT_RETENTION_MS, EntryKind, GcReport, MIN_KEPT_SNAPSHOTS, ObjectKind, SnapshotPin,
+    StatCache, Tree, TreeEntry, Vault, VaultLock, collect_garbage, collect_garbage_keeping,
+    collect_garbage_with_floor,
 };
 pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{

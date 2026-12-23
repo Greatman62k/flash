@@ -8,6 +8,8 @@ use std::path::Path;
 
 /// Free-space floor for protected writes.
 pub const FREE_SPACE_FLOOR: u64 = 2 * 1024 * 1024 * 1024;
+/// Free-space floor for the safety copy taken before a restore or undo.
+pub const RESTORE_FREE_SPACE_FLOOR: u64 = 256 * 1024 * 1024;
 
 /// Create a directory tree with private directory permissions.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {

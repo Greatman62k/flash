@@ -319,3 +319,30 @@ fn gc_keeping_retains_listed_snapshots_even_outside_the_retained_chain() {
     restore_to_new_dir(&vault, listed, &restored).expect("restore listed");
     assert_eq!(fs::read(restored.join("file.txt")).expect("read"), b"A");
 }
+
+#[test]
+fn a_floor_keeps_the_newest_snapshots_when_the_clock_jumps_forward() {
+    use flash_engine::vault::gc::collect_garbage_with_floor;
+
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let ids: Vec<_> = (0..5)
+        .map(|index| {
+            fs::write(workspace.join("file.txt"), format!("v{index}")).expect("write");
+            checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("checkpoint")
+        })
+        .collect();
+
+    // `u64::MAX` as "now" makes every snapshot look expired.
+    let report = collect_garbage_with_floor(&vault, u64::MAX, DEFAULT_RETENTION_MS, &[], 3)
+        .expect("gc with a floor");
+
+    assert_eq!(report.kept_snapshots, 3);
+    assert_eq!(history(&vault).expect("history").len(), 3);
+    assert!(vault.read_snapshot(ids[1]).is_err());
+    let restored = temp.path().join("restored");
+    restore_to_new_dir(&vault, ids[2], &restored).expect("restore the oldest kept");
+    assert_eq!(fs::read(restored.join("file.txt")).expect("read"), b"v2");
+}

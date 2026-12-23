@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use flash_engine::{
-    DEFAULT_RETENTION_MS, GcReport, Vault, WatchConfig, WatcherHandle, collect_garbage_keeping,
+    DEFAULT_RETENTION_MS, GcReport, MIN_KEPT_SNAPSHOTS, Vault, WatchConfig, WatcherHandle,
+    collect_garbage_with_floor,
 };
 
 use crate::alerts::Alerts;
@@ -258,7 +259,7 @@ fn spawn_gc(state: &mut DaemonState, home: &Path, vault_root: &Path, now: Instan
     let root = vault_root.to_path_buf();
     let home = home.to_path_buf();
     thread::spawn(move || {
-        let _ = tx.send(collect_with_pair_roots(&home, &root));
+        let _ = tx.send(collect_with_pair_roots(&home, &root, current_time_ms()));
     });
     state.gc_runs.insert(vault_root.to_path_buf(), rx);
     state.last_gc.insert(vault_root.to_path_buf(), now);
@@ -268,13 +269,19 @@ fn spawn_gc(state: &mut DaemonState, home: &Path, vault_root: &Path, now: Instan
 /// other vaults name, then drop this vault's own records whose snapshot is
 /// gone. If the pair records cannot be read the pass is skipped: collecting
 /// without them could remove a snapshot a worktree undo needs.
-fn collect_with_pair_roots(home: &Path, root: &Path) -> Result<GcReport, String> {
+fn collect_with_pair_roots(home: &Path, root: &Path, now_ms: u64) -> Result<GcReport, String> {
     let keep = pair::partner_snapshots_for(home, root).map_err(|error| {
         format!("could not read pair records, so nothing was collected: {error:#}")
     })?;
     let vault = Vault::open(root).map_err(|error| error.to_string())?;
-    let report = collect_garbage_keeping(&vault, current_time_ms(), DEFAULT_RETENTION_MS, &keep)
-        .map_err(|error| error.to_string())?;
+    let report = collect_garbage_with_floor(
+        &vault,
+        now_ms,
+        DEFAULT_RETENTION_MS,
+        &keep,
+        MIN_KEPT_SNAPSHOTS,
+    )
+    .map_err(|error| error.to_string())?;
     pair::prune_records(root).map_err(|error| format!("{error:#}"))?;
     Ok(report)
 }
@@ -377,9 +384,28 @@ mod tests {
         Vault::create(&main_vault).expect("create vault");
         fs::write(worktree_pairs.join("c".repeat(64)), b"{ damaged").expect("damaged record");
 
-        let error = collect_with_pair_roots(&home, &main_vault).expect_err("must not collect");
+        let error = collect_with_pair_roots(&home, &main_vault, 0).expect_err("must not collect");
         assert!(error.contains("nothing was collected"), "{error}");
         assert!(error.contains("pair record"), "{error}");
+    }
+
+    #[test]
+    fn a_forward_clock_jump_does_not_empty_the_history() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let root = home.join("projects").join("aaaa");
+        let vault = Vault::create(&root).expect("create vault");
+        for index in 0..4 {
+            fs::write(workspace.join("file.txt"), format!("v{index}")).expect("write");
+            let kind = flash_engine::SnapshotKind::Auto;
+            flash_engine::checkpoint(&vault, &workspace, kind, None).expect("checkpoint");
+        }
+
+        collect_with_pair_roots(&home, &root, u64::MAX).expect("collect");
+
+        assert_eq!(history(&vault).expect("history").len(), 4);
     }
 
     #[test]
@@ -434,6 +460,16 @@ mod tests {
         };
         let old_id = vault.put_snapshot(&old).expect("put old snapshot");
         flash_engine::commit_snapshot(&vault, old_id).expect("commit old snapshot");
+        let mut parent = old_id;
+        for time_ms in 1..100 {
+            let filler = flash_engine::Snapshot {
+                parent: Some(parent),
+                time_ms,
+                ..old.clone()
+            };
+            parent = vault.put_snapshot(&filler).expect("put filler");
+            flash_engine::commit_snapshot(&vault, parent).expect("commit filler");
+        }
         fs::write(workspace.join("file.txt"), b"latest").expect("write latest");
         let latest =
             flash_engine::checkpoint(&vault, &workspace, flash_engine::SnapshotKind::Auto, None)

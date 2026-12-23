@@ -89,6 +89,7 @@ pub fn unsupported_reason(resolved_args: &[OsString], config: &GitConfig) -> Opt
         "cherry-pick",
         "revert",
         "am",
+        "apply",
         "commit",
     ];
     let index = global_options(resolved_args).len();
@@ -99,6 +100,12 @@ pub fn unsupported_reason(resolved_args: &[OsString], config: &GitConfig) -> Opt
         return Some("this Git command is outside the linked-worktree paired-operation allowlist");
     }
     let args = &resolved_args[index + 1..];
+
+    if command == "apply" && apply_can_write_elsewhere(args) {
+        return Some(
+            "this `git apply` option can write outside this worktree, which the paired checkpoint does not cover",
+        );
+    }
 
     // A rebase with --update-refs deliberately moves other local branches too.
     // The pair record only reverts the branch checked out before/after this
@@ -128,6 +135,21 @@ pub fn unsupported_reason(resolved_args: &[OsString], config: &GitConfig) -> Opt
     }
 
     None
+}
+
+/// `--unsafe-paths` lets a patch name files anywhere, and
+/// `--build-fake-ancestor` writes a file at whatever path it is given. Every
+/// argument is looked at, also after `--`, which another option can take as its
+/// value.
+fn apply_can_write_elsewhere(args: &[OsString]) -> bool {
+    args.iter().any(|argument| {
+        let bytes = argument.as_encoded_bytes();
+        let name = bytes.split(|byte| *byte == b'=').next().unwrap_or(bytes);
+        std::str::from_utf8(name).is_ok_and(|option| {
+            option_matches(option, "--unsafe-paths")
+                || option_matches(option, "--build-fake-ancestor")
+        })
+    })
 }
 
 fn bool_option_override(args: &[OsString], name: &str) -> Option<bool> {

@@ -20,6 +20,9 @@ mod verified;
 mod verified_tests;
 
 pub use cache::StatCache;
-pub use gc::{DEFAULT_RETENTION_MS, GcReport, collect_garbage, collect_garbage_keeping};
+pub use gc::{
+    DEFAULT_RETENTION_MS, GcReport, MIN_KEPT_SNAPSHOTS, collect_garbage, collect_garbage_keeping,
+    collect_garbage_with_floor,
+};
 pub use objects::{ObjectKind, SnapshotPin, Vault, VaultLock};
 pub use tree::{EntryKind, Tree, TreeEntry};

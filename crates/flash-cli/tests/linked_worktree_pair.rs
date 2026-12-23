@@ -448,3 +448,9 @@ fn the_main_repositorys_own_undo_never_picks_up_a_partner_snapshot() {
     assert!(text.contains("no guarded command"), "{text}");
     assert_eq!(m.read("dirty.txt"), "uncommitted in main");
 }
+
+#[path = "linked_worktree_pair/apply.rs"]
+mod apply;
+
+#[path = "linked_worktree_pair/no_room.rs"]
+mod no_room;

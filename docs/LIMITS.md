@@ -6,6 +6,7 @@ This page was moved out of the main README without changes to its content, so th
 
 - Calling `/usr/bin/git` or using a Git library skips the Git wrapper. `flash setup` installs agent pre-command hooks for supported coding agents that catch shell commands (including absolute `/usr/bin/git`) before they run; `flash run -- <agent>` and `sudo flash setup --system` cover PATH-based Git in clean environments. Hooks never cover library calls (libgit2), agents with hooks disabled, an agent that ignores a block, or unsupported agents.
 - Non-interactive `bash -c` and `sh -c` from a clean environment bypass the wrapper unless `BASH_ENV`/`PATH` is inherited, a system wrapper exists, or the command runs under `flash run`. Bash does not read startup files for `bash -c`; `sh` (dash on Ubuntu) ignores `BASH_ENV` entirely, so it is protected only when `PATH` is inherited. Set `BASH_ENV` to the `env.sh` printed by `flash setup` in the parent environment: on Linux usually `~/.local/share/flash/env.sh`, on macOS usually `$HOME/Library/Application Support/flash/env.sh`, or `$FLASH_HOME/env.sh` when `FLASH_HOME` is set. `flash doctor` reports each shell invocation mode separately.
+- The background service notifies you once when a shell file loses Flash's hook block, or the block inside it is changed. It only warns: it does not put the block back or block anything, and it says nothing while it is not running (it checks again when it starts).
 - A file written continuously (for example a dev-server log) can make a guarded command block, and can make a timeline save fail until writes stop: the checkpoint retries when the workspace changes while it is being saved, and if writes do not stop it fails (the Git command does not run; `flash status` reports the watcher degraded).
 - On filesystems without cloning (for example ext4), the first snapshot is a full copy and uses about the project's size in disk space.
 - `flash status` warns when the repository's HEAD reflog shows a file-changing Git operation (`reset`, `checkout`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`) with no Guard checkpoint before it, because that suggests Git ran outside the wrapper. It only considers operations after the oldest snapshot in the vault, so pre-enrolment history is ignored. It is best effort and read-only: it cannot see operations that leave no reflog entry (`git checkout -- <file>`, `git restore`, `git clean`), and it matches a reflog entry to a Guard checkpoint by time and command label, so an unusual sequence, or an operation in the same second as the oldest snapshot, can miss or misattribute one. The warning appears in the text output and in the `warnings` array of `flash status --json`.
@@ -26,6 +27,7 @@ This page was moved out of the main README without changes to its content, so th
   timeline stores them like any other file. On filesystems without cloning, each new version of a
   large file is a full copy, so a file that changes often can use disk quickly; `flash limit SIZE`
   caps the vault and the 2 GiB free-space floor stops checkpoints before the disk fills.
+- A restore or undo needs 256 MiB free for its safety copy, less than the 2 GiB other checkpoints need. It then writes the files back with no size check in advance: if the disk fills part-way, the restore stops and names the pre-restore snapshot; free space and restore again. A vault size limit (`flash limit`) still blocks restores. An undo in a linked worktree can stop half done if space is very tight (see HOW-IT-WORKS).
 - `flash on` exits non-zero and prints `baseline saved; watcher not active` when the daemon has not
   reconciled the project yet. When no daemon is running but the Git wrapper is installed and guarded
   commands are not blocked in this checkout, the status is 4, the same as `flash status` for guard only
@@ -36,7 +38,9 @@ This page was moved out of the main README without changes to its content, so th
   tied together by a record in the worktree's vault. The main repository must already be protected (`flash on`
   there); Flash never enrols or switches it on, and blocks the command, naming the main repository, when it
   is off or has no vault. These commands are supported: `reset`, `clean`, `checkout`, `switch`, `restore`,
-  `rm`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am` and `commit`. Everything else that the guard
+  `rm`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`, `apply` and `commit`. `git apply` with
+  `--unsafe-paths` or `--build-fake-ancestor` stays blocked, because both can write outside the worktree.
+  Everything else that the guard
   would checkpoint (`gc`, `prune`, `reflog expire`, `update-ref`, `branch -D`, `stash`, `push`, `fetch`, `worktree`,
   ...) stays blocked there, because it can delete objects or other branches, or touches shared state Flash
   cannot put back. `flash undo` in the worktree reverses both sides: the worktree's files, the worktree's `HEAD`,

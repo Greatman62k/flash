@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::platform;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::objects::{BlobBatch, CapturedBlob};
@@ -143,7 +142,7 @@ fn build_snapshot_report_with_modes(
     policy: &ScanPolicy,
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<SnapshotBuildReport> {
-    ensure_free_space(vault.root())?;
+    disk::ensure_free_space(vault.root(), kind)?;
     crate::vault::quota::ensure_under_limit(vault)?;
     let cache_path = vault.root().join("cache");
     let mut cache = StatCache::load_or_new(&cache_path);
@@ -621,22 +620,8 @@ fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
     name.to_string_lossy().as_bytes().to_vec()
 }
 
-fn ensure_free_space(path: &Path) -> Result<()> {
-    let available = platform::available_bytes(path).map_err(|error| Error::Io {
-        action: "check free space at",
-        path: path.to_path_buf(),
-        source: error,
-    })?;
-    if available < platform::FREE_SPACE_FLOOR {
-        return Err(Error::LowDiskSpace {
-            path: path.to_path_buf(),
-            available,
-            required: platform::FREE_SPACE_FLOOR,
-        });
-    }
-    Ok(())
-}
-
+mod disk;
+pub use disk::ensure_restore_possible;
 #[cfg(test)]
 mod consistency_tests;
 

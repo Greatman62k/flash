@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use flash_engine::{
     ObjectId, RestorePreview, Vault, earlier_guard_snapshots, latest_guard_snapshot,
-    preview_restore, restore_in_place,
+    preview_restore,
 };
 use serde_json::json;
 
@@ -12,7 +12,7 @@ use crate::time::format_age_ms;
 use crate::trust;
 
 use super::prompt::{confirm, print_preview};
-use super::undo_pair::{PairedUndo, SharedReport};
+use super::undo_pair::{PairedUndo, restore_both};
 use super::undo_snapshot::{GuardInfo, stale_message, unprotected_boundary};
 
 /// Guarded commands this close together are treated as one burst worth pointing out.
@@ -84,7 +84,18 @@ fn guard_is_read_only(label: Option<&str>) -> bool {
     let Some(subcommand) = crate::bypass::guard_subcommand(command) else {
         return false;
     };
-    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand)
+    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand) || is_report_only_apply(subcommand, command)
+}
+
+/// `git apply` that only reports on a patch. It is still checkpointed, so it
+/// must not hide the command before it from `flash undo`.
+fn is_report_only_apply(subcommand: &str, command: &str) -> bool {
+    let has = |option: &str| command.split_whitespace().any(|word| word == option);
+    subcommand == "apply"
+        && !has("--apply")
+        && ["--stat", "--numstat", "--summary", "--check"]
+            .iter()
+            .any(|option| has(option))
 }
 
 fn select_undo_target(
@@ -279,33 +290,6 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Restore the shared side of a pair (branch heads, the main repository's
-/// record of the worktree), then this worktree's files. Two operations, not
-/// one: a failure of the second says the first was done.
-fn restore_both(
-    vault: &Vault,
-    guard: ObjectId,
-    workspace: &std::path::Path,
-    paired: Option<&PairedUndo>,
-) -> Result<(flash_engine::RestoreReport, Option<SharedReport>)> {
-    let shared = paired.map(PairedUndo::restore_shared_side).transpose()?;
-    match restore_in_place(vault, guard, workspace, true) {
-        Ok(report) => Ok((report, shared)),
-        Err(error) => match &shared {
-            None => Err(error.into()),
-            Some(shared) => Err(anyhow::Error::new(error).context(format!(
-                "this worktree's files were not restored, but the shared side already was ({} branch head(s), {} path(s) of the main repository's record{}); the two checkouts may now disagree",
-                shared.refs.len(),
-                shared.admin_restored + shared.admin_removed,
-                shared
-                    .partner_pre_restore
-                    .map(|id| format!("; main repository pre-restore snapshot {id}"))
-                    .unwrap_or_default()
-            ))),
-        },
-    }
-}
-
 fn print_pair_plan(ui: &mut Ui, paired: &PairedUndo) -> Result<()> {
     if let Some(partner) = paired.partner_snapshot() {
         let _ = ui.styled_line(
@@ -391,6 +375,11 @@ mod tests {
             "guard: git -c color.ui=always log"
         )));
         assert!(guard_is_read_only(Some("guard: git diff --stat [paired]")));
+        assert!(guard_is_read_only(Some("guard: git apply --check p")));
+        assert!(!guard_is_read_only(Some("guard: git apply p")));
+        assert!(!guard_is_read_only(Some(
+            "guard: git apply --stat --apply p"
+        )));
         assert!(!guard_is_read_only(Some("guard: git reset --hard")));
         assert!(!guard_is_read_only(Some("guard: git branch -D feature")));
         assert!(!guard_is_read_only(Some("guard: alias")));

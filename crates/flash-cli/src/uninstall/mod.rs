@@ -152,6 +152,7 @@ fn remove_installed_files(paths: &UninstallPaths, report: &mut UninstallReport) 
         "real-git.verified",
         "SERVICE_SKIPPED",
         "SYSTEM_WRAPPER",
+        "SHELL_HOOKS",
     ] {
         let path = home.join(name);
         if remove_file_if_exists(&path)? {

@@ -513,3 +513,6 @@ fn daemon_detects_a_stale_saved_real_git_executable() {
 
 #[path = "alerts_runs_tests.rs"]
 mod runs_and_missed;
+
+#[path = "alerts_hooks_tests.rs"]
+mod hooks;

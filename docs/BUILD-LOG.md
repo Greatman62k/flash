@@ -369,8 +369,16 @@ Tests first: extended `tests/status_cli.rs` to assert both `flash home:` and the
 
 ## 2026-12-22 — readable `flash log` and short snapshot ids
 
-Agent: Claude (configured as claude-sonnet-5-6). Tests first: added four tests to `tests/restore_cli.rs`; three failed before the change and the piped-format test passed. Added terminal output to `flash log` and short-id lookup in `commands/snapshot_id.rs`. Then added a test that pastes a displayed time into `restore --at` (failed before) and fixed it. Run on Linux only; macOS and CI not run.
+Patch supplied by the owner; per-task agent/model attribution was not recorded. Tests first: the patch adds four tests to `tests/restore_cli.rs`; three are intended to fail before the change and the piped-format test is a regression check. Added terminal output to `flash log` and short-id lookup in `commands/snapshot_id.rs`. Then added a test that pastes a displayed time into `restore --at` (failed before) and fixed it. Local verification: full `make check` passes on Linux. Not verified: macOS CI for this patch.
 
 ## 2026-12-22 — Apply flash-restore-patch-v4
 
 Applied the supplied patch to make terminal `flash log` output easier to read (short IDs and relative ages), accept unique snapshot ID prefixes for restore, and make `restore --at` include the full displayed second. Updated the README and install guide for novice users. The new `restore_cli` tests (7/7) and `time` tests (8/8) passed, followed by full local `make check` (fmt, clippy, all workspace targets). Not verified: macOS or CI for this patch; not committed/pushed yet at time of this log entry.
+
+## 2026-12-23 — keep a minimum history if the clock jumps
+
+Patch supplied by the owner; per-task agent/model attribution was not recorded. The patch includes `a_forward_clock_jump_does_not_empty_the_history` and updates `daemon_schedules_garbage_collection` to build more than 100 newer snapshots. Added a 100-snapshot floor to daemon garbage collection. The test-first chronology was not independently verifiable from the supplied patch. Local verification: full `make check` passes on Linux. Not verified: macOS CI for this patch.
+
+## 2026-12-23 — hook warning, `git apply` in linked worktrees, restore on a low disk
+
+Patch supplied by the owner; per-task agent/model attribution was not recorded. The patch includes tests for shell-hook removal alerts, linked-worktree `git apply` and its unsafe options, and paired-undo preflight checks. The test-first chronology was not independently verifiable from the supplied patch. The patch notes a small-tmpfs case where linked-worktree undo moved a branch before failing for space; it adds preflight checks before anything moves. Local verification: full `make check` passes on Linux. Not verified: macOS CI for this patch.
