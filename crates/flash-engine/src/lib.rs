@@ -21,7 +21,7 @@ pub use checkpoint::{
 pub use error::{Error, Result};
 pub use history::{
     HistoryEntry, PathHistoryEntry, earlier_guard_snapshots, history, history_for_path,
-    latest_guard_snapshot, snapshot_at_or_before,
+    latest_guard_snapshot, latest_repository_snapshot, snapshot_at_or_before,
 };
 pub use restore::{
     RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,
@@ -31,9 +31,9 @@ pub use restore::{
 pub use status::{ProjectStatus, project_status};
 pub use types::{ObjectId, Snapshot, SnapshotKind};
 pub use vault::{
-    DEFAULT_RETENTION_MS, EntryKind, GcReport, MIN_KEPT_SNAPSHOTS, ObjectKind, SnapshotPin,
-    StatCache, Tree, TreeEntry, Vault, VaultLock, collect_garbage, collect_garbage_keeping,
-    collect_garbage_with_floor,
+    DEFAULT_RETENTION_MS, EntryKind, Floor, GcReport, MIN_KEPT_ACTIVE_DAYS, MIN_KEPT_SNAPSHOTS,
+    ObjectKind, SnapshotPin, StatCache, Tree, TreeEntry, Vault, VaultLock, collect_garbage,
+    collect_garbage_keeping, collect_garbage_with_floor,
 };
 pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{

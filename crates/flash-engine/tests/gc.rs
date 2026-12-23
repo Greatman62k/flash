@@ -3,12 +3,14 @@
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-use flash_engine::SnapshotKind;
 use flash_engine::checkpoint::checkpoint;
 use flash_engine::history::{history, latest_guard_snapshot};
 use flash_engine::restore::restore_to_new_dir;
 use flash_engine::vault::Vault;
-use flash_engine::vault::gc::{DEFAULT_RETENTION_MS, collect_garbage};
+use flash_engine::vault::gc::{
+    DEFAULT_RETENTION_MS, Floor, MIN_KEPT_ACTIVE_DAYS, collect_garbage, collect_garbage_with_floor,
+};
+use flash_engine::{ObjectId, Snapshot, SnapshotKind, build_snapshot, commit_snapshot};
 use tempfile::tempdir;
 
 #[test]
@@ -125,7 +127,7 @@ fn two_pins_for_same_snapshot_survive_until_both_are_dropped() {
 fn stale_pin_for_missing_snapshot_is_cleaned_without_aborting_gc() {
     let temp = tempdir().expect("temp dir");
     let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
-    let missing = flash_engine::ObjectId::from_content(b"missing snapshot");
+    let missing = ObjectId::from_content(b"missing snapshot");
     let pin = vault
         .root()
         .join("pins")
@@ -309,7 +311,7 @@ fn gc_keeping_retains_listed_snapshots_even_outside_the_retained_chain() {
     let head = checkpoint(&vault, &workspace, SnapshotKind::Auto, None).expect("head");
 
     // A missing id in the list is tolerated and does not fail the pass.
-    let missing = flash_engine::ObjectId::from_content(b"not a snapshot");
+    let missing = ObjectId::from_content(b"not a snapshot");
     collect_garbage_keeping(&vault, u64::MAX, 0, &[listed, missing]).expect("gc keeping");
     assert!(vault.read_snapshot(head).is_ok());
     assert!(vault.read_snapshot(unlisted).is_err());
@@ -322,8 +324,6 @@ fn gc_keeping_retains_listed_snapshots_even_outside_the_retained_chain() {
 
 #[test]
 fn a_floor_keeps_the_newest_snapshots_when_the_clock_jumps_forward() {
-    use flash_engine::vault::gc::collect_garbage_with_floor;
-
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(&workspace).expect("create workspace");
@@ -336,7 +336,11 @@ fn a_floor_keeps_the_newest_snapshots_when_the_clock_jumps_forward() {
         .collect();
 
     // `u64::MAX` as "now" makes every snapshot look expired.
-    let report = collect_garbage_with_floor(&vault, u64::MAX, DEFAULT_RETENTION_MS, &[], 3)
+    let floor = Floor {
+        snapshots: 3,
+        active_days: 0,
+    };
+    let report = collect_garbage_with_floor(&vault, u64::MAX, DEFAULT_RETENTION_MS, &[], floor)
         .expect("gc with a floor");
 
     assert_eq!(report.kept_snapshots, 3);
@@ -345,4 +349,73 @@ fn a_floor_keeps_the_newest_snapshots_when_the_clock_jumps_forward() {
     let restored = temp.path().join("restored");
     restore_to_new_dir(&vault, ids[2], &restored).expect("restore the oldest kept");
     assert_eq!(fs::read(restored.join("file.txt")).expect("read"), b"v2");
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A vault whose history has one snapshot at each of `days`, oldest first.
+fn history_on_days(days: &[u64]) -> (tempfile::TempDir, Vault, Vec<ObjectId>) {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(workspace.join("file.txt"), b"content").expect("write");
+    let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
+    let root = build_snapshot(&vault, &workspace, SnapshotKind::Auto, None)
+        .expect("build")
+        .root_tree;
+    let mut ids: Vec<ObjectId> = Vec::new();
+    for day in days {
+        let snapshot = Snapshot {
+            root,
+            parent: ids.last().copied(),
+            time_ms: day * DAY_MS,
+            kind: SnapshotKind::Auto,
+            label: None,
+        };
+        let id = vault.put_snapshot(&snapshot).expect("put");
+        commit_snapshot(&vault, id).expect("commit");
+        ids.push(id);
+    }
+    (temp, vault, ids)
+}
+
+/// Collect as if the clock had jumped far ahead, and return what is left,
+/// oldest first.
+fn kept_after_a_jump(vault: &Vault) -> Vec<ObjectId> {
+    let floor = Floor {
+        snapshots: 0,
+        active_days: MIN_KEPT_ACTIVE_DAYS,
+    };
+    collect_garbage_with_floor(vault, u64::MAX, DEFAULT_RETENTION_MS, &[], floor).expect("gc");
+    let mut ids: Vec<_> = history(vault)
+        .expect("history")
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    ids.reverse();
+    ids
+}
+
+#[test]
+fn the_last_seven_active_days_survive_a_forward_clock_jump() {
+    // Gaps between the days are idle time, which does not count against them.
+    let (_temp, vault, ids) = history_on_days(&[1, 2, 3, 10, 20, 21, 30, 40, 40, 41]);
+
+    // Days 3, 10, 20, 21, 30, 40 and 41 are the last seven with any snapshot.
+    assert_eq!(kept_after_a_jump(&vault), ids[2..]);
+}
+
+#[test]
+fn snapshots_dated_in_the_future_use_up_only_one_day() {
+    let (_temp, vault, ids) = history_on_days(&[1, 2, 3, 4, 5, 6, 7, 9_000, 9_000, 9_000]);
+
+    assert_eq!(kept_after_a_jump(&vault), ids[1..]);
+}
+
+#[test]
+fn a_clock_set_back_does_not_push_real_days_out_of_order() {
+    // The newest snapshots are dated 1970: they are still the newest written.
+    let (_temp, vault, ids) = history_on_days(&[50, 51, 52, 53, 54, 55, 56, 0, 0]);
+
+    assert_eq!(kept_after_a_jump(&vault), ids[1..]);
 }

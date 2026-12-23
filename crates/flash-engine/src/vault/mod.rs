@@ -21,8 +21,8 @@ mod verified_tests;
 
 pub use cache::StatCache;
 pub use gc::{
-    DEFAULT_RETENTION_MS, GcReport, MIN_KEPT_SNAPSHOTS, collect_garbage, collect_garbage_keeping,
-    collect_garbage_with_floor,
+    DEFAULT_RETENTION_MS, Floor, GcReport, MIN_KEPT_ACTIVE_DAYS, MIN_KEPT_SNAPSHOTS,
+    collect_garbage, collect_garbage_keeping, collect_garbage_with_floor,
 };
 pub use objects::{ObjectKind, SnapshotPin, Vault, VaultLock};
 pub use tree::{EntryKind, Tree, TreeEntry};

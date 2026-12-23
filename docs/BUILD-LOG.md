@@ -382,3 +382,15 @@ Patch supplied by the owner; per-task agent/model attribution was not recorded. 
 ## 2026-12-23 — hook warning, `git apply` in linked worktrees, restore on a low disk
 
 Patch supplied by the owner; per-task agent/model attribution was not recorded. The patch includes tests for shell-hook removal alerts, linked-worktree `git apply` and its unsafe options, and paired-undo preflight checks. The test-first chronology was not independently verifiable from the supplied patch. The patch notes a small-tmpfs case where linked-worktree undo moved a branch before failing for space; it adds preflight checks before anything moves. Local verification: full `make check` passes on Linux. Not verified: macOS CI for this patch.
+
+## 2026-12-23 — timeline saves Git history
+
+Patch supplied by the owner; per-task agent/model attribution was not independently recorded. The patch notes a set of 14 CLI tests that failed both with and without its change; this was not reproduced or identified in this checkout. Local verification after applying the combined patch: `make check` passes on Linux, including the timeline Git-history tests. Not verified: macOS, CI, or a system-wrapper install.
+
+## 2026-12-23 — untracked source in build folders
+
+Patch supplied by the owner; per-task agent/model attribution was not independently recorded. The patch reports a manual daemon test that removed `build/` and recovered an untracked file; I did not run that manual scenario. The included `timeline_keep` test passed as part of local `make check`. Not verified: macOS or CI.
+
+## 2026-12-23 — keep the last 7 active days
+
+Patch supplied by the owner; per-task agent/model attribution was not independently recorded. The added garbage-collection tests passed as part of local `make check`. Not verified: macOS, CI, or a real system clock change.

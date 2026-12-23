@@ -17,10 +17,26 @@ This page was moved out of the main README without changes to its content, so th
   is still saved and `flash undo` prints its `flash restore <id>` command. Use `flash undo` for the
   last command and `flash restore` to reach earlier ones. Restoring an earlier checkpoint restores the
   whole workspace to that point, so it recovers everything later chained commands removed.
-- The timeline skips `.git`, `node_modules`, `target` and similar build folders. A folder is
-  skipped by name at any depth (`packages/app/build/` as well as `build/`), so a new, untracked file
-  inside one is not in the timeline; a file that is merely named `build` is not a folder and is
-  kept. Tracked files inside skipped folders are still included. Guard checkpoints include them.
+- Cleanup reads the wall clock. If it jumps forward, the newest 100 snapshots and the last 7 days with
+  any saves are still kept; older history can be removed early. Snapshots saved while the date is
+  wrong count as a day of their own, so several different wrong dates can push real days out.
+- The timeline saves `.git`, so commits survive `rm -rf .git`. Work newer than the last save (normally
+  under a second or two) is still lost. If Git keeps writing while a save runs, files are saved without
+  it, `.git` stays at its last good copy, and `flash status` reports the watcher degraded until a save
+  succeeds; retries can be up to 10 seconds apart. `git gc` rewrites pack files, and each new pack
+  takes new space in the vault. Only Git metadata inside the project is covered.
+- A whole-project restore of a timeline snapshot writes `.git` only when the repository is missing (or
+  has no `HEAD`), so it never moves your branches back. To replace a damaged `.git`, name it:
+  `flash restore <id> .git`. With `--exact`, repositories nested inside the project are treated as
+  before: their files are not in the set being restored, so they are removed (the pre-restore
+  snapshot keeps them).
+- The timeline skips `node_modules`, `target` and similar build folders, by name at any depth
+  (`packages/app/build/` as well as `build/`); a file that is merely named `build` is kept. Inside
+  `build`, `dist` and `target`, files Git tracks are saved, and so are untracked files Git does not
+  ignore. The list is refreshed every 10 seconds, so a brand-new file there that is deleted sooner can
+  be missed; later edits are saved as usual. Ignored files there are not saved, nor are untracked
+  files in a project Git cannot read, or inside a repository nested in one of these folders.
+  Tracked files inside skipped folders are still included. Guard checkpoints include them.
   Unix sockets and FIFOs are also skipped (and left untouched by restore) only under Flash's built-in
   excluded directories; elsewhere they remain unsupported and block a checkpoint. The status
   skipped-file count includes these tolerated special files. Large files are not skipped: the

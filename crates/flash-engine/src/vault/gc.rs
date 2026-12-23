@@ -20,6 +20,37 @@ pub const DEFAULT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// flat clock battery, a resumed VM) makes the whole history look expired.
 pub const MIN_KEPT_SNAPSHOTS: usize = 100;
 
+/// Days with at least one snapshot that the background collector keeps however
+/// old the clock says they are. A hundred snapshots can cover only minutes of
+/// busy editing, so a count alone does not protect recent work.
+pub const MIN_KEPT_ACTIVE_DAYS: usize = 7;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// What a collection keeps whatever the clock says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Floor {
+    /// Newest snapshots to keep.
+    pub snapshots: usize,
+    /// Newest distinct UTC days, in the order written, whose snapshots are kept.
+    pub active_days: usize,
+}
+
+impl Floor {
+    /// How many entries, newest first, this floor protects.
+    fn depth(self, entries: &[HistoryEntry]) -> usize {
+        let mut days = HashSet::new();
+        let on_active_days = entries
+            .iter()
+            .take_while(|entry| {
+                days.insert(entry.snapshot.time_ms / DAY_MS);
+                days.len() <= self.active_days
+            })
+            .count();
+        self.snapshots.max(on_active_days)
+    }
+}
+
 /// How long a legacy pin file stays live without a lock to prove it.
 ///
 /// Older versions pinned a snapshot with a plain `pins/<id>` file and no OS
@@ -60,29 +91,29 @@ pub fn collect_garbage_keeping(
     retention_ms: u64,
     keep: &[ObjectId],
 ) -> Result<GcReport> {
-    collect_garbage_with_floor(vault, now_ms, retention_ms, keep, 0)
+    collect_garbage_with_floor(vault, now_ms, retention_ms, keep, Floor::default())
 }
 
-/// [`collect_garbage_keeping`], also retaining the `floor` newest snapshots in
-/// the HEAD chain whatever their age. Newest means nearest to HEAD, so the
+/// [`collect_garbage_keeping`], also retaining what `floor` protects. That
 /// choice does not depend on the clock.
 pub fn collect_garbage_with_floor(
     vault: &Vault,
     now_ms: u64,
     retention_ms: u64,
     keep: &[ObjectId],
-    floor: usize,
+    floor: Floor,
 ) -> Result<GcReport> {
     let _lock = vault.lock()?;
     let entries = history(vault)?;
     let latest_guard = entries
         .iter()
         .position(|entry| entry.snapshot.kind == SnapshotKind::Guard);
+    let protected = floor.depth(&entries);
     let mut kept = HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let recent = entry.snapshot.time_ms.saturating_add(retention_ms) >= now_ms;
         let latest = index == 0;
-        let within_floor = index < floor;
+        let within_floor = index < protected;
         let required_to_reach_guard = latest_guard.is_some_and(|guard_index| index <= guard_index);
         if recent || latest || within_floor || required_to_reach_guard {
             kept.insert(entry.id);

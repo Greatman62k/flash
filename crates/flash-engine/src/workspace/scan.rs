@@ -17,7 +17,7 @@ use crate::workspace::tracked::TrackedIndex;
 pub struct ScanPolicy {
     /// Directory names skipped during the walk.
     pub skip_directories: Vec<OsString>,
-    /// Files tracked by Git. Inside a skipped directory only these files are kept.
+    /// Inside a skipped directory only these files are kept.
     pub tracked_files: Vec<PathBuf>,
     /// Skip Git lock files under `.git`.
     pub skip_git_locks: bool,

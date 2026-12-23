@@ -42,3 +42,15 @@ Without `--to`, `restore` writes into the project. It saves the current state fi
 failure occurs after a restore has started changing files, the workspace can be partially modified;
 the error names the pre-restore snapshot and prints the `flash restore <id> --yes` recovery command.
 Restore is recoverable, but it is not an atomic filesystem transaction.
+
+## The `.git` folder was deleted
+
+Run `flash status`. When `.git` is missing and Flash has a copy, it prints the command:
+
+```sh
+flash restore <id> .git
+```
+
+Then run `git fsck` and `git log`. If the copy was caught part-way through the damage, pick an
+earlier snapshot from `flash log .git`. If you have already run `git init` again, `flash status`
+stays quiet; take the ID from `flash log .git`.

@@ -196,7 +196,7 @@ fn timeline_skips_excluded_directories_but_keeps_tracked_files() {
     assert!(restored.join("node_modules/pkg/tracked.js").is_file());
     assert!(!restored.join("node_modules/pkg/index.js").exists());
     assert!(!restored.join("target").exists());
-    assert!(!restored.join(".git").exists());
+    assert!(restored.join(".git/HEAD").is_file(), "Git history is saved");
 }
 
 /// The skip list matches a directory by name at any depth, so a nested

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use flash_engine::{
-    DEFAULT_RETENTION_MS, GcReport, MIN_KEPT_SNAPSHOTS, Vault, WatchConfig, WatcherHandle,
-    collect_garbage_with_floor,
+    DEFAULT_RETENTION_MS, Floor, GcReport, MIN_KEPT_ACTIVE_DAYS, MIN_KEPT_SNAPSHOTS, Vault,
+    WatchConfig, WatcherHandle, collect_garbage_with_floor,
 };
 
 use crate::alerts::Alerts;
@@ -279,7 +279,10 @@ fn collect_with_pair_roots(home: &Path, root: &Path, now_ms: u64) -> Result<GcRe
         now_ms,
         DEFAULT_RETENTION_MS,
         &keep,
-        MIN_KEPT_SNAPSHOTS,
+        Floor {
+            snapshots: MIN_KEPT_SNAPSHOTS,
+            active_days: MIN_KEPT_ACTIVE_DAYS,
+        },
     )
     .map_err(|error| error.to_string())?;
     pair::prune_records(root).map_err(|error| format!("{error:#}"))?;
@@ -304,7 +307,8 @@ fn spawn_tracked_refresh(
     let home = home.to_path_buf();
     let workspace = workspace.to_path_buf();
     thread::spawn(move || {
-        let result = project::tracked_files(&home, &workspace).map_err(|error| error.to_string());
+        let result =
+            project::timeline_keep_files(&home, &workspace).map_err(|error| error.to_string());
         let _ = tx.send(result);
     });
     state.tracked_refreshes.insert(vault_root.to_path_buf(), rx);
@@ -343,7 +347,7 @@ fn tracked_files_with_timeout(home: &Path, workspace: &Path) -> Result<Vec<PathB
     let workspace = workspace.to_path_buf();
     let display = workspace.clone();
     thread::spawn(move || {
-        let _ = tx.send(project::tracked_files(&home, &workspace));
+        let _ = tx.send(project::timeline_keep_files(&home, &workspace));
     });
     rx.recv_timeout(TRACKED_LOOKUP_TIMEOUT)
         .map_err(|_| anyhow!("timed out reading tracked files in {}", display.display()))?
@@ -461,10 +465,11 @@ mod tests {
         let old_id = vault.put_snapshot(&old).expect("put old snapshot");
         flash_engine::commit_snapshot(&vault, old_id).expect("commit old snapshot");
         let mut parent = old_id;
-        for time_ms in 1..100 {
+        for index in 1..100 {
+            // Ten snapshots a day, so day 0 is older than the active days kept.
             let filler = flash_engine::Snapshot {
                 parent: Some(parent),
-                time_ms,
+                time_ms: index / 10 * 24 * 60 * 60 * 1000,
                 ..old.clone()
             };
             parent = vault.put_snapshot(&filler).expect("put filler");

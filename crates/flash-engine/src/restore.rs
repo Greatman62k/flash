@@ -1,6 +1,7 @@
 //! Snapshot preview and restore.
 
 mod fs;
+mod timeline;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -137,6 +138,7 @@ pub fn preview_restore_filtered(
     let mut files = Vec::new();
     collect_files(vault, snapshot.root, Path::new(""), &filter, &mut files)?;
     ensure_matches(snapshot_id, &filter, &files)?;
+    timeline::keep_live_repositories(&mut files, snapshot.kind, workspace, &filter);
     let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
         .iter()
         .map(|file| (file.path.clone(), file.kind))
@@ -270,6 +272,7 @@ pub fn restore_in_place_filtered(
     let _lock = vault.lock()?;
     let mut relaxed = relax_unreadable_directories(workspace)?;
     wait_for_git_locks(workspace)?;
+    timeline::keep_live_repositories(&mut files, snapshot.kind, workspace, &filter);
     let pre_restore_snapshot = checkpoint_locked_with_modes(
         vault,
         workspace,

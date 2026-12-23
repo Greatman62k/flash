@@ -21,6 +21,9 @@ use crate::workspace::ScanPolicy;
 mod burst_tests;
 mod config;
 mod events;
+mod git_state;
+#[cfg(test)]
+mod git_state_tests;
 mod incremental;
 #[cfg(test)]
 mod incremental_tests;
@@ -33,6 +36,7 @@ mod targets;
 #[cfg(test)]
 mod tree_save_tests;
 pub use config::WatchConfig;
+pub(crate) use git_state::git_dir_of;
 use set::WatchSet;
 pub use status::WatcherStatus;
 
@@ -861,18 +865,69 @@ fn save_if_changed_events(
         max_file_bytes: (config.max_timeline_bytes != u64::MAX)
             .then_some(config.max_timeline_bytes),
     };
-    let Some(previous_root) = previous_root.filter(|_| !full) else {
-        return save_full_tree(vault, workspace, &policy);
+    let event_paths = git_state::whole_git_dirs(event_paths);
+    let previous = previous_root.filter(|_| !full);
+    let saved = save_tree(vault, workspace, previous, &event_paths, &policy);
+    if saved.is_err() {
+        // Git's files must not hold back everything else. The error is still
+        // returned, so the watcher reports it and tries again.
+        save_without_git(vault, workspace, previous_root, full, &event_paths, policy)?;
+    }
+    saved
+}
+
+/// Save incrementally on top of `previous`, or scan everything without one.
+fn save_tree(
+    vault: &Vault,
+    workspace: &Path,
+    previous: Option<ObjectId>,
+    event_paths: &[PathBuf],
+    policy: &ScanPolicy,
+) -> Result<SaveOutcome> {
+    let Some(previous) = previous else {
+        return save_full_tree(vault, workspace, policy);
     };
     let (root_tree, skipped_files) =
-        incremental::incremental_tree(vault, workspace, previous_root, event_paths, &policy)?;
-    if previous_root == root_tree {
+        incremental::incremental_tree(vault, workspace, previous, event_paths, policy)?;
+    if previous == root_tree {
         return Ok(SaveOutcome {
             snapshot: None,
             skipped_files,
         });
     }
     commit_auto_tree(vault, root_tree, skipped_files)
+}
+
+/// Save the workspace's files and keep the last saved `.git` as it was.
+fn save_without_git(
+    vault: &Vault,
+    workspace: &Path,
+    previous_root: Option<ObjectId>,
+    full: bool,
+    event_paths: &[PathBuf],
+    mut policy: ScanPolicy,
+) -> Result<()> {
+    if let Some(previous) = previous_root.filter(|_| !full) {
+        let others: Vec<PathBuf> = event_paths
+            .iter()
+            .filter(|path| git_dir_of(path).is_none())
+            .cloned()
+            .collect();
+        if !others.is_empty() {
+            save_tree(vault, workspace, Some(previous), &others, &policy)?;
+        }
+        return Ok(());
+    }
+    policy.skip_directories.push(".git".into());
+    let report = build_tree_report(vault, workspace, &policy)?;
+    let tree = match previous_root {
+        Some(previous) => git_state::with_previous_git(vault, report.root_tree, previous)?,
+        None => report.root_tree,
+    };
+    if previous_root != Some(tree) {
+        commit_auto_tree(vault, tree, report.skipped_files)?;
+    }
+    Ok(())
 }
 
 fn save_full_tree(vault: &Vault, workspace: &Path, policy: &ScanPolicy) -> Result<SaveOutcome> {

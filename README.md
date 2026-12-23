@@ -104,7 +104,7 @@ flowchart LR
 ```
 
 The **vault** stores files by their BLAKE3 hash, so identical content is saved once, and files are cloned instead of
-copied where the filesystem supports it. History is kept for 7 days, and at least the newest 100 snapshots, and cleaned up automatically. Details:
+copied where the filesystem supports it. History is cleaned up automatically after 7 days, but the newest 100 snapshots and the last 7 days with any saves are always kept. Details:
 [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 ## Install
@@ -353,7 +353,7 @@ Every command and flag: [docs/REFERENCE.md](docs/REFERENCE.md), or `flash --help
 
 **How much disk does it use?** On a filesystem with cloning (APFS, Btrfs, XFS with reflinks) new snapshots share
 data with your files. On others, such as ext4, the first snapshot is about the size of your project, and later
-snapshots only add what changed. History older than 7 days is removed (the newest 100 snapshots are always kept), and below 2 GiB of free disk Flash stops
+snapshots only add what changed. History older than 7 days is removed, except that the newest 100 snapshots and the last 7 days with any saves (UTC) are always kept. An idle project therefore keeps older history. Below 2 GiB of free disk Flash stops
 saving and says so. `flash undo` and `flash restore` keep working down to 256 MiB free.
 
 **Will it slow down Git?** Safe commands pass straight through, adding a few milliseconds (see Performance).

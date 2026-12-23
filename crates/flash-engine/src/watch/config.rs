@@ -11,6 +11,8 @@ pub struct WatchConfig {
     pub fallback_scan_interval: Duration,
     pub heartbeat_interval: Duration,
     pub skip_directories: Vec<OsString>,
+    /// Files kept even inside a skipped directory: those Git tracks, plus
+    /// any others the caller wants saved.
     pub tracked_files: Vec<PathBuf>,
     pub tracked_files_error: Option<String>,
     /// Regular files larger than this many bytes are left out of timeline
@@ -34,7 +36,6 @@ impl Default for WatchConfig {
                 ".next",
                 ".venv",
                 "__pycache__",
-                ".git",
             ]
             .into_iter()
             .map(OsString::from)

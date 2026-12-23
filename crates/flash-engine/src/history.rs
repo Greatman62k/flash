@@ -71,6 +71,32 @@ pub fn latest_guard_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
         .map(|entry| entry.id))
 }
 
+/// The newest snapshot holding a `.git` directory with a `HEAD` and objects.
+pub fn latest_repository_snapshot(vault: &Vault) -> Result<Option<ObjectId>> {
+    let mut seen = HashSet::new();
+    for entry in history(vault)? {
+        if seen.insert(entry.snapshot.root) && holds_repository(vault, entry.snapshot.root)? {
+            return Ok(Some(entry.id));
+        }
+    }
+    Ok(None)
+}
+
+fn holds_repository(vault: &Vault, root: ObjectId) -> Result<bool> {
+    let read = |id| Tree::decode(&vault.read_object(ObjectKind::Tree, id)?);
+    let root = read(root)?;
+    let Some(git) = root
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == b".git" && entry.kind() == EntryKind::Directory)
+    else {
+        return Ok(false);
+    };
+    let git = read(git.id())?;
+    let has = |name: &[u8]| git.entries().iter().any(|entry| entry.name() == name);
+    Ok(has(b"HEAD") && has(b"objects"))
+}
+
 /// Return Guard snapshots taken shortly before `guard`, newest first.
 ///
 /// `undo` reverses only the newest guarded command. When several risky commands

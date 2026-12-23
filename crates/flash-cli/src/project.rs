@@ -698,13 +698,31 @@ pub fn acquire_daemon_lock(flash_home: &Path) -> Result<DaemonLock> {
     }
 }
 
-/// Paths tracked by Git in a workspace.
-pub fn tracked_files(flash_home: &Path, workspace: &Path) -> Result<Vec<PathBuf>> {
+/// Directories the timeline skips that can also hold hand-written files.
+const BUILD_DIRECTORIES: [&str; 3] = ["build", "dist", "target"];
+
+/// Files the timeline keeps even inside a skipped directory: everything Git
+/// tracks, and untracked files in build directories that Git does not ignore.
+pub fn timeline_keep_files(flash_home: &Path, workspace: &Path) -> Result<Vec<PathBuf>> {
     let real_git = find_real_git(flash_home)?;
+    let mut files = ls_files(&real_git, workspace, &[])?;
+    let mut untracked = vec![
+        "--others".to_string(),
+        "--exclude-standard".to_string(),
+        "--".to_string(),
+    ];
+    untracked.extend(BUILD_DIRECTORIES.map(|name| format!(":(glob)**/{name}/**")));
+    files.extend(ls_files(&real_git, workspace, &untracked)?);
+    Ok(files)
+}
+
+fn ls_files(real_git: &Path, workspace: &Path, args: &[String]) -> Result<Vec<PathBuf>> {
     let output = Command::new(real_git)
         .arg("-C")
         .arg(workspace)
-        .args(["ls-files", "-z"])
+        // A background lookup must not start a program named in repo config.
+        .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
+        .args(args)
         .output()
         .context("run git ls-files")?;
     if !output.status.success() {
@@ -714,16 +732,13 @@ pub fn tracked_files(flash_home: &Path, workspace: &Path) -> Result<Vec<PathBuf>
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let mut files = Vec::new();
-    for bytes in output.stdout.split(|byte| *byte == 0) {
-        if bytes.is_empty() {
-            continue;
-        }
-        if let Ok(path) = path_from_bytes(bytes) {
-            files.push(path);
-        }
-    }
-    Ok(files)
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        // A trailing slash names a nested repository, not a file.
+        .filter(|bytes| !bytes.is_empty() && !bytes.ends_with(b"/"))
+        .filter_map(|bytes| path_from_bytes(bytes).ok())
+        .collect())
 }
 
 #[cfg(test)]

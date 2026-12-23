@@ -75,6 +75,9 @@ fn run_status(json_output: bool) -> Result<u8> {
     if let Some(warning) = external_git::warning_for(&home, &workspace) {
         warnings.push(warning.to_string());
     }
+    if let Some(warning) = super::lost_repository::warning(&vault, &workspace) {
+        warnings.push(warning);
+    }
     if let Some(warning) = crate::bypass::warning(&vault, &workspace) {
         warnings.push(warning);
     }
