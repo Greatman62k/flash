@@ -69,6 +69,8 @@ fn setup_doctor_env(temp: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, Pat
             .success()
     );
 
+    // Where fish is installed, a fully protected machine has it hooked too.
+    fs::create_dir_all(home.join(".config/fish")).expect("fish config");
     let paths = SetupPaths {
         flash_home: flash_home.clone(),
         real_git: find_git(),

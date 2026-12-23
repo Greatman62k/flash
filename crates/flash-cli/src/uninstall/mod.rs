@@ -8,9 +8,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -22,8 +20,6 @@ mod binary;
 mod purge;
 pub use binary::{BinaryOutcome, remove as remove_binary};
 pub use purge::purge_has_data;
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Progress reporting for the CLI's inline UI.
 pub trait Progress {
@@ -148,6 +144,7 @@ fn remove_installed_files(paths: &UninstallPaths, report: &mut UninstallReport) 
     let home = &paths.flash_home;
     for name in [
         "env.sh",
+        "env.fish",
         "real-git",
         "real-git.verified",
         "SERVICE_SKIPPED",
@@ -274,7 +271,15 @@ fn remove_shell_hooks(files: &[PathBuf], report: &mut UninstallReport) -> Result
         else {
             continue;
         };
-        write_shell_file(file, &updated)?;
+        // Flash created the fish file, so do not leave it behind empty.
+        let leftover = setup::fish::is_fish_file(file)
+            && updated.iter().all(u8::is_ascii_whitespace)
+            && !fs::symlink_metadata(file).is_ok_and(|metadata| metadata.is_symlink());
+        if leftover {
+            fs::remove_file(file).with_context(|| format!("remove {}", file.display()))?;
+        } else {
+            crate::user_file::write(file, &updated)?;
+        }
         report.shell_files.push(file.clone());
     }
     Ok(())
@@ -293,46 +298,6 @@ fn strip_managed_block(existing: &[u8]) -> Result<Option<Vec<u8>>> {
     out.extend_from_slice(&existing[..start]);
     out.extend_from_slice(&existing[end..]);
     Ok(Some(out))
-}
-
-fn write_shell_file(file: &Path, contents: &[u8]) -> Result<()> {
-    let metadata =
-        fs::symlink_metadata(file).with_context(|| format!("stat {}", file.display()))?;
-    if metadata.file_type().is_symlink() {
-        fs::write(file, contents).with_context(|| format!("write {}", file.display()))?;
-        return Ok(());
-    }
-    let parent = file
-        .parent()
-        .context("shell file has no parent directory")?;
-    let name = file
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("shellfile");
-    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".{name}.flash-uninstall.{}.{sequence}",
-        std::process::id()
-    ));
-    let written = (|| -> Result<()> {
-        let mut out = flash_engine::platform::create_temp_file(&temp)
-            .with_context(|| format!("create {}", temp.display()))?;
-        out.write_all(contents)
-            .with_context(|| format!("write {}", temp.display()))?;
-        flash_engine::platform::sync_file(&out)
-            .with_context(|| format!("sync {}", temp.display()))?;
-        drop(out);
-        fs::set_permissions(&temp, metadata.permissions())
-            .with_context(|| format!("set permissions on {}", temp.display()))?;
-        fs::rename(&temp, file).with_context(|| format!("replace {}", file.display()))?;
-        flash_engine::platform::sync_dir(parent)
-            .with_context(|| format!("sync {}", parent.display()))?;
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    written
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<bool> {

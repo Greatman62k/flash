@@ -20,7 +20,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install fish
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y fish
+          else
+            brew install fish
+          fi
       - run: make check
+        env:
+          FLASH_REQUIRE_FISH: "1"
 
   msrv:
     name: rust-1.91
@@ -30,7 +39,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.91.0
         with:
           components: rustfmt, clippy
+      - name: Install fish
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y fish
+          else
+            brew install fish
+          fi
       - run: make check
+        env:
+          FLASH_REQUIRE_FISH: "1"
 
   install-script:
     name: install.sh (${{ matrix.os }})

@@ -30,6 +30,9 @@ This page was moved out of the main README without changes to its content, so th
   `flash restore <id> .git`. With `--exact`, repositories nested inside the project are treated as
   before: their files are not in the set being restored, so they are removed (the pre-restore
   snapshot keeps them).
+- Fish is hooked through `~/.config/fish/conf.d/flash.fish`, only when fish's configuration folder exists at setup.
+  `XDG_CONFIG_HOME` is followed. A later `PATH` change in `config.fish` or `conf.d` can put another `git`
+  first; `flash doctor` probes `fish -c`, `-ic` and `-lc` and reports it.
 - The timeline skips `node_modules`, `target` and similar build folders, by name at any depth
   (`packages/app/build/` as well as `build/`); a file that is merely named `build` is kept. Inside
   `build`, `dist` and `target`, files Git tracks are saved, and so are untracked files Git does not

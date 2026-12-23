@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flash_engine::platform;
 
+pub(crate) mod fish;
+
 const MARKER_START: &str = "# >>> flash >>>";
 const MARKER_END: &str = "# <<< flash <<<";
 const SERVICE_SKIPPED_MARKER: &str = "SERVICE_SKIPPED";
@@ -115,6 +117,7 @@ pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
         login.push(home.join(".profile"));
     }
     files.extend(login);
+    files.extend(fish::hook_file(home));
     files
 }
 
@@ -220,14 +223,17 @@ pub(crate) fn setup_run_shims(paths: &SetupPaths) -> Result<()> {
 pub(crate) fn setup_env(paths: &SetupPaths) -> Result<()> {
     let bin_dir = ensure_layout(paths)?;
     let env_path = paths.flash_home.join("env.sh");
-    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)
+    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)?;
+    write_private(
+        &env_path.with_extension("fish"),
+        &fish::render_env_file(&paths.flash_home, &bin_dir)?,
+    )
 }
 
 pub(crate) fn setup_shell_hooks(paths: &SetupPaths) -> Result<()> {
     let env_path = paths.flash_home.join("env.sh");
-    let block = managed_block(&env_path)?;
     for file in &paths.shell_files {
-        install_managed_block(file, &block)?;
+        install_managed_block(file, &hook_block(file, &env_path)?)?;
     }
     Ok(())
 }
@@ -254,6 +260,13 @@ pub fn doctor_machine(paths: &SetupPaths, path_env: Option<&OsStr>) -> DoctorRep
 
     let mut env_problems = Vec::new();
     crate::commands::doctor::check_env_file(paths, &env_path, &mut env_problems);
+    if paths
+        .shell_files
+        .iter()
+        .any(|file| fish::is_fish_file(file))
+    {
+        fish::check_env_file(paths, &mut env_problems);
+    }
     report.add("Shell environment file", env_problems);
 
     if paths.shell_files.is_empty() {
@@ -338,6 +351,15 @@ pub(crate) fn managed_block(env_path: &Path) -> Result<Vec<u8>> {
     Ok(block)
 }
 
+/// The managed block in the syntax of the shell that reads `file`.
+pub(crate) fn hook_block(file: &Path, env_path: &Path) -> Result<Vec<u8>> {
+    if fish::is_fish_file(file) {
+        fish::managed_block(env_path)
+    } else {
+        managed_block(env_path)
+    }
+}
+
 fn install_managed_block(file: &Path, block: &[u8]) -> Result<()> {
     let existing = match fs::read(file) {
         Ok(bytes) => bytes,
@@ -347,15 +369,7 @@ fn install_managed_block(file: &Path, block: &[u8]) -> Result<()> {
     let updated = replace_or_append(&existing, block)
         .with_context(|| format!("update Flash hook in {}", file.display()))?;
     if updated != existing {
-        let symlink = fs::symlink_metadata(file)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if symlink {
-            // Preserve symlinked dotfiles by writing through the link.
-            fs::write(file, &updated).with_context(|| format!("write {}", file.display()))?;
-        } else {
-            crate::project::write_private_atomic(file, &updated)?;
-        }
+        crate::user_file::write(file, &updated)?;
     }
     Ok(())
 }

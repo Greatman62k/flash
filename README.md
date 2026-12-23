@@ -50,6 +50,23 @@ to extract a snapshot as ordinary files. The registered home is authoritative, s
 Flash covers what Git does not: uncommitted files, untracked files and ignored files such as `.env`.
 It runs entirely on your machine. There is no cloud, no account and no AI in the protection path.
 
+The background timeline skips some build and dependency folders, such as `node_modules`, and ignored files
+in `build`, `dist` and `target`. Checkpoints taken before risky Git commands include them. See
+[the exact limits](docs/LIMITS.md).
+
+### Secrets in snapshots
+
+Flash saves ignored files such as `.env`, and your `.git` folder. Copies are stored unencrypted in your Flash
+home with owner-only permissions. Root and anything running as you, including coding agents, can read them.
+
+Deleting or changing a key does not remove older copies. The newest 100 snapshots and the last 7 days with saves
+are kept however old they are, so a quiet project can hold an old key indefinitely. If a key may have been
+exposed, rotate it.
+
+To erase one project's history, find its `vault:` path with `flash status`, run `flash off`, delete that folder,
+then run `flash on`. This removes all of that history and saves your current files again. To remove Flash and all
+its saved data, run `flash uninstall --purge`. Neither removes restored copies or your own backups.
+
 ## See it work
 
 **A plain script deletes a file. No Git involved.**

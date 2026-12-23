@@ -27,6 +27,7 @@ mod syslog;
 pub mod time;
 pub mod trust;
 pub mod uninstall;
+mod user_file;
 
 /// The role the current process was launched as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

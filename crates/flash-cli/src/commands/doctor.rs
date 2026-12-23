@@ -9,9 +9,9 @@ use crate::json;
 use crate::output::{CheckState, Tone, Ui};
 use crate::project;
 use crate::setup::{
-    DoctorCheckState, DoctorReport, SetupPaths, doctor_machine, find_block, home_dir,
-    is_executable_file, managed_block, path_from_bytes, render_env_file, resolve_link_target,
-    shell_files_for, trim_newline,
+    DoctorCheckState, DoctorReport, SetupPaths, doctor_machine, find_block, home_dir, hook_block,
+    is_executable_file, path_from_bytes, render_env_file, resolve_link_target, shell_files_for,
+    trim_newline,
 };
 use std::ffi::OsStr;
 use std::fs;
@@ -317,14 +317,14 @@ pub(crate) fn check_env_file(paths: &SetupPaths, env_path: &Path, problems: &mut
 }
 
 pub(crate) fn check_shell_hooks(files: &[PathBuf], env_path: &Path, problems: &mut Vec<String>) {
-    let expected = match managed_block(env_path) {
-        Ok(block) => block,
-        Err(error) => {
-            problems.push(format!("cannot render Flash shell hook: {error}"));
-            return;
-        }
-    };
     for file in files {
+        let expected = match hook_block(file, env_path) {
+            Ok(block) => block,
+            Err(error) => {
+                problems.push(format!("cannot render Flash shell hook: {error}"));
+                return;
+            }
+        };
         match fs::read(file) {
             Ok(bytes) => match find_block(&bytes) {
                 Ok(Some((start, end))) if &bytes[start..end] == expected.as_slice() => {}

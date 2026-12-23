@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use super::Alerts;
 use crate::project;
-use crate::setup::{find_block, managed_block};
+use crate::setup::{find_block, hook_block};
 
 /// File in the Flash home naming the shell files seen with the hook, separated
 /// by NUL bytes.
@@ -71,15 +71,16 @@ impl Alerts {
     }
 
     pub(super) fn watch_shell_hooks(&mut self, home: &Path) {
-        let Ok(expected) = managed_block(&home.join("env.sh")) else {
-            return;
-        };
+        let env_path = home.join("env.sh");
         let record = home.join(HOOKS_RECORD);
         let recorded = recorded_files(&record);
         let mut keep = recorded.clone();
         let unrecorded = self.hooks.files.iter().filter(|f| !recorded.contains(f));
         let files: Vec<PathBuf> = recorded.iter().chain(unrecorded).cloned().collect();
         for file in files {
+            let Ok(expected) = hook_block(&file, &env_path) else {
+                continue;
+            };
             match hook_state(&file, &expected) {
                 Hook::Present => {
                     self.hooks.missed.remove(&file);

@@ -63,9 +63,14 @@ fn run_uninstall(system_home: bool, purge: bool, yes: bool, binary: bool) -> Res
     }
     let home = resolve_home(trust_dir.as_deref(), system_home, &mut ui)?;
     let user_home = setup::home_dir()?;
+    let mut shell_files = setup::shell_files_for(&user_home);
+    let default_fish = setup::fish::default_hook_file(&user_home);
+    if !shell_files.contains(&default_fish) && default_fish.is_file() {
+        shell_files.push(default_fish);
+    }
     let paths = UninstallPaths {
         flash_home: home.clone(),
-        shell_files: setup::shell_files_for(&user_home),
+        shell_files,
         user_home,
         current_exe: std::env::current_exe().context("find current executable")?,
     };

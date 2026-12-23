@@ -7,6 +7,7 @@ use super::{UninstallReport, remove_empty_dirs};
 
 const PURGE_FILES: &[&str] = &[
     "env.sh",
+    "env.fish",
     "real-git",
     "real-git.verified",
     "SERVICE_SKIPPED",

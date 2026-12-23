@@ -394,3 +394,27 @@ Patch supplied by the owner; per-task agent/model attribution was not independen
 ## 2026-12-23 — keep the last 7 active days
 
 Patch supplied by the owner; per-task agent/model attribution was not independently recorded. The added garbage-collection tests passed as part of local `make check`. Not verified: macOS, CI, or a real system clock change.
+
+## 2026-12-23 — fish shell hook, secrets and timeline notes
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. The patch adds fish startup hooks, doctor probes, uninstall cleanup, and README notes on stored secrets
+and timeline limits. Its supplied log reports 14 failing tests on both the patched and unmodified base; that
+result was not reproduced here. Local verification: `make check` passed on Linux. Fish is not installed on this
+host, so live fish-shell checks were skipped (the CI change installs fish and sets `FLASH_REQUIRE_FISH=1`). Not
+verified: macOS or CI for this patch.
+
+## 2026-12-23 — setup keeps user file and folder permissions
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. The supplied patch says `write_private_atomic` had changed user-owned shell files and service folders
+to private modes; it adds `user_file::write` and a mode-preservation test. Local verification: that test and full
+`make check` passed on Linux. Not verified: macOS (including LaunchAgents), CI, or live systemd behavior.
+
+## 2026-12-23 — fish review fixes
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds `XDG_CONFIG_HOME` handling, fish doctor probes, a warning for installed but unhooked fish, and
+fish-hook uninstall cleanup; CI installs fish and requires it. The added `fish` and `fish_doctor` tests passed
+locally, but live fish-shell branches skipped because fish is not installed here. Full local `make check` passed.
+Not verified: macOS, CI (including the new fish install step), or fish 4.

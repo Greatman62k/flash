@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::setup::fish;
 use crate::setup::{
     DoctorCheckState, DoctorReport, SetupPaths, home_dir, is_executable_file, path_from_bytes,
     trim_newline,
@@ -74,6 +75,24 @@ const PROBES: &[ProbeSpec] = &[
         args: &["-lc", "command -v git"],
         env: &[],
     },
+    ProbeSpec {
+        name: "fish (fish -c)",
+        program: "fish",
+        args: &["-c", "command -v git"],
+        env: &[],
+    },
+    ProbeSpec {
+        name: "Interactive fish (fish -ic)",
+        program: "fish",
+        args: &["-ic", "command -v git"],
+        env: &[],
+    },
+    ProbeSpec {
+        name: "Login fish (fish -lc)",
+        program: "fish",
+        args: &["-lc", "command -v git"],
+        env: &[],
+    },
 ];
 
 /// Add shell probe checks to the doctor report.
@@ -101,7 +120,26 @@ pub(crate) fn check_shells(
     };
     let bash_env = std::env::var_os("BASH_ENV");
     let wrapper = paths.flash_home.join("bin/git");
+    let fish_hooked = paths
+        .shell_files
+        .iter()
+        .any(|file| fish::is_fish_file(file));
+    if !fish_hooked && !paths.shell_files.is_empty() && find_program(&probe_path, "fish").is_some()
+    {
+        report.add_state(
+            "fish hook",
+            DoctorCheckState::Warn,
+            vec![format!(
+                "fish is installed but has no Flash hook, so it may run Git unguarded; create {} and run `flash setup`",
+                fish::config_dir(&home).display()
+            )],
+        );
+    }
     for spec in PROBES {
+        // Fish without a configuration folder has no hook to test.
+        if spec.program == "fish" && !fish_hooked {
+            continue;
+        }
         let Some(shell) = find_program(&probe_path, spec.program) else {
             report.add_state(spec.name, DoctorCheckState::Skip, Vec::new());
             continue;
@@ -310,6 +348,13 @@ fn run_shell_probe(
         command.env("BASH_ENV", value);
     }
     command.envs(extra_env.iter().copied());
+    // Fish reads its configuration from here; without it a probe could pass
+    // while the person's shells read a different folder.
+    if shell.file_name() == Some(OsStr::new("fish"))
+        && let Some(value) = std::env::var_os("XDG_CONFIG_HOME")
+    {
+        command.env("XDG_CONFIG_HOME", value);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run {}: {error}", shell.display()))?;

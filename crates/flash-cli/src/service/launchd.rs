@@ -40,7 +40,7 @@ pub fn install(flash_home: &Path, current_exe: &Path) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let contents = render(current_exe, flash_home)?;
-    crate::project::write_private_atomic(&path, contents.as_bytes())?;
+    crate::user_file::write(&path, contents.as_bytes())?;
     let _ = Command::new("launchctl")
         .args(["unload", "-w"])
         .arg(&path)
