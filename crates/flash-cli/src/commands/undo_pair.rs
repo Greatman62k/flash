@@ -18,6 +18,7 @@ use flash_engine::{
 use serde_json::{Value, json};
 
 use crate::guard::run::read_real_git;
+use crate::identity;
 use crate::pair::{self, PairRecord, RefRevert};
 
 /// What the second half of the undo will do.
@@ -329,7 +330,10 @@ pub(super) fn restore_both(
         paired.ensure_restore_possible()?;
     }
     let shared = paired.map(PairedUndo::restore_shared_side).transpose()?;
-    match restore_in_place(vault, guard, workspace, true) {
+    let restored = identity::keep_git_link(workspace, || {
+        restore_in_place(vault, guard, workspace, true)
+    })?;
+    match restored {
         Ok(report) => Ok((report, shared)),
         Err(error) => match &shared {
             None => Err(error.into()),

@@ -208,7 +208,7 @@ fn run_doctor() -> Result<DoctorReport> {
                 workspace.display()
             ));
         } else {
-            match Vault::open(&vault_root) {
+            match Vault::open(&vault_root).and_then(|vault| vault.harden().map(|()| vault)) {
                 Ok(vault) => match project_status(&vault, current_ms(), 5_000) {
                     Ok(status) => {
                         let guard_blocked =

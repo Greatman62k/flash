@@ -10,6 +10,7 @@ use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::events;
 use crate::guard::hint;
+use crate::identity;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
 
@@ -64,6 +65,15 @@ fn checkpoint_for_home(
     home: &Path,
     orders: &[OptionOrder],
 ) -> Result<()> {
+    let orders_targets = |order: &OptionOrder| target_paths(tool, current, args, *order);
+    // One reading of the command line per order the real tool may use; the
+    // command counts as touching what any of them says it touches.
+    let targets: Vec<_> = orders.iter().flat_map(orders_targets).collect();
+
+    // Before anything is judged by path, catch up with projects that moved.
+    let paths: Vec<&Path> = targets.iter().map(|target| target.path.as_path()).collect();
+    follow_moved_projects(home, current, &paths)?;
+
     let enrolled = project::enrolled_projects_report(home)?;
     if !enrolled.errors.is_empty() {
         bail!(
@@ -71,13 +81,6 @@ fn checkpoint_for_home(
             enrolled.errors.join("; ")
         );
     }
-
-    // One reading of the command line per order the real tool may use; the
-    // command counts as touching what any of them says it touches.
-    let targets: Vec<_> = orders
-        .iter()
-        .flat_map(|order| target_paths(tool, current, args, *order))
-        .collect();
 
     // The vault directory is also where the daemon discovers WORKSPACE. Once
     // it is deleted, it disappears from that listing, but the separate
@@ -128,6 +131,33 @@ fn checkpoint_for_home(
             continue;
         }
         checkpoint_project(tool, &project, &workspace)?;
+    }
+    Ok(())
+}
+
+/// Find enrolled projects that moved, looking where this command is about to
+/// act: the folder it runs in, each target, the folders above and directly
+/// inside it, and beside each project's old path.
+fn follow_moved_projects(home: &Path, current: &Path, targets: &[&Path]) -> Result<()> {
+    let projects = project::enrolled_projects_report(home)?.projects;
+    let followed = identity::follow_beside(home, projects.iter().map(|p| p.vault_root.as_path()));
+    if let Some(error) = followed.errors.into_iter().next() {
+        return Err(error);
+    }
+    let lost = followed.lost;
+    if lost.is_empty() {
+        return Ok(());
+    }
+    for target in targets.iter().copied().chain([current]) {
+        let children = fs::read_dir(target)
+            .into_iter()
+            .flatten()
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path());
+        for candidate in target.ancestors().map(Path::to_path_buf).chain(children) {
+            identity::follow_if_lost(home, &lost, &candidate)?;
+        }
     }
     Ok(())
 }

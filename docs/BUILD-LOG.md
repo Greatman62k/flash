@@ -418,3 +418,42 @@ recorded. It adds `XDG_CONFIG_HOME` handling, fish doctor probes, a warning for 
 fish-hook uninstall cleanup; CI installs fish and requires it. The added `fish` and `fish_doctor` tests passed
 locally, but live fish-shell branches skipped because fish is not installed here. Full local `make check` passed.
 Not verified: macOS, CI (including the new fish install step), or fish 4.
+
+## 2026-12-23 — Shell hooks skip a missing environment file
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds guarded loading for missing `env.sh` files and compatibility handling for earlier shell-hook blocks.
+It includes coverage in `hook_missing_env.rs`, `fish.rs` and the hook alert tests. The current combined worktree check
+result is recorded below; live Fish behavior was not exercised locally.
+
+## 2026-12-23 — Project identity follows a folder rename
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds a vault identity record and rename handling in the daemon, project lookup and file shims, with
+coverage in `tests/rename.rs` and daemon tests. The current combined worktree check result is recorded below.
+
+## 2026-12-23 — Enrolment before `flash run`
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds baseline enrolment for eligible Git projects before a `flash run` command starts, with coverage in
+`tests/run_enrol.rs`. The current combined worktree check result is recorded below.
+
+## 2026-12-24 — Hook enrolment and start-up cost changes
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds enrolment when an agent hook sees a shell command and retry handling for an interrupted first
+snapshot, and updates the benchmark notes. The current combined worktree check result is recorded below; timings were
+not independently re-measured in this review.
+
+## 2026-12-24 — Hook refusals and vault open performance
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds hook refusals for selected Flash state-changing commands and changes vault opening so object files
+are checked on use while `Vault::harden` performs the full walk. It also updates the related README and limit notes.
+The current combined worktree check result is recorded below; no live agent session or large-vault benchmark was run.
+
+## 2026-12-24 — CI result for `45f69dd`
+
+Pulled GitHub Actions run [51337764366](https://github.com/Greatman62k/flash/actions/runs/51337764366), head `45f69dd0383661fbc1da185a16f4ffc8279928a3`. `ubuntu-latest`, `rust-1.91`, and both macOS installer checks passed. `macos-latest` reached `make check`; `tests/fish.rs::a_fish_user_gets_the_wrapper_first_on_path` failed when it spawned `fish` with `PATH=/usr/bin:/bin`. Fish had been installed and its earlier version probe succeeded, but this clean child PATH excludes Homebrew's Fish binary, so the test failed with `No such file or directory`. This is a test-environment path issue, not a failure in the hook assertions. `macos-15-intel` failed before `make check`: Homebrew reported `Errno::EEXIST` creating `/usr/local/var/homebrew/locks` during `brew install fish`. Local `make check` on Linux passed for the current unpushed worktree. Not verified: a rerun on either macOS runner or a local macOS run.
+
+Follow-up fix: the test now resolves Fish to an absolute path before launching it with the restricted child `PATH`. Both macOS jobs now install the official fish 4.10.0 package listed for Intel and Apple silicon instead of building through Homebrew; the release URL returned HTTP 200. Local `make check` passed after these changes, but Fish is absent on this host so live Fish shell behavior was skipped. The fix is not yet verified on macOS CI.

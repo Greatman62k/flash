@@ -243,10 +243,12 @@ fn open_repairs_private_permissions_on_existing_layout_and_files() {
             reopened.root().join("FORMAT"),
             reopened.root().join("HEAD"),
             reopened.root().join("lock"),
-            reopened.object_path(ObjectKind::Blob, id),
         ] {
             assert_eq!(mode(&file), 0o600, "{} must be private", file.display());
         }
+        // Stored objects are repaired by hardening, not by opening.
+        reopened.harden().expect("harden vault");
+        assert_eq!(mode(&reopened.object_path(ObjectKind::Blob, id)), 0o600);
     }
 }
 
@@ -311,7 +313,7 @@ fn put_blob_from_file_rejects_a_directory_source() {
 }
 
 #[test]
-fn open_cleans_old_vault_temp_files_but_keeps_fresh_ones() {
+fn hardening_cleans_old_vault_temp_files_but_keeps_fresh_ones() {
     use std::fs::FileTimes;
     use std::time::{Duration, SystemTime};
 
@@ -334,7 +336,10 @@ fn open_cleans_old_vault_temp_files_but_keeps_fresh_ones() {
             .expect("age temp file");
     }
 
-    Vault::open(vault.root()).expect("reopen vault");
+    Vault::open(vault.root())
+        .expect("reopen vault")
+        .harden()
+        .expect("harden vault");
 
     assert!(!stale.exists(), "stale temp file should be removed");
     assert!(
@@ -342,4 +347,52 @@ fn open_cleans_old_vault_temp_files_but_keeps_fresh_ones() {
         "stale symlink temp file should be removed"
     );
     assert!(fresh.exists(), "fresh temp file must be preserved");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_leaves_stored_objects_to_hardening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, vault) = new_vault();
+    let id = vault.put_bytes(ObjectKind::Blob, b"stored").expect("put");
+    let object = vault.object_path(ObjectKind::Blob, id);
+    let head = vault.root().join("HEAD");
+    for path in [&object, &head] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("loosen");
+    }
+    let mode =
+        |path: &std::path::Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+
+    let reopened = Vault::open(vault.root()).expect("reopen");
+    assert_eq!(
+        mode(&head),
+        0o600,
+        "the vault's own files are still repaired"
+    );
+    assert_eq!(mode(&object), 0o644, "open must not walk stored objects");
+
+    reopened.harden().expect("harden");
+    assert_eq!(mode(&object), 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_object_is_still_refused_when_it_is_needed() {
+    use std::os::unix::fs::symlink;
+
+    let (temp, vault) = new_vault();
+    let id = vault.put_bytes(ObjectKind::Blob, b"stored").expect("put");
+    let object = vault.object_path(ObjectKind::Blob, id);
+    let outside = temp.path().join("outside");
+    fs::write(&outside, b"stored").expect("write");
+    fs::remove_file(&object).expect("remove");
+    symlink(&outside, &object).expect("link");
+
+    let reopened = Vault::open(vault.root()).expect("reopen");
+
+    assert!(matches!(
+        reopened.put_bytes(ObjectKind::Blob, b"stored"),
+        Err(Error::InvalidVaultLayout { .. })
+    ));
 }

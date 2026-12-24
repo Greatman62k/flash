@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::agent_hooks::{Adapter, Agent, AllowStyle, Deny, Payload};
+use crate::commands::run::protect_before_start;
 use crate::guard::hint;
-use crate::guard::hook::{HookGuard, git_invocations};
+use crate::guard::hook::{HookGuard, git_invocations, refusal};
+use crate::trust;
 
 struct Blocked {
     command: String,
@@ -82,6 +84,22 @@ fn guard_command(command: String, cwd: PathBuf) -> Result<(), Blocked> {
         command: command.clone(),
         error: anyhow::anyhow!("cannot enter working directory {}: {error}", cwd.display()),
     })?;
+    if let Ok(trusted) = trust::trusted_home()
+        && let Some(reason) = refusal(&command, &cwd, &trusted.path)
+    {
+        return Err(Blocked {
+            command,
+            error: anyhow::anyhow!(reason),
+        });
+    }
+    // Enrol at the agent's first shell command, not its first guarded one, so
+    // that even a plain `rm` has a snapshot behind it. This never blocks.
+    if let Ok(trusted) = trust::trusted_home()
+        && trust::setup_complete(&trusted.path)
+        && let Err(error) = protect_before_start(&trusted.path, "agent hook")
+    {
+        eprintln!("flash: warning: this project is not protected yet: {error:#}");
+    }
     let invocations = git_invocations(&command, &cwd);
     if invocations.is_empty() {
         return Ok(());

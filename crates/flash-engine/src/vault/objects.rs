@@ -280,7 +280,7 @@ impl Vault {
             Err(error) => return Err(io_error("stat", &format_path, error)),
         }
 
-        harden_vault_tree(root)?;
+        harden_vault_tree(root, None)?;
         Ok(Self {
             root: root.to_path_buf(),
             objects,
@@ -312,13 +312,21 @@ impl Vault {
             Err(error) => return Err(io_error("stat", &pins, error)),
         }
 
-        harden_vault_tree(root)?;
+        // Stored objects are left to `harden`: walking them made every guarded
+        // command slower as history grew. Each one is still checked when used.
+        harden_vault_tree(root, Some(&objects))?;
         validate_format(&root.join("FORMAT"))?;
 
         Ok(Self {
             root: root.to_path_buf(),
             objects,
         })
+    }
+
+    /// Repair permissions, reject symlinks and remove stale temporary files
+    /// across the whole vault, stored objects included.
+    pub fn harden(&self) -> Result<()> {
+        harden_vault_tree(&self.root, None)
     }
 
     /// Vault root directory.
@@ -1198,11 +1206,13 @@ fn ensure_or_create_private_file(path: &Path, what: &'static str) -> Result<()> 
     }
 }
 
-fn harden_vault_tree(root: &Path) -> Result<()> {
-    harden_dir(root, SystemTime::now())
+/// With `skip_objects`, the directories of stored objects are secured but their
+/// contents are not listed.
+fn harden_vault_tree(root: &Path, skip_objects: Option<&Path>) -> Result<()> {
+    harden_dir(root, SystemTime::now(), skip_objects)
 }
 
-fn harden_dir(dir: &Path, now: SystemTime) -> Result<()> {
+fn harden_dir(dir: &Path, now: SystemTime, skip_objects: Option<&Path>) -> Result<()> {
     platform::set_private_dir(dir)
         .map_err(|error| io_error("secure vault directory", dir, error))?;
     let entries = fs::read_dir(dir).map_err(|error| io_error("read", dir, error))?;
@@ -1228,7 +1238,12 @@ fn harden_dir(dir: &Path, now: SystemTime) -> Result<()> {
         }
     }
     for directory in directories {
-        harden_dir(&directory, now)?;
+        if skip_objects.is_some_and(|objects| directory.parent() == Some(objects)) {
+            platform::set_private_dir(&directory)
+                .map_err(|error| io_error("secure vault directory", &directory, error))?;
+        } else {
+            harden_dir(&directory, now, skip_objects)?;
+        }
     }
     Ok(())
 }

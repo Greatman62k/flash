@@ -8,6 +8,7 @@ use flash_engine::{
 };
 use serde_json::json;
 
+use crate::identity;
 use crate::json;
 use crate::output::{Tone, Ui};
 use crate::project;
@@ -117,7 +118,9 @@ fn run_restore(
                 if !yes {
                     bail!("restore with --json requires --yes");
                 }
-                let report = restore_in_place_filtered(&vault, id, &workspace, exact, &paths)?;
+                let report = identity::keep_git_link(&workspace, || {
+                    restore_in_place_filtered(&vault, id, &workspace, exact, &paths)
+                })??;
                 let value = json!({
                     "version": 1,
                     "ok": true,
@@ -144,9 +147,9 @@ fn run_restore(
                 return Ok(());
             }
             let report = ui.long_step("Restoring snapshot", || {
-                Ok(restore_in_place_filtered(
-                    &vault, id, &workspace, exact, &paths,
-                )?)
+                Ok(identity::keep_git_link(&workspace, || {
+                    restore_in_place_filtered(&vault, id, &workspace, exact, &paths)
+                })??)
             })?;
             let _ = ui.styled_line(
                 Tone::Ok,

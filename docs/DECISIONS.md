@@ -260,3 +260,27 @@ Real-Git verification (review follow-up, 2026-12-20): the `git --version` probe 
 - Active days kept (2026-12-23, approved by the owner): 100 snapshots can span only minutes, so a forward clock jump could still remove recent work. The daemon now also keeps every snapshot from the newest 7 distinct UTC days in the HEAD chain, counted in the order written. No clock state is stored. Cost: idle projects keep old history and use that disk. `collect_garbage_with_floor` takes a `Floor`. Tests: `flash-engine/tests/gc.rs`; the daemon collection test now spreads its old snapshots over ten days.
 - User files (2026-12-23): shell hooks and service files are written by `user_file::write`, which keeps an existing
   file's mode and never changes a folder's. `write_private_atomic` is only for Flash's own data.
+- Project id across renames (2026-12-23): a vault stores its folder's device, inode and creation time in `IDENTITY`,
+  so a renamed project keeps its id, vault and history, and a copy gets its own. Chosen over a marker inside the
+  project, which a copy would duplicate and a restore could remove. A vault at the folder's current path takes
+  precedence unless its own folder is found beside it under a new name. A rename is found by looking only beside the
+  old path, and where a shim is about to act, never by walking the disk. See `identity.rs`.
+- Enrolment at `flash run` (2026-12-23): a new ordinary repository is enrolled and saved before the command starts.
+  Failure warns and starts it anyway, because the guard still enrols or blocks at the first guarded command. A vault
+  that is off or missing is left alone.
+- Enrolment at the first hooked command (2026-12-24): any shell command an agent hook sees enrols the repository it
+  runs in, so a plain `rm` has a snapshot behind it. This costs a vault for a repository the agent only reads. It never
+  blocks the command. It reads `HEAD` rather than opening the vault, which walks every object.
+- Hooks refuse to switch Flash off (2026-12-24): `flash off`, `allow-once`, `uninstall` and commands naming Flash's
+  state folders are denied to hooked agents. The README claim that agents cannot switch it off was false and is
+  withdrawn. A real lock needs state the agent's user cannot write, which is not built.
+- Opening a vault no longer walks stored objects (2026-12-24, owner approved): `Vault::open` still checks the layout
+  and repairs everything except the files under `objects/`. Each object is still checked, and a symlink refused, when a
+  command uses it. `Vault::harden` walks the whole vault; the daemon runs it before collecting and `flash doctor` runs
+  it. Without either, loose permissions on stored objects (behind private folders) and stale temporary files remain.
+- CI Fish test environment (2026-12-24): resolve and canonicalize Fish from the runner's inherited `PATH` before
+  launching it with the test's intentionally restricted child `PATH`. The prior test found Fish before spawn, then
+  failed because the replacement path excluded Homebrew's binary. CI now installs the official fish 4.10.0 macOS
+  package on both architectures; Fish's website lists that installer for Intel and Apple silicon. This avoids the
+  Intel Homebrew source build and its observed lock-directory failure. Linux continues to install Fish with apt.
+  The local Linux suite passes, but these changes still need a macOS CI run.

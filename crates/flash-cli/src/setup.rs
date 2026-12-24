@@ -338,17 +338,23 @@ pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u
 
 pub(crate) fn managed_block(env_path: &Path) -> Result<Vec<u8>> {
     let quoted = shell_quote(env_path)?;
-    let mut block = Vec::new();
-    block.extend_from_slice(MARKER_START.as_bytes());
-    block.push(b'\n');
-    block.extend_from_slice(b". ");
-    block.extend_from_slice(&quoted);
-    block.push(b'\n');
-    block.extend_from_slice(b"export BASH_ENV=");
-    block.extend_from_slice(&quoted);
-    block.push(b'\n');
-    block.extend_from_slice(MARKER_END.as_bytes());
-    Ok(block)
+    // A leftover hook must stay quiet once `env.sh` is gone: in an `sh` login
+    // shell, `.` on a missing file exits before the command runs.
+    let load = [b"test -f ".as_slice(), &quoted, b" && . ", &quoted].concat();
+    Ok(sh_block(&load, &quoted))
+}
+
+fn sh_block(load: &[u8], quoted_env: &[u8]) -> Vec<u8> {
+    [
+        MARKER_START.as_bytes(),
+        b"\n",
+        load,
+        b"\nexport BASH_ENV=",
+        quoted_env,
+        b"\n",
+        MARKER_END.as_bytes(),
+    ]
+    .concat()
 }
 
 /// The managed block in the syntax of the shell that reads `file`.
@@ -357,6 +363,17 @@ pub(crate) fn hook_block(file: &Path, env_path: &Path) -> Result<Vec<u8>> {
         fish::managed_block(env_path)
     } else {
         managed_block(env_path)
+    }
+}
+
+/// The block earlier versions wrote for `file`, without the existence check.
+/// It still works while the env file exists, so it is not a removed hook.
+pub(crate) fn earlier_hook_block(file: &Path, env_path: &Path) -> Result<Vec<u8>> {
+    if fish::is_fish_file(file) {
+        fish::earlier_managed_block(env_path)
+    } else {
+        let quoted = shell_quote(env_path)?;
+        Ok(sh_block(&[b". ".as_slice(), &quoted].concat(), &quoted))
     }
 }
 

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use flash_engine::ObjectId;
 
 use crate::project::{self, path_bytes};
 
@@ -25,17 +26,53 @@ pub const DIR: &str = "enrolled";
 pub fn record_path(home: &Path, workspace: &Path) -> Result<PathBuf> {
     Ok(home
         .join(DIR)
-        .join(project::project_id(workspace)?.to_hex()))
+        .join(project::project_id(home, workspace)?.to_hex()))
 }
 
 /// Write the record, replacing an older one. Call when enrolment succeeds.
 pub fn refresh(home: &Path, workspace: &Path) -> Result<()> {
-    let path = record_path(home, workspace)?;
+    let id = project::project_id(home, workspace)?;
     let canonical = std::fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    write(home, id, &canonical)
+}
+
+/// Write the record for a known project id.
+pub(crate) fn write(home: &Path, id: ObjectId, canonical: &Path) -> Result<()> {
     let mut contents = format!("{}\n", now_ms()).into_bytes();
-    contents.extend_from_slice(&path_bytes(&canonical));
-    project::write_private_atomic(&path, &contents)
+    contents.extend_from_slice(&path_bytes(canonical));
+    project::write_private_atomic(&home.join(DIR).join(id.to_hex()), &contents)
+}
+
+/// The id a record names `canonical` under. Damaged records are passed over
+/// here so that one cannot block every other project; the shims report them.
+pub(crate) fn id_recorded_for(home: &Path, canonical: &Path) -> Result<Option<ObjectId>> {
+    let directory = home.join(DIR);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", directory.display())),
+    };
+    let wanted = path_bytes(canonical);
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {} entry", directory.display()))?;
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| ObjectId::from_hex(name).ok());
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes.splitn(2, |byte| *byte == b'\n').nth(1) == Some(wanted.as_slice())
+            && let Some(id) = id
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Write the record only if there is none. This fills it in for a project

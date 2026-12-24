@@ -15,7 +15,7 @@ pub(super) enum TargetKind {
 }
 
 pub(super) struct TargetPath {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     kind: TargetKind,
 }
 

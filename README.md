@@ -297,8 +297,8 @@ flash restore --at "2026-12-18 14:15" src   # restore a path as it was (UTC)
 ## Built to be trusted
 
 - **Fails closed.** A risky command only runs once its checkpoint is saved and verified.
-- **Agents cannot switch it off.** `flash off`, `flash allow-once` and `flash uninstall` need a person at a terminal,
-  and every such change is logged and announced.
+- **Hard to switch off by accident, not tamper-proof.** `flash off`, `flash allow-once` and `flash uninstall` ask at a
+  terminal, and agent hooks refuse them. An agent running as your user can still get around both.
 - **Verified restores.** Saved objects are checked before anything is written, and a restore is preceded by a
   snapshot of the current state.
 - **Never deletes history to make room.** Set a size limit with `flash limit`; at the limit Flash stops saving and
@@ -378,8 +378,9 @@ Risky commands take a checkpoint first, which is the point.
 
 **Does it replace Git?** No. It sits in front of Git and calls the real one.
 
-**What if the agent turns Flash off?** It cannot without a person at the terminal. If it tries to work around a
-block, the block message tells it not to, and the attempt is logged.
+**Can an agent turn Flash off?** Yes, if it sets out to. It runs as your user, so it can fake a terminal or change
+Flash's files directly. The terminal prompt and agent hooks stop the plain routes. Flash guards against mistakes, not
+against an agent that works to defeat it. See [docs/LIMITS.md](docs/LIMITS.md).
 
 **Does it work with git worktrees?** For a supported set of commands, when the main repository is protected.
 Other commands are blocked there. See [docs/LIMITS.md](docs/LIMITS.md).

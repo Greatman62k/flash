@@ -11,6 +11,24 @@ This page was moved out of the main README without changes to its content, so th
 - On filesystems without cloning (for example ext4), the first snapshot is a full copy and uses about the project's size in disk space.
 - `flash status` warns when the repository's HEAD reflog shows a file-changing Git operation (`reset`, `checkout`, `rebase`, `merge`, `pull`, `cherry-pick`, `revert`, `am`) with no Guard checkpoint before it, because that suggests Git ran outside the wrapper. It only considers operations after the oldest snapshot in the vault, so pre-enrolment history is ignored. It is best effort and read-only: it cannot see operations that leave no reflog entry (`git checkout -- <file>`, `git restore`, `git clean`), and it matches a reflog entry to a Guard checkpoint by time and command label, so an unusual sequence, or an operation in the same second as the oldest snapshot, can miss or misattribute one. The warning appears in the text output and in the `warnings` array of `flash status --json`.
 - `rm` and scripts: under `flash run`, `rm` and `mv` resolve to shims that take a Guard checkpoint for each affected enrolled workspace before the real command runs, including absolute target paths from an external working directory, a symlink operand that ends in `/` (which the kernel follows into the workspace), and GNU long-option abbreviations such as `mv --target-dir=DIR`. An `mv` option Flash cannot identify checkpoints every enrolled workspace. If a durable enrolment record exists but its vault has vanished or lost its `WORKSPACE` marker, the shim fails closed for affected targets instead of silently omitting that project; run `flash on` there to recreate it (earlier history may be lost). Outside `flash run`, or when a script calls `/bin/rm` directly or uses a non-shell API, they are covered by the timeline only: you get the last saved version. `undo` restores enrolled workspace contents; it does not reverse side effects on paths outside that workspace when a move crosses the boundary.
+- A renamed project keeps its history. The background service follows a new name in the same parent folder. A move
+  elsewhere on the same filesystem is noticed when a `flash` command, guarded Git command or `rm`/`mv` shim acts on the
+  project; until then it is not watched, and a new folder used at the old path takes the history. A project moved
+  elsewhere is also missed by a shim that deletes a folder more than one level above it.
+- After renaming a repository that has linked worktrees, run `git worktree repair`. The undo preview in a worktree can
+  still list `.git`; Flash keeps the repaired file.
+- If you set a project aside (`mv app app.bak`) and clone it again, the history goes with `app.bak`. Restore from there.
+- A copy, including a move to another filesystem, starts fresh. So does a move onto a path that already has a vault, and
+  any filesystem that records no creation time. A vault from an earlier version learns its folder once the background
+  service or a command has seen it; rename after that.
+- `flash run` enrols the repository it starts in; agent hooks enrol at the agent's first shell command. Edits the agent
+  makes with its file tools before that are not covered.
+- The first snapshot takes time and disk in proportion to the project, ignored folders included (see `BENCH.md`). Several
+  agents give a hook 30 seconds. A hook stopped mid-snapshot may let the command run; the next one tries again. For a
+  very large project, run `flash on` before starting the agent.
+- Flash is not a security boundary against its own user. A process running as you can get a terminal for `flash off`,
+  create the `DISABLED` marker, delete a vault and its record, stop the daemon or remove agent hooks. The hooks refuse
+  the plain commands by reading their text, which a script or another tool gets round.
 - A change made and destroyed before it is saved is lost.
 - Chained commands get one checkpoint per guarded command. `git reset --hard && git clean -fdx` is
   two commands, so `flash undo` reverses only the last one (`git clean -fdx`); the earlier checkpoint

@@ -115,7 +115,20 @@ mod parse;
 
 /// Find every Git invocation in a shell command string.
 pub(crate) fn git_invocations(command: &str, cwd: &Path) -> Vec<GitInvocation> {
-    parse::git_invocations(command, cwd)
+    parse::scan(command, cwd).git
+}
+
+/// Why an agent may not run `command`: it would switch Flash off or change its
+/// saved state. This reads the command text, so it stops the plain routes and
+/// not a program written to get round it.
+pub(crate) fn refusal(command: &str, cwd: &Path, home: &Path) -> Option<&'static str> {
+    let names = |path: &Path| path.to_str().is_some_and(|path| command.contains(path));
+    let edits_state = names(&home.join("projects"))
+        || names(&home.join("enrolled"))
+        || (names(home) && command.contains("DISABLED"));
+    (parse::scan(command, cwd).switches_off || edits_state).then_some(
+        "only a person may switch Flash off or touch its saved state; ask the user to do it",
+    )
 }
 
 #[cfg(test)]

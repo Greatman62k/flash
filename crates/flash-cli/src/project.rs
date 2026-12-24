@@ -38,11 +38,11 @@ pub(crate) fn flash_home_from(value: Option<std::ffi::OsString>) -> Result<PathB
     Ok(dirs.data_dir().to_path_buf())
 }
 
-/// Stable content id for a workspace path.
-pub fn project_id(workspace: &Path) -> Result<ObjectId> {
+/// Id of a workspace's project. It follows the folder through a rename.
+pub fn project_id(home: &Path, workspace: &Path) -> Result<ObjectId> {
     let canonical = fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
-    Ok(ObjectId::from_content(&path_bytes(&canonical)))
+    crate::identity::resolve(home, &canonical)
 }
 
 /// Vault directory for a workspace.
@@ -52,7 +52,8 @@ pub fn vault_path(home: &Path, workspace: &Path) -> Result<PathBuf> {
     }
     let workspace_canonical = fs::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
-    let vault = home.join("projects").join(project_id(workspace)?.to_hex());
+    let id = project_id(home, workspace)?;
+    let vault = home.join("projects").join(id.to_hex());
     let vault_normalized = canonical_or_absolute(&vault);
     if vault_normalized.starts_with(&workspace_canonical)
         || workspace_canonical.starts_with(&vault_normalized)
@@ -63,6 +64,7 @@ pub fn vault_path(home: &Path, workspace: &Path) -> Result<PathBuf> {
             workspace.display()
         );
     }
+    crate::identity::follow(home, id, &workspace_canonical)?;
     Ok(vault)
 }
 
@@ -530,7 +532,8 @@ pub struct EnrolledProject {
 /// Persist a vault's workspace path for the daemon.
 pub fn write_workspace(vault_root: &Path, workspace: &Path) -> Result<()> {
     let path = vault_root.join("WORKSPACE");
-    write_private_atomic(&path, &path_bytes(workspace))
+    write_private_atomic(&path, &path_bytes(workspace))?;
+    crate::identity::record(vault_root, workspace)
 }
 
 /// Remove a stale workspace enrollment marker before creating a fresh baseline.

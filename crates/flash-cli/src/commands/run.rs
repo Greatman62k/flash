@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use flash_engine::{SnapshotKind, Vault, checkpoint};
 
-use crate::trust;
+use crate::guard::run::auto_enroll;
+use crate::{enrolled, events, external_git, project, trust};
 
 pub fn run(command: &[OsString]) -> u8 {
     match exec_command(command) {
@@ -34,6 +36,10 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
         bail!("Flash is not set up; run `flash setup` first");
     }
     let path_env = child_path(&run_bin, &bin_dir)?;
+    // Best effort: the guard still enrols, or blocks, at the first guarded command.
+    if let Err(error) = protect_before_start(&flash_home, "flash run") {
+        eprintln!("flash: warning: this project is not protected yet: {error:#}");
+    }
     let mut child = Command::new(program);
     child
         .args(&command[1..])
@@ -67,6 +73,60 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(1))
     }
+}
+
+/// Enrol the project the current directory is in and save its first snapshot,
+/// so that the agent's first guarded command does not have to. Does nothing
+/// outside a Git repository, in the home or root directory, in a layout the
+/// guard blocks, or where a vault is switched off or has a snapshot already.
+pub(crate) fn protect_before_start(home: &Path, source: &str) -> Result<()> {
+    let current = std::env::current_dir().context("read current directory")?;
+    let Ok(root) = project::find_workspace(&current) else {
+        return Ok(());
+    };
+    if root == Path::new("/") || project::home_dir().is_ok_and(|user| user == root) {
+        return Ok(());
+    }
+    let vault_path = project::vault_path(home, &root)?;
+    let vault = if vault_path.is_dir() {
+        // This runs before every agent command, so read HEAD directly.
+        let saved =
+            fs::read(vault_path.join("HEAD")).is_ok_and(|head| !head.trim_ascii().is_empty());
+        if saved || project::is_disabled(&vault_path) {
+            return Ok(());
+        }
+        // An agent can stop a hook before the first snapshot is saved.
+        let vault = Vault::open(&vault_path)?;
+        project::write_workspace(&vault_path, &root)?;
+        vault
+    } else {
+        if external_git::warning_for(home, &root).is_some() {
+            return Ok(());
+        }
+        // A record without a vault means the history was deleted. Never paper over it.
+        if enrolled::exists(home, &root)? {
+            bail!(
+                "its vault is missing from {}; run `flash status` there",
+                vault_path.display()
+            );
+        }
+        let vault = auto_enroll(home, &root, &vault_path)?;
+        events::record_best_effort(home, "auto-enroll", Some(&root), source);
+        vault
+    };
+    eprintln!(
+        "flash: protecting {}; saving the first snapshot",
+        root.display()
+    );
+    enrolled::refresh(home, &root)?;
+    checkpoint(
+        &vault,
+        &root,
+        SnapshotKind::Baseline,
+        Some(source.to_string()),
+    )
+    .context("save the first snapshot")?;
+    Ok(())
 }
 
 fn child_path(run_bin: &Path, bin_dir: &Path) -> Result<OsString> {

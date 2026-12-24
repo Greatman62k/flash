@@ -136,6 +136,13 @@ pub(super) fn unwrap_wrappers(words: &[String], cwd: &Path) -> Option<Unwrapped>
                     cwd: current_cwd,
                 });
             }
+            // `script` runs a command in a terminal of its own.
+            "script" => {
+                return script_command(&words[index + 1..]).map(|command| Unwrapped::Shell {
+                    command,
+                    cwd: current_cwd,
+                });
+            }
             "eval" => {
                 let command = words[index + 1..].join(" ");
                 if command.trim().is_empty() {
@@ -248,6 +255,16 @@ fn skip_option_values(words: &[String], mut index: usize, options: &[&str]) -> u
         break;
     }
     index
+}
+
+/// `script -c COMMAND FILE`, or the BSD form `script FILE COMMAND...`.
+fn script_command(args: &[String]) -> Option<String> {
+    if let Some(command) = shell_c_command(args) {
+        return Some(command);
+    }
+    let file = args.iter().position(|arg| !arg.starts_with('-'))?;
+    let command = args[file + 1..].join(" ");
+    shell_c_command(&args[file + 1..]).or_else(|| (!command.is_empty()).then_some(command))
 }
 
 fn shell_c_command(args: &[String]) -> Option<String> {

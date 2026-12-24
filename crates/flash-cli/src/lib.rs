@@ -14,6 +14,7 @@ pub mod enrolled;
 pub mod events;
 mod external_git;
 pub mod guard;
+mod identity;
 mod json;
 mod notify;
 mod output;

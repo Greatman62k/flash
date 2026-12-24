@@ -633,7 +633,7 @@ fn allow_once_or_block(
     Err(error)
 }
 
-fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
+pub(crate) fn auto_enroll(home: &Path, root: &Path, vault_path: &Path) -> Result<Vault> {
     let user_home = project::home_dir()?;
     if root == user_home || root == Path::new("/") {
         bail!("refusing to auto-enroll home or root; run `flash on` inside a project");

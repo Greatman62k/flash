@@ -11,6 +11,7 @@ use flash_engine::{
 };
 
 use crate::alerts::Alerts;
+use crate::identity;
 use crate::pair;
 use crate::project;
 use crate::trust;
@@ -20,6 +21,7 @@ const MAX_BACKOFF_SECS: u64 = 60;
 const METADATA_ERROR_INTERVAL: Duration = Duration::from_secs(60);
 const TRACKED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const TRACKED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const MOVED_SEARCH_INTERVAL: Duration = Duration::from_secs(10);
 const GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 type TrackedResult = std::result::Result<Vec<PathBuf>, String>;
@@ -27,6 +29,10 @@ type TrackedResult = std::result::Result<Vec<PathBuf>, String>;
 #[derive(Default)]
 struct DaemonState {
     watchers: HashMap<PathBuf, WatcherHandle>,
+    /// The folder each watcher was started on.
+    watched: HashMap<PathBuf, PathBuf>,
+    /// When a vault whose folder is gone last had it searched for.
+    searched: HashMap<PathBuf, Instant>,
     failures: HashMap<PathBuf, ProjectFailure>,
     metadata_errors: HashMap<String, Instant>,
     tracked_refreshes: HashMap<PathBuf, mpsc::Receiver<TrackedResult>>,
@@ -82,7 +88,10 @@ fn run_daemon() -> Result<()> {
 }
 
 fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<()> {
-    let report = project::enrolled_projects_report(home)?;
+    let mut report = project::enrolled_projects_report(home)?;
+    if track_folders(home, state, &report.projects, now) {
+        report = project::enrolled_projects_report(home)?;
+    }
     report_metadata_errors(state, report.errors, now);
     let trust_dir = trust::trust_dir().ok().flatten();
     state
@@ -98,6 +107,13 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         if project::is_disabled(&vault_root) {
             remove_watcher(state, &vault_root);
             continue;
+        }
+        if state
+            .watched
+            .get(&vault_root)
+            .is_some_and(|path| *path != enrolled.workspace)
+        {
+            remove_watcher(state, &vault_root);
         }
         if state
             .watchers
@@ -120,6 +136,9 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
                 Ok(watcher) => {
                     state.failures.remove(&vault_root);
                     state.watchers.insert(vault_root.clone(), watcher);
+                    state
+                        .watched
+                        .insert(vault_root.clone(), enrolled.workspace.clone());
                     // The watcher already read tracked files at startup; avoid an
                     // immediate duplicate refresh in the next sync pass.
                     state.last_tracked_refresh.insert(vault_root.clone(), now);
@@ -183,7 +202,45 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
     state.failures.retain(|root, _| active.contains(root));
     state.gc_runs.retain(|root, _| active.contains(root));
     state.last_gc.retain(|root, _| active.contains(root));
+    state.searched.retain(|root, _| active.contains(root));
     Ok(())
+}
+
+/// Store missing folder identities and follow renames. Returns whether any
+/// project moved. A failure is reported and does not stop the other projects.
+fn track_folders(
+    home: &Path,
+    state: &mut DaemonState,
+    projects: &[project::EnrolledProject],
+    now: Instant,
+) -> bool {
+    let mut search = Vec::new();
+    for enrolled in projects {
+        let vault_root = &enrolled.vault_root;
+        let due = state
+            .searched
+            .get(vault_root)
+            .is_none_or(|last| now.duration_since(*last) >= MOVED_SEARCH_INTERVAL);
+        if !due {
+            continue;
+        }
+        let lost = identity::backfill(vault_root, &enrolled.workspace)
+            .and_then(|()| Ok(identity::lost(vault_root)?.is_some()));
+        match lost {
+            Ok(false) => continue,
+            Ok(true) => search.push(vault_root.as_path()),
+            Err(error) => eprintln!(
+                "flash: daemon: could not check whether {} moved: {error:#}",
+                enrolled.workspace.display()
+            ),
+        }
+        state.searched.insert(vault_root.clone(), now);
+    }
+    let followed = identity::follow_beside(home, search);
+    for error in followed.errors {
+        eprintln!("flash: daemon: could not follow a moved project: {error:#}");
+    }
+    followed.moved
 }
 
 fn report_metadata_errors(state: &mut DaemonState, errors: Vec<String>, now: Instant) {
@@ -274,6 +331,8 @@ fn collect_with_pair_roots(home: &Path, root: &Path, now_ms: u64) -> Result<GcRe
         format!("could not read pair records, so nothing was collected: {error:#}")
     })?;
     let vault = Vault::open(root).map_err(|error| error.to_string())?;
+    // `open` leaves stored objects alone, so check them all here.
+    vault.harden().map_err(|error| error.to_string())?;
     let report = collect_garbage_with_floor(
         &vault,
         now_ms,
@@ -321,6 +380,7 @@ fn remove_watcher(state: &mut DaemonState, vault_root: &Path) {
     if let Some(watcher) = state.watchers.remove(vault_root) {
         thread::spawn(move || watcher.stop());
     }
+    state.watched.remove(vault_root);
     state.failures.remove(vault_root);
     state.tracked_refreshes.remove(vault_root);
     state.last_tracked_refresh.remove(vault_root);
@@ -376,6 +436,67 @@ mod tests {
         let _first = project::acquire_daemon_lock(&home).expect("first lock");
         let second = project::acquire_daemon_lock(&home);
         assert!(second.is_err(), "second daemon lock should fail");
+    }
+
+    #[test]
+    fn a_renamed_project_gets_a_watcher_at_its_new_path() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        let old = temp.path().join("workspace");
+        fs::create_dir_all(&old).expect("create workspace");
+        let vault_root = project::vault_path(&home, &old).expect("vault path");
+        Vault::create(&vault_root).expect("create vault");
+        project::write_workspace(&vault_root, &old).expect("write workspace");
+        let mut state = DaemonState::default();
+        sync_watchers(&home, &mut state, Instant::now()).expect("first pass");
+
+        let new = temp.path().join("renamed");
+        fs::rename(&old, &new).expect("rename");
+        let new = fs::canonicalize(new).expect("canonical");
+        assert_eq!(
+            project::vault_path(&home, &new).expect("rebind"),
+            vault_root
+        );
+        sync_watchers(&home, &mut state, Instant::now()).expect("second pass");
+
+        assert_eq!(state.watched.get(&vault_root), Some(&new));
+    }
+
+    /// An enrolled folder, its Flash home and its vault.
+    fn enrolled_folder(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let base = fs::canonicalize(base).expect("canonical");
+        let home = base.join("flash-home");
+        let workspace = base.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let vault_root = project::vault_path(&home, &workspace).expect("vault path");
+        Vault::create(&vault_root).expect("create vault");
+        project::write_workspace(&vault_root, &workspace).expect("write workspace");
+        (home, workspace, vault_root)
+    }
+
+    #[test]
+    fn a_vault_from_an_earlier_version_learns_its_folder_from_the_daemon() {
+        let temp = tempdir().expect("temp dir");
+        let (home, _, vault_root) = enrolled_folder(temp.path());
+        let _ = fs::remove_file(vault_root.join("IDENTITY"));
+
+        sync_watchers(&home, &mut DaemonState::default(), Instant::now()).expect("sync");
+
+        assert!(vault_root.join("IDENTITY").is_file());
+    }
+
+    #[test]
+    fn the_daemon_follows_a_rename_beside_the_old_path() {
+        let temp = tempdir().expect("temp dir");
+        let (home, old, vault_root) = enrolled_folder(temp.path());
+        let new = old.with_file_name("renamed");
+        fs::rename(&old, &new).expect("rename");
+        fs::create_dir(&old).expect("new folder at the old path");
+        let mut state = DaemonState::default();
+
+        sync_watchers(&home, &mut state, Instant::now()).expect("sync");
+
+        assert_eq!(state.watched.get(&vault_root), Some(&new));
     }
 
     #[test]

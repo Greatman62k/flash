@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use super::Alerts;
 use crate::project;
-use crate::setup::{find_block, hook_block};
+use crate::setup::{earlier_hook_block, find_block, hook_block};
 
 /// File in the Flash home naming the shell files seen with the hook, separated
 /// by NUL bytes.
@@ -37,7 +37,7 @@ enum Hook {
     Unknown,
 }
 
-fn hook_state(file: &Path, expected: &[u8]) -> Hook {
+fn hook_state(file: &Path, accepted: &[Vec<u8>]) -> Hook {
     // Only a regular file is read: a FIFO or a device put in its place would
     // otherwise stall the daemon.
     match fs::metadata(file) {
@@ -50,7 +50,9 @@ fn hook_state(file: &Path, expected: &[u8]) -> Hook {
         return Hook::Unknown;
     };
     match find_block(&bytes) {
-        Ok(Some((start, end))) if bytes.get(start..end) == Some(expected) => Hook::Present,
+        Ok(Some((start, end))) if accepted.iter().any(|b| bytes.get(start..end) == Some(b)) => {
+            Hook::Present
+        }
         _ => Hook::Absent,
     }
 }
@@ -78,10 +80,13 @@ impl Alerts {
         let unrecorded = self.hooks.files.iter().filter(|f| !recorded.contains(f));
         let files: Vec<PathBuf> = recorded.iter().chain(unrecorded).cloned().collect();
         for file in files {
-            let Ok(expected) = hook_block(&file, &env_path) else {
+            let (Ok(current), Ok(earlier)) = (
+                hook_block(&file, &env_path),
+                earlier_hook_block(&file, &env_path),
+            ) else {
                 continue;
             };
-            match hook_state(&file, &expected) {
+            match hook_state(&file, &[current, earlier]) {
                 Hook::Present => {
                     self.hooks.missed.remove(&file);
                     if !keep.contains(&file) {

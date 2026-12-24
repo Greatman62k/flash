@@ -25,7 +25,13 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update && sudo apt-get install -y fish
           else
-            brew install fish
+            fish_version=4.10.0
+            fish_pkg="$RUNNER_TEMP/fish-${fish_version}.pkg"
+            curl --fail --location --retry 3 --retry-all-errors \
+              "https://github.com/fish-shell/fish-shell/releases/download/${fish_version}/fish-${fish_version}.pkg" \
+              --output "$fish_pkg"
+            sudo /usr/sbin/installer -pkg "$fish_pkg" -target /
+            /usr/local/bin/fish --version
           fi
       - run: make check
         env:

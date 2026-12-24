@@ -38,6 +38,7 @@ use serde_json::{Map, Value, json};
 
 use crate::guard::classify::{GitConfig, global_options};
 use crate::guard::sanitize_git_probe;
+use crate::identity;
 use crate::project;
 
 mod check;
@@ -220,7 +221,7 @@ impl PairRecord {
         Path::new(".git").join("worktrees").join(&self.admin_name)
     }
 
-    fn to_bytes(&self) -> Result<Vec<u8>> {
+    fn to_bytes(&self, home: &Path) -> Result<Vec<u8>> {
         let partner_workspace = self.partner_workspace.to_str().context(
             "the main repository's path is not valid UTF-8, so a pair cannot be recorded",
         )?;
@@ -237,7 +238,7 @@ impl PairRecord {
         object.insert("partner_workspace".into(), json!(partner_workspace));
         object.insert(
             "partner_project".into(),
-            json!(project::project_id(&self.partner_workspace)?.to_hex()),
+            json!(project::project_id(home, &self.partner_workspace)?.to_hex()),
         );
         object.insert("admin_name".into(), json!(self.admin_name));
         object.insert("command".into(), json!(self.command));
@@ -331,9 +332,14 @@ fn record_path(vault_root: &Path, snapshot: ObjectId) -> PathBuf {
 
 /// Save a record, replacing an older one. Durable before it returns.
 pub fn write(vault_root: &Path, record: &PairRecord) -> Result<()> {
+    // A vault is `<home>/projects/<id>`.
+    let home = vault_root
+        .ancestors()
+        .nth(2)
+        .context("vault is not inside a Flash home")?;
     project::write_private_atomic(
         &record_path(vault_root, record.worktree_snapshot),
-        &record.to_bytes()?,
+        &record.to_bytes(home)?,
     )
 }
 
@@ -347,9 +353,16 @@ pub fn read(vault_root: &Path, snapshot: ObjectId) -> Result<Option<PairRecord>>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    PairRecord::from_bytes(&bytes)
-        .with_context(|| format!("read pair record {}", path.display()))
-        .map(Some)
+    let mut record = PairRecord::from_bytes(&bytes)
+        .with_context(|| format!("read pair record {}", path.display()))?;
+    // The main repository may have been renamed since. Its vault knows where.
+    let project = PairRecord::partner_project_hex(&bytes);
+    if let (Some(home), Some(project)) = (vault_root.ancestors().nth(2), project)
+        && let Some(current) = identity::current_path(home, &home.join("projects").join(project))?
+    {
+        record.partner_workspace = current;
+    }
+    Ok(Some(record))
 }
 
 /// Record what the command did to shared refs, and the branch `HEAD` of the

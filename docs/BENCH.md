@@ -388,3 +388,32 @@ checks, and vault permission hardening. The stat cache (`flash-cache 4`) and
 verified-object record (`flash-verified 2`) are now checksummed binary files
 written without sorting. `syncfs` flushes the whole filesystem containing the
 vault, which may include unrelated dirty data on a busy shared filesystem.
+
+## First-snapshot delay (2026-12-24)
+
+Release build, Linux, 1 CPU, 3 GB RAM, ext4 on a virtual disk. One run each. "Cold" drops the guest page cache only, so
+a real disk may be slower. Files are 2 KiB text unless noted.
+
+| Project | First `flash run` | Vault size |
+|---|---:|---:|
+| 1,000 files, 6 MB | 0.12 s | 6 MB |
+| 10,000 files, 52 MB | 0.85 s | 56 MB |
+| 50,000 files, 259 MB | 4.35 s | 277 MB |
+| 100,000 files, 518 MB | 9.00 s | 552 MB |
+| 200,000 files, 1 GB | 19.10 s | 1,098 MB |
+| 5,000 tracked and 100,000 ignored files | 12.09 s | 436 MB |
+| 50,000 files, Git objects unpacked | 11.08 s | 438 MB |
+| 1,000 files and 1 GB of large binaries | 1.29-1.64 s | 1,006 MB |
+
+With the daemon running, 100,000 files took 12.52 s. A later `flash run` took under 30 ms at every size above.
+
+Hook-only agents: the first hooked command took 0.19 s (1,000 files), 4.7-5.9 s (50,000) and 20.9-25.1 s (200,000).
+Later non-Git commands took 2 ms. A guarded Git command took 0.6-0.95 s at 50,000 files and 3.6-9.3 s at 200,000, so
+large projects miss the checkpoint target on every guarded command, not only the first.
+
+`rm` under `flash run` with 100 deleted projects beside 5,000 folders: 16 ms (573 ms before the parent folder was read
+once for all of them).
+
+Opening without the object walk, same repositories, old and new release builds run alternately, median guarded
+`git reset --hard`: 0.70 s before and 0.65 s after at 50,000 files (within run-to-run spread); 4.01 s before and 3.40 s
+after at 200,000 files. The hook and `rm` figures above were measured before this change.

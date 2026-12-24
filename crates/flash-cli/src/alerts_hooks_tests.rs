@@ -63,7 +63,7 @@ fn a_deleted_file_and_an_edited_block_count_as_removed() {
     fs::remove_file(&bashrc).expect("delete");
     let edited = fs::read_to_string(&zshrc)
         .expect("read")
-        .replace("\n. ", "\n# . ");
+        .replace("\ntest -f ", "\n# test -f ");
     fs::write(&zshrc, edited).expect("comment out");
     f.passes(2);
     assert_eq!(f.titles(), [GONE, GONE]);
@@ -144,6 +144,29 @@ fn a_shell_file_replaced_by_something_unreadable_as_a_file_is_announced() {
     f.tick();
     fs::remove_file(&bashrc).expect("remove");
     std::os::unix::fs::symlink("/dev/zero", &bashrc).expect("device in its place");
+    f.passes(2);
+    assert_eq!(f.titles(), [GONE]);
+}
+
+#[test]
+fn a_hook_from_an_earlier_version_is_not_reported_as_removed() {
+    let mut f = fixture();
+    let env = f.home.join("env.sh").display().to_string();
+    let env_fish = f.home.join("env.fish").display().to_string();
+    let bashrc = f.shell_file(".bashrc");
+    let fish = f.shell_file("flash.fish");
+    let old_sh = format!("# >>> flash >>>\n. '{env}'\nexport BASH_ENV='{env}'\n# <<< flash <<<\n");
+    let old_fish = format!(
+        "# >>> flash >>>\nsource '{env_fish}'\nset -gx BASH_ENV '{env}'\n# <<< flash <<<\n"
+    );
+    fs::write(&bashrc, old_sh).expect("old sh hook");
+    fs::write(&fish, old_fish).expect("old fish hook");
+    f.watch(&[&bashrc, &fish]);
+    f.passes(3);
+    assert!(f.titles().is_empty(), "{:?}", f.titles());
+
+    // It is still watched: taking it out is announced.
+    fs::write(&bashrc, b"").expect("remove");
     f.passes(2);
     assert_eq!(f.titles(), [GONE]);
 }

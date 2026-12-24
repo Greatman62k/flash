@@ -80,12 +80,33 @@ pub(super) fn check_env_file(paths: &SetupPaths, problems: &mut Vec<String>) {
 /// The block for `conf.d/flash.fish`. `env_path` is the POSIX `env.sh`; bash
 /// scripts started from fish still need it in `BASH_ENV`.
 pub(super) fn managed_block(env_path: &Path) -> Result<Vec<u8>> {
-    let mut block = MARKER_START.as_bytes().to_vec();
-    block.extend_from_slice(b"\nsource ");
-    block.extend(quote(&env_path.with_extension("fish"))?);
-    block.extend_from_slice(b"\nset -gx BASH_ENV ");
-    block.extend(quote(env_path)?);
-    block.push(b'\n');
-    block.extend_from_slice(MARKER_END.as_bytes());
-    Ok(block)
+    // A leftover hook must stay quiet once `env.fish` is gone.
+    let env_fish = quote(&env_path.with_extension("fish"))?;
+    let load = [
+        b"test -f ".as_slice(),
+        &env_fish,
+        b"; and source ",
+        &env_fish,
+    ]
+    .concat();
+    block(&load, env_path)
+}
+
+/// As written before the existence check.
+pub(super) fn earlier_managed_block(env_path: &Path) -> Result<Vec<u8>> {
+    let env_fish = quote(&env_path.with_extension("fish"))?;
+    block(&[b"source ".as_slice(), &env_fish].concat(), env_path)
+}
+
+fn block(load: &[u8], env_path: &Path) -> Result<Vec<u8>> {
+    Ok([
+        MARKER_START.as_bytes(),
+        b"\n",
+        load,
+        b"\nset -gx BASH_ENV ",
+        &quote(env_path)?,
+        b"\n",
+        MARKER_END.as_bytes(),
+    ]
+    .concat())
 }
