@@ -249,6 +249,7 @@ impl RestoreBatch {
     }
 
     fn stage_file(&mut self, vault: &Vault, file: &SnapshotFile) -> Result<PathBuf> {
+        let _perf_fn = crate::perf::span("restore.stage_file");
         use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
 
         let (parent, name) = split_parent(&file.path)?;
@@ -351,6 +352,7 @@ impl RestoreBatch {
     }
 
     fn flush(&mut self) -> Result<()> {
+        let _perf_fn = crate::perf::span("restore.flush");
         use rustix::fs::{AtFlags, renameat, unlinkat};
 
         if self.pending.is_empty() {
@@ -400,6 +402,7 @@ fn cleanup_pending(pending: &[PendingWrite]) {
 
 #[cfg(unix)]
 fn sync_pending(pending: &mut [PendingWrite], root: &Path) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.sync");
     #[cfg(target_os = "linux")]
     if pending.len() >= RESTORE_SYNC_BATCH_MIN {
         let mut synced_devices = Vec::new();

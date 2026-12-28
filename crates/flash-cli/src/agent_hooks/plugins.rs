@@ -6,11 +6,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::config::write_config_atomic;
+use super::adapters::Health;
+use super::config::{TIMEOUT_SECS, write_config_atomic};
 use super::{OPENCODE_MARKER, OPENCODE_PLUGIN};
 
 pub(super) const AMP_MARKER: &str = "// flash-agent-hook amp";
 pub(super) const AMP_PLUGIN: &str = "flash-guard.ts";
+
+const NO_LIMIT: &str = "a frozen Flash stalls the tool call";
+
+/// The plugin template with its Flash path and time limit filled in.
+fn filled(template: &str, exe_literal: &str) -> String {
+    template
+        .replace("__LIMIT_MS__", &(TIMEOUT_SECS * 1000).to_string())
+        .replace("__FLASH__", exe_literal)
+}
 
 pub(super) fn amp_config_dir(home: &Path) -> PathBuf {
     let default = home.join(".config/amp");
@@ -40,51 +50,14 @@ pub(super) fn write_amp_plugin(home: &Path, current_exe: &Path) -> Result<()> {
     let exe = current_exe
         .to_str()
         .context("Flash binary path is not valid UTF-8")?;
+    write_config_atomic(&path, amp_plugin(exe)?.as_bytes())
+}
+
+/// The plugin this Flash writes for the binary at `exe`.
+fn amp_plugin(exe: &str) -> Result<String> {
     let literal = serde_json::to_string(exe).context("quote Flash binary path")?;
-    let script = format!(
-        r#"{AMP_MARKER}
-import {{ spawnSync }} from "node:child_process"
-
-const FLASH = {literal}
-
-export default function (amp: any) {{
-  amp.on("tool.call", async (event: any) => {{
-    if (event.tool !== "shell_command" && event.tool !== "bash") {{
-      return {{ action: "allow" }}
-    }}
-    const shell = amp.helpers.shellCommandFromToolCall(event)
-    const command = shell?.command
-    if (typeof command !== "string" || command.length === 0) {{
-      return {{ action: "allow" }}
-    }}
-    const payload = JSON.stringify({{
-      hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      cwd: process.cwd(),
-      tool_input: {{ command }},
-    }})
-    const result = spawnSync(FLASH, ["hook", "--agent", "amp"], {{
-      input: payload,
-      encoding: "utf8",
-    }})
-    if (result.error) {{
-      return {{
-        action: "reject-and-continue",
-        message: `Flash hook failed: ${{result.error.message}}`,
-      }}
-    }}
-    if (result.status !== 0) {{
-      return {{
-        action: "reject-and-continue",
-        message: (result.stderr || "Flash blocked this command").trim(),
-      }}
-    }}
-    return {{ action: "allow" }}
-  }})
-}}
-"#
-    );
-    write_config_atomic(&path, script.as_bytes())
+    let body = filled(include_str!("amp_plugin.ts"), &literal);
+    Ok(format!("{AMP_MARKER}\n{body}"))
 }
 
 pub(super) fn remove_amp_plugin(home: &Path) -> Result<Option<PathBuf>> {
@@ -101,10 +74,23 @@ pub(super) fn remove_amp_plugin(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-pub(super) fn amp_plugin_is_current(path: &Path, exe: &str) -> bool {
-    fs::read_to_string(path)
-        .map(|text| text.contains(AMP_MARKER) && text.contains(exe))
-        .unwrap_or(false)
+pub(super) fn amp_health(path: &Path, exe: &str) -> Health {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    if !text.contains(AMP_MARKER) || !text.contains(exe) {
+        return Health::Stale;
+    }
+    if amp_plugin(exe).is_ok_and(|current| current != text) {
+        return Health::Outdated(if !text.contains("filesModifiedByToolCall") {
+            "file edits are not saved first"
+        } else if !text.contains("tool_input: input") {
+            "MCP and plugin tools are not saved first"
+        } else if !text.contains("LIMIT_MS") {
+            NO_LIMIT
+        } else {
+            "the plugin differs from the one this Flash installs"
+        });
+    }
+    Health::Ok
 }
 
 pub(super) fn opencode_config_dir(home: &Path) -> PathBuf {
@@ -135,39 +121,14 @@ pub(super) fn write_opencode_plugin(home: &Path, current_exe: &Path) -> Result<(
     let exe = current_exe
         .to_str()
         .context("Flash binary path is not valid UTF-8")?;
+    write_config_atomic(&path, opencode_plugin(exe)?.as_bytes())
+}
+
+/// The plugin this Flash writes for the binary at `exe`.
+fn opencode_plugin(exe: &str) -> Result<String> {
     let literal = serde_json::to_string(exe).context("quote Flash binary path")?;
-    let script = format!(
-        r#"{OPENCODE_MARKER}
-import {{ spawnSync }} from "node:child_process"
-
-const FLASH = {literal}
-
-export const FlashGuard = async ({{ directory }}) => ({{
-  "tool.execute.before": async (input, output) => {{
-    if (input.tool !== "bash" && input.tool !== "shell") return
-    const command = output.args?.command ?? output.args?.cmd
-    if (typeof command !== "string" || command.length === 0) return
-    const payload = JSON.stringify({{
-      hook_event_name: "PreToolUse",
-      tool_name: "Bash",
-      cwd: directory,
-      tool_input: {{ command }},
-    }})
-    const result = spawnSync(FLASH, ["hook", "--agent", "opencode"], {{
-      input: payload,
-      encoding: "utf8",
-    }})
-    if (result.error) {{
-      throw new Error(`Flash hook failed: ${{result.error.message}}`)
-    }}
-    if (result.status !== 0) {{
-      throw new Error((result.stderr || "Flash blocked this command").trim())
-    }}
-  }},
-}})
-"#
-    );
-    write_config_atomic(&path, script.as_bytes())
+    let body = filled(include_str!("opencode_plugin.js"), &literal);
+    Ok(format!("{OPENCODE_MARKER}\n{body}"))
 }
 
 pub(super) fn remove_opencode_plugin(home: &Path) -> Result<Option<PathBuf>> {
@@ -186,8 +147,19 @@ pub(super) fn remove_opencode_plugin(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-pub(super) fn plugin_is_current(path: &Path, exe: &str) -> bool {
-    fs::read_to_string(path)
-        .map(|text| text.contains(OPENCODE_MARKER) && text.contains(exe))
-        .unwrap_or(false)
+pub(super) fn opencode_health(path: &Path, exe: &str) -> Health {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    if !text.contains(OPENCODE_MARKER) || !text.contains(exe) {
+        return Health::Stale;
+    }
+    if opencode_plugin(exe).is_ok_and(|current| current != text) {
+        return Health::Outdated(if !text.contains("apply_patch") {
+            "file edits are not saved first"
+        } else if !text.contains("LIMIT_MS") {
+            NO_LIMIT
+        } else {
+            "the plugin differs from the one this Flash installs"
+        });
+    }
+    Health::Ok
 }

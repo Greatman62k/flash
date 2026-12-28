@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::platform;
+use crate::progress;
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::cache::{StatCache, now_ms};
 use crate::vault::objects::{BlobBatch, CapturedBlob};
@@ -51,6 +53,7 @@ pub fn checkpoint(
     label: Option<String>,
 ) -> Result<ObjectId> {
     let _lock = vault.lock()?;
+    let _perf = crate::perf::span("checkpoint.total");
     checkpoint_locked(vault, workspace, kind, label)
 }
 
@@ -142,10 +145,16 @@ fn build_snapshot_report_with_modes(
     policy: &ScanPolicy,
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<SnapshotBuildReport> {
-    disk::ensure_free_space(vault.root(), kind)?;
-    crate::vault::quota::ensure_under_limit(vault)?;
+    crate::perf::time("checkpoint.free_space", || {
+        disk::ensure_free_space(vault.root(), kind)
+    })?;
+    crate::perf::time("checkpoint.quota", || {
+        crate::vault::quota::ensure_under_limit(vault)
+    })?;
     let cache_path = vault.root().join("cache");
-    let mut cache = StatCache::load_or_new(&cache_path);
+    let mut cache = crate::perf::time("checkpoint.statcache_load", || {
+        StatCache::load_or_new(&cache_path)
+    });
 
     let mut last_error = None;
     for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
@@ -159,14 +168,17 @@ fn build_snapshot_report_with_modes(
             mode_overrides,
         ) {
             Ok(report) => {
-                cache.save_if_dirty(&cache_path)?;
-                vault.save_verified_cache()?;
+                crate::perf::time("checkpoint.statcache_save", || {
+                    cache.save_if_dirty(&cache_path)
+                })?;
+                crate::perf::time("checkpoint.verified_save", || vault.save_verified_cache())?;
                 return Ok(report);
             }
             Err(error)
                 if matches!(error, Error::WorkspaceChanged { .. })
                     && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS =>
             {
+                crate::perf::add("checkpoint.retries", 1);
                 last_error = Some(error);
                 std::thread::sleep(retry_delay(attempt));
             }
@@ -199,7 +211,8 @@ fn build_snapshot_attempt(
         kind,
         label,
     };
-    let snapshot_id = vault.put_snapshot(&snapshot)?;
+    let snapshot_id =
+        crate::perf::time("checkpoint.put_snapshot", || vault.put_snapshot(&snapshot))?;
     Ok(SnapshotBuildReport {
         built: BuiltSnapshot {
             snapshot_id,
@@ -216,13 +229,17 @@ fn build_tree_report_with_modes(
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<TreeBuildReport> {
     let cache_path = vault.root().join("cache");
-    let mut cache = StatCache::load_or_new(&cache_path);
+    let mut cache = crate::perf::time("checkpoint.statcache_load", || {
+        StatCache::load_or_new(&cache_path)
+    });
     let mut last_error = None;
     for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
         match build_tree_parts(vault, workspace, policy, &mut cache, mode_overrides) {
             Ok((root_tree, skipped_files)) => {
-                cache.save_if_dirty(&cache_path)?;
-                vault.save_verified_cache()?;
+                crate::perf::time("checkpoint.statcache_save", || {
+                    cache.save_if_dirty(&cache_path)
+                })?;
+                crate::perf::time("checkpoint.verified_save", || vault.save_verified_cache())?;
                 return Ok(TreeBuildReport {
                     root_tree,
                     skipped_files,
@@ -232,6 +249,7 @@ fn build_tree_report_with_modes(
                 if matches!(error, Error::WorkspaceChanged { .. })
                     && attempt + 1 < MAX_SNAPSHOT_ATTEMPTS =>
             {
+                crate::perf::add("checkpoint.retries", 1);
                 last_error = Some(error);
                 std::thread::sleep(retry_delay(attempt));
             }
@@ -253,26 +271,35 @@ fn build_tree_parts(
     cache: &mut StatCache,
     mode_overrides: &HashMap<PathBuf, u32>,
 ) -> Result<(ObjectId, Vec<PathBuf>)> {
-    let scan = scan_workspace_report(workspace, policy)?;
+    // Before the scan, so that every timestamp it reads can be trusted later.
+    let flush = crate::perf::time("tree.flush_syncfs", || {
+        platform::flush_mapped_writes(workspace)
+    })
+    .map_err(|source| Error::Io {
+        action: "flush pending writes in",
+        path: workspace.to_path_buf(),
+        source,
+    })?;
+    let scan = crate::perf::time("tree.scan", || scan_workspace_report(workspace, policy))?;
+    crate::perf::add("tree.entries", scan.entries.len() as u64);
     let mut root = Node::Directory {
         children: BTreeMap::new(),
         mode: 0o755,
     };
     let mut captured: HashMap<PathBuf, ObjectId> = HashMap::new();
     let batch = BlobBatch::new();
-    let mut prefetched = prefetch_blobs(vault, &scan, cache, &batch);
+    let (cached_ids, misses) =
+        crate::perf::time("tree.cache_lookup", || look_up_cached(&scan, cache));
+    let mut prefetched = crate::perf::time("tree.prefetch_capture", || {
+        prefetch_blobs(vault, &misses, &batch)
+    });
     let mut cached_hits: Vec<Option<ObjectId>> = vec![None; scan.entries.len()];
-    let mut cached_ids = Vec::new();
-    for (index, entry) in scan.entries.iter().enumerate() {
-        if matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile)
-            && !prefetched.contains_key(entry.absolute_path())
-            && let Some(id) = cache.lookup_fingerprint(entry.absolute_path(), entry.fingerprint())
-        {
-            cached_ids.push((index, id));
-        }
-    }
     let ids: Vec<ObjectId> = cached_ids.iter().map(|(_, id)| *id).collect();
-    let verified = vault.verify_blobs_cached_optional(&ids)?;
+    crate::perf::add("tree.cache_hits", ids.len() as u64);
+    let verified = crate::perf::time("tree.verify_cached", || {
+        vault.verify_blobs_cached_optional(&ids)
+    })?;
+    let phase = crate::perf::span("tree.assemble");
     for ((index, id), exists) in cached_ids.into_iter().zip(verified) {
         if exists {
             cached_hits[index] = Some(id);
@@ -286,7 +313,8 @@ fn build_tree_parts(
                 let id = match prefetched.remove(entry.absolute_path()) {
                     Some(blob) => {
                         let path = entry.absolute_path().to_path_buf();
-                        cache.insert_verified(path, blob.fingerprint, blob.id);
+                        let flushed_ms = flush.time_for(entry.device());
+                        cache.insert_verified(path, blob.fingerprint, blob.id, flushed_ms);
                         blob.id
                     }
                     None => match cached_hits[index] {
@@ -296,6 +324,7 @@ fn build_tree_parts(
                             entry.absolute_path(),
                             cache,
                             &batch,
+                            flush.time_for(entry.device()),
                         )?,
                     },
                 };
@@ -323,62 +352,96 @@ fn build_tree_parts(
         )?;
     }
 
-    let after = scan_workspace_consistency(workspace, &scan, policy)?;
-    ensure_unchanged(&scan, &after, &captured)?;
-    forget_vanished_files(cache, workspace, &scan);
+    drop(phase);
+    let after = crate::perf::time("tree.consistency_scan", || {
+        scan_workspace_consistency(workspace, &scan, policy)
+    })?;
+    crate::perf::time("tree.ensure_unchanged", || {
+        ensure_unchanged(&scan, &after, &captured)
+    })?;
+    crate::perf::time("tree.forget_vanished", || {
+        forget_vanished_files(cache, workspace, &scan, policy)
+    });
 
-    batch.finish(vault)?;
-    let root_tree = write_tree(vault, &root)?;
+    crate::perf::time("tree.batch_finish", || batch.finish(vault))?;
+    let root_tree = crate::perf::time("tree.write_trees", || write_trees(vault, &root))?;
     Ok((root_tree, scan.skipped_files))
 }
 
 /// Drop cache entries below the workspace that the scan no longer finds, so
 /// deleted files do not accumulate in the cache forever.
-fn forget_vanished_files(cache: &mut StatCache, workspace: &Path, scan: &ScanReport) {
-    if cache.len() == scan.entries.len() {
+fn forget_vanished_files(
+    cache: &mut StatCache,
+    workspace: &Path,
+    scan: &ScanReport,
+    policy: &ScanPolicy,
+) {
+    // Only files are cached, and every scanned one is by now, so equal counts
+    // leave nothing to drop. Counting folders too never matched.
+    let files = scan
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile))
+        .count();
+    if cache.len() == files {
         return;
     }
     let mut present: HashSet<&Path> = HashSet::with_capacity(scan.entries.len());
     present.extend(scan.entries.iter().map(ScannedEntry::absolute_path));
-    cache.retain(|path| !path.starts_with(workspace) || present.contains(path));
+    // A file the policy did not look at is not gone. Dropping its entry would
+    // make the next full checkpoint copy it all over again.
+    cache.retain(|path| match path.strip_prefix(workspace) {
+        Ok(relative) => present.contains(path) || policy.may_omit(relative),
+        Err(_) => true,
+    });
+}
+
+/// Split the scanned files into those the cache knows, by position in the
+/// scan, and the paths of those that must be read.
+///
+/// One lookup per file, against the fingerprint the scan already recorded, so
+/// nothing is stat-ed here. The answer can be stale if a file changed after the
+/// scan. That is harmless: the consistency check rejects a workspace that moved.
+fn look_up_cached<'scan>(
+    scan: &'scan ScanReport,
+    cache: &StatCache,
+) -> (Vec<(usize, ObjectId)>, Vec<&'scan Path>) {
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for (index, entry) in scan.entries.iter().enumerate() {
+        if matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile) {
+            match cache.lookup_fingerprint(entry.absolute_path(), entry.fingerprint()) {
+                Some(id) => hits.push((index, id)),
+                None => misses.push(entry.absolute_path()),
+            }
+        }
+    }
+    (hits, misses)
 }
 
 /// Capture uncached files concurrently so the filesystem can group their syncs.
-///
-/// A file counts as cached when the cache knows the fingerprint the scan
-/// already recorded for it, so this pass stats nothing itself. The answer can
-/// be stale if the file changed after the scan. That is harmless: the
-/// sequential pass looks the file up again with fresh metadata and captures
-/// anything missed, and the consistency check rejects a workspace that moved.
 /// Failures are left out: the sequential pass retries them and reports the error.
-fn prefetch_blobs(
+pub(crate) fn prefetch_blobs(
     vault: &Vault,
-    scan: &ScanReport,
-    cache: &StatCache,
+    misses: &[&Path],
     batch: &BlobBatch,
 ) -> HashMap<PathBuf, CapturedBlob> {
-    let misses: Vec<&Path> = scan
-        .entries
-        .iter()
-        .filter(|entry| matches!(entry.kind(), EntryKind::File | EntryKind::ExecutableFile))
-        .filter(|entry| {
-            cache
-                .lookup_fingerprint(entry.absolute_path(), entry.fingerprint())
-                .is_none()
-        })
-        .map(ScannedEntry::absolute_path)
-        .collect();
+    progress::expect_files(misses.len());
     let next = AtomicUsize::new(0);
     let done = Mutex::new(HashMap::with_capacity(misses.len()));
     std::thread::scope(|scope| {
         for _ in 0..CAPTURE_THREADS.min(misses.len()) {
-            scope.spawn(|| {
+            let progress = progress::current();
+            let (next, done) = (&next, &done);
+            scope.spawn(move || {
+                let _counting = progress.install();
                 while let Some(path) = misses.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if let Ok(blob) = vault.put_blob_from_file_deferred_batch(path, Some(batch))
                         && let Ok(mut done) = done.lock()
                     {
                         done.insert(path.to_path_buf(), blob);
                     }
+                    progress::file_done();
                 }
             });
         }
@@ -391,12 +454,26 @@ fn retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(SNAPSHOT_RETRY_BASE_MS.saturating_mul(1u64 << exponent))
 }
 
-/// Make a built snapshot the new HEAD.
-pub fn commit_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
-    vault.write_head(snapshot_id)
+/// Build and store a snapshot under `policy`, without making it HEAD. The
+/// caller holds the vault lock.
+pub(crate) fn build_snapshot_with_policy(
+    vault: &Vault,
+    workspace: &Path,
+    kind: SnapshotKind,
+    label: Option<String>,
+    policy: &ScanPolicy,
+) -> Result<ObjectId> {
+    let report =
+        build_snapshot_report_with_modes(vault, workspace, kind, label, policy, &HashMap::new())?;
+    Ok(report.built.snapshot_id)
 }
 
-enum Node {
+/// Make a built snapshot the new HEAD.
+pub fn commit_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    crate::perf::time("commit.write_head", || vault.write_head(snapshot_id))
+}
+
+pub(crate) enum Node {
     Directory {
         children: BTreeMap<Vec<u8>, Node>,
         mode: u32,
@@ -408,7 +485,7 @@ enum Node {
     },
 }
 
-fn insert_node(
+pub(crate) fn insert_node(
     node: &mut Node,
     components: &[Vec<u8>],
     kind: EntryKind,
@@ -474,7 +551,16 @@ fn insert_node(
     insert_node(child, rest, kind, mode, id, path)
 }
 
-fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
+/// Store every folder record, synced as one batch. They are all durable and in
+/// place when this returns, so a snapshot may then refer to them.
+pub(crate) fn write_trees(vault: &Vault, root: &Node) -> Result<ObjectId> {
+    let batch = BlobBatch::for_trees();
+    let id = write_tree(vault, root, &batch)?;
+    batch.finish(vault)?;
+    Ok(id)
+}
+
+fn write_tree(vault: &Vault, node: &Node, batch: &BlobBatch) -> Result<ObjectId> {
     let Node::Directory { children, .. } = node else {
         return Err(Error::InvalidWorkspace {
             path: PathBuf::from("."),
@@ -485,7 +571,7 @@ fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
     for (name, child) in children {
         match child {
             Node::Directory { mode, .. } => {
-                let id = write_tree(vault, child)?;
+                let id = write_tree(vault, child, batch)?;
                 entries.push(TreeEntry::with_mode(
                     name.clone(),
                     EntryKind::Directory,
@@ -499,7 +585,7 @@ fn write_tree(vault: &Vault, node: &Node) -> Result<ObjectId> {
         }
     }
     let tree = Tree::new(entries)?;
-    vault.put_tree(&tree)
+    vault.put_tree_batched(&tree, batch)
 }
 
 /// Check that nothing the snapshot captured moved while it was built.
@@ -592,7 +678,7 @@ fn first_difference(before: &ScanReport, after: &ScanReport) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn path_components(path: &Path) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn path_components(path: &Path) -> Result<Vec<Vec<u8>>> {
     let mut components = Vec::new();
     for component in path.components() {
         match component {
@@ -620,7 +706,7 @@ fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
     name.to_string_lossy().as_bytes().to_vec()
 }
 
-mod disk;
+pub(crate) mod disk;
 pub use disk::ensure_restore_possible;
 #[cfg(test)]
 mod consistency_tests;

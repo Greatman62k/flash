@@ -57,10 +57,10 @@ fn setup_merges_antigravity_groups_and_uninstall_removes_only_ours() {
         .as_array()
         .expect("array");
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0]["matcher"], "run_command");
+    assert_eq!(groups[0]["matcher"], "*");
     let entry = &groups[0]["hooks"][0];
     assert_eq!(entry["type"], "command");
-    assert_eq!(entry["timeout"], 30);
+    assert_eq!(entry["timeout"], 600);
     assert!(
         entry["command"]
             .as_str()
@@ -145,7 +145,13 @@ fn antigravity_payload_checkpoints_and_denies_with_exit_zero_json() {
         &antigravity_payload(&machine.workspace, "git status --short"),
     );
     common::assert_success(&safe);
+    assert_eq!(common::stdout(&safe).trim(), r#"{"decision":"allow"}"#);
     assert_eq_snapshots(&machine, before + 1);
+
+    // An empty payload is allowed too, and still needs a decision.
+    let empty = common::hook_with_stdin(&machine, "antigravity", "");
+    common::assert_success(&empty);
+    assert_eq!(common::stdout(&empty).trim(), r#"{"decision":"allow"}"#);
 
     let fifo = machine.workspace.join("pipe");
     let status = std::process::Command::new("mkfifo")

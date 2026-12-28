@@ -202,7 +202,7 @@ to a file, then diff two files.
 | `BENCH_EDIT_GAP_MS` | 1300 | Pause between edits, so each meets a quiet watcher past the racy window |
 | `BENCH_DEBOUNCE_MS`, `BENCH_MAX_DELAY_MS` | 50, 500 | Watcher timing for the edit and burst benchmarks. `bench_idle` always uses the engine defaults |
 | `BENCH_BURST_SIZES` | 100,1000,5000 | Changes per burst, comma separated, at least 10 each. The watcher falls back to a full scan once too many event paths are pending, so sizes on both sides of that limit show whether cost still follows the number of changed paths |
-| `BENCH_IDLE_SECS` | 30 | Idle window. The default full rescan is every 10 minutes, so a 30 s window does not include one; its cost is close to `warm_restart_s` |
+| `BENCH_IDLE_SECS` | 30 | Idle window. The default full rescan waits 30 s to 10 minutes, depending on how long the last one took, so a 30 s window may include one; its cost is close to `warm_restart_s` |
 | `BENCH_LARGE_MB` | 1024 | Size of the large file |
 | `BENCH_TIMEOUT_SECS` | 1800 | How long to wait for the watcher before failing |
 

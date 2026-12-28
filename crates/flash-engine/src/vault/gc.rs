@@ -103,6 +103,7 @@ pub fn collect_garbage_with_floor(
     keep: &[ObjectId],
     floor: Floor,
 ) -> Result<GcReport> {
+    let _perf_fn = crate::perf::span("gc.total");
     let _lock = vault.lock()?;
     let entries = history(vault)?;
     let latest_guard = entries
@@ -173,6 +174,7 @@ pub fn collect_garbage_with_floor(
 }
 
 fn pin_is_active(path: &Path) -> bool {
+    let _perf_fn = crate::perf::span("gc.pin_check");
     if crate::vault::objects::pin_is_active_in_process(path) {
         return true;
     }
@@ -270,6 +272,7 @@ fn mark_tree(
 }
 
 fn remove_unmarked(vault: &Vault, marked: &HashSet<(ObjectKind, ObjectId)>) -> Result<usize> {
+    let _perf_fn = crate::perf::span("gc.sweep");
     let mut removed = 0;
     for kind in [ObjectKind::Blob, ObjectKind::Tree, ObjectKind::Snapshot] {
         let dir = vault.root().join("objects").join(kind.directory());

@@ -5,15 +5,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use flash_engine::progress::{self, Progress};
 use flash_engine::{
     DEFAULT_RETENTION_MS, Floor, GcReport, MIN_KEPT_ACTIVE_DAYS, MIN_KEPT_SNAPSHOTS, Vault,
     WatchConfig, WatcherHandle, collect_garbage_with_floor,
 };
 
 use crate::alerts::Alerts;
+use crate::backfill::Backfills;
 use crate::identity;
 use crate::pair;
 use crate::project;
+use crate::service::stall::{Part, Parts, spawn_heartbeat};
 use crate::trust;
 
 const SYNC_INTERVAL: Duration = Duration::from_millis(500);
@@ -40,6 +43,7 @@ struct DaemonState {
     gc_runs: HashMap<PathBuf, mpsc::Receiver<std::result::Result<GcReport, String>>>,
     last_gc: HashMap<PathBuf, Instant>,
     alerts: Alerts,
+    backfills: Backfills,
 }
 
 struct ProjectFailure {
@@ -68,23 +72,36 @@ fn run_daemon() -> Result<()> {
             "flash: daemon: events are not being copied to the system log, so a change to events.log cannot be checked against it: {error:#}"
         );
     }
-    let heartbeat_home = home.clone();
-    thread::spawn(move || {
-        loop {
-            if let Err(error) = project::write_daemon_heartbeat(&heartbeat_home) {
-                eprintln!("flash: daemon: {error}");
-            }
-            thread::sleep(SYNC_INTERVAL);
-        }
-    });
+    let main_loop = Progress::default();
+    let _counting = main_loop.install();
+    let parts = Parts::default();
+    parts.replace(vec![Part {
+        project: None,
+        progress: main_loop.clone(),
+    }]);
+    spawn_heartbeat(home.clone(), parts.clone(), SYNC_INTERVAL);
     let mut state = DaemonState::default();
     state.alerts.set_ran_before(ran_before);
     loop {
         if let Err(error) = sync_watchers(&home, &mut state, Instant::now()) {
             eprintln!("flash: daemon: {error}");
         }
+        parts.replace(moving_parts(&state, &main_loop));
+        progress::step();
         thread::sleep(SYNC_INTERVAL);
     }
+}
+
+fn moving_parts(state: &DaemonState, main_loop: &Progress) -> Vec<Part> {
+    let mut parts = vec![Part {
+        project: None,
+        progress: main_loop.clone(),
+    }];
+    parts.extend(state.watchers.iter().map(|(vault_root, watcher)| Part {
+        project: state.watched.get(vault_root).cloned(),
+        progress: watcher.progress(),
+    }));
+    parts
 }
 
 fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<()> {
@@ -102,6 +119,7 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
 
     let mut active = HashSet::new();
     for enrolled in report.projects {
+        progress::step();
         let vault_root = enrolled.vault_root.clone();
         active.insert(vault_root.clone());
         if project::is_disabled(&vault_root) {
@@ -184,12 +202,16 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         if due && !state.tracked_refreshes.contains_key(&vault_root) {
             spawn_tracked_refresh(state, home, &vault_root, &enrolled.workspace, now);
         }
-        if gc_due(state.last_gc.get(&vault_root).copied(), now)
+        // Cleanup waits: what has been copied so far is in no snapshot yet.
+        let copying = state.backfills.tick(&vault_root, &enrolled.workspace, now);
+        if !copying
+            && gc_due(state.last_gc.get(&vault_root).copied(), now)
             && !state.gc_runs.contains_key(&vault_root)
         {
             spawn_gc(state, home, &vault_root, now);
         }
     }
+    collect_home_files(home, state, &mut active, now);
     let inactive: Vec<PathBuf> = state
         .watchers
         .keys()
@@ -307,6 +329,26 @@ fn poll_gc_runs(state: &mut DaemonState) {
     }
 }
 
+/// Copies of files expire like snapshots, though no project lists them.
+fn collect_home_files(
+    home: &Path,
+    state: &mut DaemonState,
+    active: &mut HashSet<PathBuf>,
+    now: Instant,
+) {
+    for store in crate::home_files::STORES {
+        let copies = home.join(store.dir());
+        if !copies.is_dir() {
+            continue;
+        }
+        active.insert(copies.clone());
+        if gc_due(state.last_gc.get(&copies).copied(), now) && !state.gc_runs.contains_key(&copies)
+        {
+            spawn_gc(state, home, &copies, now);
+        }
+    }
+}
+
 fn gc_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.duration_since(last) >= GC_INTERVAL)
 }
@@ -394,7 +436,7 @@ fn start_watcher(home: &Path, enrolled: &project::EnrolledProject) -> Result<Wat
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
     let config = WatchConfig {
-        tracked_files,
+        tracked_files: tracked_files.into(),
         tracked_files_error,
         ..WatchConfig::default()
     };

@@ -18,6 +18,9 @@ This page was moved out of the main README without changes to its content, so th
 | `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off) |
 | `flash log [path]` | List snapshots or file versions; short ids and ages on a terminal, full ids when piped (`--json` streams JSON Lines) |
 | `flash restore` | Recover a snapshot or selected paths by full id or a unique start of it, 8 or more characters (`--json` with `--yes` for in-place) |
+| `flash home` | List the copies of files that are in no project, in your home folder or outside it |
+| `flash home show <id>` | List the files in one copy |
+| `flash home restore <id> [path]...` | Put copied files back; asks first (`--yes` skips). Removes nothing, and copies what it overwrites |
 | `flash allow-once` | Let one blocked command run without a checkpoint (a person must confirm at the terminal) |
 | `flash limit [SIZE]` | Show, set (`flash limit 20GiB`) or remove (`--remove`) the vault size limit; raising or removing one needs a person at the terminal |
 | `flash doctor` | Diagnose wrapper, shell probes, agent hooks, service, home registration, disk and project protection (`--json` available) |

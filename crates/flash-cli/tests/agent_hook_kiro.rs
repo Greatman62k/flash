@@ -45,10 +45,10 @@ fn setup_installs_kiro_hook_file_and_preserves_user_hooks() {
     let hooks = installed["hooks"].as_array().expect("array");
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0]["trigger"], "PreToolUse");
-    assert_eq!(hooks[0]["matcher"], "shell");
+    assert_eq!(hooks[0]["matcher"], "*");
     assert_eq!(hooks[0]["enabled"], true);
     assert_eq!(hooks[0]["action"]["type"], "command");
-    assert_eq!(hooks[0]["action"]["timeout"], 30);
+    assert_eq!(hooks[0]["timeout"], 600);
     assert!(
         hooks[0]["action"]["command"]
             .as_str()
@@ -138,7 +138,13 @@ fn kiro_pre_tool_use_payload_checkpoints_and_malformed_blocks() {
 fn kiro_doctor_reports_missing_and_disabled_hooks() {
     let temp = tempfile::tempdir().expect("temp dir");
     let home = temp.path();
-    fs::create_dir_all(home.join(".kiro")).expect("kiro dir");
+    fs::create_dir_all(home.join(".kiro/settings")).expect("kiro dir");
+    // This is about the V3 hook file; V2 is in `agent_hook_kiro_default.rs`.
+    fs::write(
+        home.join(".kiro/settings/cli.json"),
+        r#"{"chat.agentEngine":"v3"}"#,
+    )
+    .expect("write settings");
     let exe = Path::new(env!("CARGO_BIN_EXE_flash"));
     let problems = flash_cli::agent_hooks::doctor_problems(home, exe);
     assert_eq!(problems.len(), 1, "{problems:?}");

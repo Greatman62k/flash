@@ -8,9 +8,11 @@ use std::path::{Component, Path, PathBuf};
 use std::cell::RefCell;
 
 use crate::error::{Error, Result};
+use crate::progress;
 use crate::vault::EntryKind;
 use crate::vault::cache::{FileFingerprint, now_ms};
-use crate::workspace::tracked::TrackedIndex;
+use crate::workspace::order::path_order;
+use crate::workspace::tracked::{TrackedIndex, TrackedList};
 
 /// Policy for walking a workspace.
 #[derive(Debug, Clone, Default)]
@@ -18,7 +20,7 @@ pub struct ScanPolicy {
     /// Directory names skipped during the walk.
     pub skip_directories: Vec<OsString>,
     /// Inside a skipped directory only these files are kept.
-    pub tracked_files: Vec<PathBuf>,
+    pub tracked_files: TrackedList,
     /// Skip Git lock files under `.git`.
     pub skip_git_locks: bool,
     /// Skip regular files larger than this many bytes.
@@ -26,11 +28,22 @@ pub struct ScanPolicy {
 }
 
 impl ScanPolicy {
+    /// Whether a file at this workspace-relative path may be left out because
+    /// of a skipped folder above it.
+    pub(crate) fn may_omit(&self, relative: &Path) -> bool {
+        relative.parent().is_some_and(|folders| {
+            folders.components().any(|part| {
+                matches!(part, Component::Normal(name)
+                    if self.skip_directories.iter().any(|skip| skip == name))
+            })
+        })
+    }
+
     /// Policy for a Guard checkpoint: include ignored folders and `.git`, skip locks.
     pub fn checkpoint() -> Self {
         Self {
             skip_directories: Vec::new(),
-            tracked_files: Vec::new(),
+            tracked_files: TrackedList::default(),
             skip_git_locks: true,
             max_file_bytes: None,
         }
@@ -45,10 +58,16 @@ pub struct ScannedEntry {
     kind: EntryKind,
     mode: u32,
     fingerprint: FileFingerprint,
+    /// The filesystem the entry is on.
+    device: u64,
     symlink_target: Option<PathBuf>,
 }
 
 impl ScannedEntry {
+    pub(crate) fn device(&self) -> u64 {
+        self.device
+    }
+
     /// Path relative to the workspace root.
     pub fn relative_path(&self) -> &Path {
         &self.relative_path
@@ -94,6 +113,7 @@ impl ScannedEntry {
             kind,
             mode,
             fingerprint,
+            device: 0,
             symlink_target,
         }
     }
@@ -114,12 +134,12 @@ pub fn scan_workspace(root: &Path, policy: &ScanPolicy) -> Result<Vec<ScannedEnt
 
 /// Walk a workspace and report files skipped by size or special-file policy.
 pub fn scan_workspace_report(root: &Path, policy: &ScanPolicy) -> Result<ScanReport> {
-    let tracked = TrackedIndex::new(&policy.tracked_files);
+    let tracked = policy.tracked_files.index();
     let mut report = ScanReport::default();
-    scan_dir(root, Path::new(""), policy, &tracked, &mut report, false)?;
+    scan_dir(root, Path::new(""), policy, tracked, &mut report, false)?;
     report
         .entries
-        .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        .sort_by(|left, right| path_order(&left.relative_path, &right.relative_path));
     report.skipped_files.sort();
     Ok(report)
 }
@@ -135,7 +155,7 @@ pub(crate) fn scan_workspace_consistency(
     before: &ScanReport,
     policy: &ScanPolicy,
 ) -> Result<ScanReport> {
-    let tracked = TrackedIndex::new(&policy.tracked_files);
+    let tracked = policy.tracked_files.index();
     let now = now_ms();
     let mut report = ScanReport::default();
     let mut relist = BTreeSet::new();
@@ -190,7 +210,7 @@ pub(crate) fn scan_workspace_consistency(
             root,
             &directory,
             policy,
-            &tracked,
+            tracked,
             before,
             &mut added,
             &mut report,
@@ -299,6 +319,7 @@ fn entry_from_metadata_at(
             kind: EntryKind::Directory,
             mode: metadata_mode(metadata, EntryKind::Directory),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
     }
@@ -314,6 +335,7 @@ fn entry_from_metadata_at(
             kind,
             mode: metadata_mode(metadata, kind),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
     }
@@ -326,6 +348,7 @@ fn entry_from_metadata_at(
             kind: EntryKind::Symlink,
             mode: metadata_mode(metadata, EntryKind::Symlink),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: Some(target),
         });
     }
@@ -367,9 +390,10 @@ fn scan_requested(
     policy: &ScanPolicy,
     descend: bool,
 ) -> Result<ScanReport> {
-    let tracked = TrackedIndex::new(&policy.tracked_files);
+    let tracked = policy.tracked_files.index();
     let mut report = ScanReport::default();
     for path in paths {
+        progress::step();
         if path.as_os_str().is_empty() || !is_relative_normal(path) {
             return Err(Error::InvalidWorkspace {
                 path: root.join(path),
@@ -391,9 +415,9 @@ fn scan_requested(
             Err(error) => return Err(scan_error("stat", &absolute, error)),
         };
         let inside = inside_skipped_directory(path, policy);
-        scan_relative_entry(root, path, &metadata, policy, &tracked, &mut report, inside)?;
+        scan_relative_entry(root, path, &metadata, policy, tracked, &mut report, inside)?;
         if descend && metadata.file_type().is_dir() {
-            scan_dir(root, path, policy, &tracked, &mut report, inside)?;
+            scan_dir(root, path, policy, tracked, &mut report, inside)?;
         }
     }
     report
@@ -438,6 +462,7 @@ fn scan_relative_entry(
             kind: EntryKind::Directory,
             mode: metadata_mode(metadata, EntryKind::Directory),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
         return Ok(());
@@ -467,6 +492,7 @@ fn scan_relative_entry(
             kind,
             mode: metadata_mode(metadata, kind),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
     } else if metadata.file_type().is_symlink() {
@@ -478,6 +504,7 @@ fn scan_relative_entry(
             kind: EntryKind::Symlink,
             mode: metadata_mode(metadata, EntryKind::Symlink),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: Some(target),
         });
     } else {
@@ -599,6 +626,7 @@ fn scan_entry(
     report: &mut ScanReport,
     inside_skipped: bool,
 ) -> Result<()> {
+    progress::step();
     let fingerprint = FileFingerprint::from_metadata(metadata);
     if metadata.file_type().is_dir() {
         let dir_is_skipped = inside_skipped || is_skip_directory(name, policy);
@@ -611,6 +639,7 @@ fn scan_entry(
             kind: EntryKind::Directory,
             mode: metadata_mode(metadata, EntryKind::Directory),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
         scan_dir(
@@ -658,6 +687,7 @@ fn scan_entry(
             kind,
             mode: metadata_mode(metadata, kind),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: None,
         });
     } else if metadata.file_type().is_symlink() {
@@ -669,6 +699,7 @@ fn scan_entry(
             kind: EntryKind::Symlink,
             mode: metadata_mode(metadata, EntryKind::Symlink),
             fingerprint,
+            device: device_of(metadata),
             symlink_target: Some(target),
         });
     } else {
@@ -678,6 +709,19 @@ fn scan_entry(
         });
     }
     Ok(())
+}
+
+fn device_of(metadata: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.dev()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
 }
 
 const PARALLEL_SCAN_MIN: usize = 256;
@@ -706,10 +750,13 @@ fn parallel_metadata(
                 let start = thread * per_thread;
                 let end = (start + per_thread).min(items.len());
                 let slice = &items[start..end];
+                let progress = progress::current();
                 scope.spawn(move || {
+                    let _counting = progress.install();
                     slice
                         .iter()
                         .map(|(_, _, absolute)| fs::symlink_metadata(absolute))
+                        .inspect(|_| progress::step())
                         .collect::<Vec<_>>()
                 })
             })
@@ -731,6 +778,7 @@ fn parallel_metadata(
 }
 
 fn stat_before_entry(entry: &ScannedEntry, now: u64) -> Result<(ScannedEntry, bool)> {
+    progress::step();
     let metadata = match fs::symlink_metadata(entry.absolute_path()) {
         Ok(metadata) => metadata,
         Err(error)
@@ -772,7 +820,9 @@ fn parallel_before_stats(
                 let start = thread * per_thread;
                 let end = (start + per_thread).min(entries.len());
                 let slice = &entries[start..end];
+                let progress = progress::current();
                 scope.spawn(move || {
+                    let _counting = progress.install();
                     slice
                         .iter()
                         .map(|entry| stat_before_entry(entry, now))

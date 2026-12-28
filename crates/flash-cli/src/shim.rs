@@ -11,6 +11,7 @@ use flash_engine::{SnapshotKind, Vault, checkpoint};
 use crate::events;
 use crate::guard::hint;
 use crate::identity;
+use crate::progress_line;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
 
@@ -210,12 +211,14 @@ fn recorded_vault_matches(vault_root: &Path, workspace: &Path) -> Result<bool> {
 
 fn checkpoint_project(tool: &str, project: &EnrolledProject, workspace: &Path) -> Result<()> {
     let vault = Vault::open(&project.vault_root)?;
-    checkpoint(
-        &vault,
-        workspace,
-        SnapshotKind::Guard,
-        Some(format!("{tool} shim")),
-    )?;
+    progress_line::watch(&format!("saving a snapshot before {tool}"), || {
+        checkpoint(
+            &vault,
+            workspace,
+            SnapshotKind::Guard,
+            Some(format!("{tool} shim")),
+        )
+    })?;
     Ok(())
 }
 
@@ -242,6 +245,7 @@ fn find_real_tool(tool: &str) -> Result<PathBuf> {
 }
 
 fn exec_real(real: &Path, args: &[OsString]) -> u8 {
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real);
     command.args(args);
     #[cfg(unix)]

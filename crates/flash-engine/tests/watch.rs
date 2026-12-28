@@ -181,7 +181,7 @@ fn timeline_skips_excluded_directories_but_keeps_tracked_files() {
     fs::write(workspace.join("src/main.rs"), b"main").expect("write main");
     let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
     let config = WatchConfig {
-        tracked_files: vec![std::path::PathBuf::from("node_modules/pkg/tracked.js")],
+        tracked_files: vec![std::path::PathBuf::from("node_modules/pkg/tracked.js")].into(),
         ..fast_config()
     };
 
@@ -220,7 +220,7 @@ fn timeline_skips_nested_build_directories_but_keeps_tracked_files_and_plain_fil
     fs::write(workspace.join("tools/build"), b"#!/bin/sh\n").expect("write build script");
     let vault = Vault::create(&temp.path().join("vault")).expect("create vault");
     let config = WatchConfig {
-        tracked_files: vec![std::path::PathBuf::from("packages/app/build/keep.rs")],
+        tracked_files: vec![std::path::PathBuf::from("packages/app/build/keep.rs")].into(),
         ..fast_config()
     };
 

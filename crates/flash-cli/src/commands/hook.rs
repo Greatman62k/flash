@@ -1,15 +1,30 @@
 //! `flash hook`: the pre-command entry point called by agent hooks.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::agent_hooks::{Adapter, Agent, AllowStyle, Deny, Payload};
-use crate::commands::run::protect_before_start;
-use crate::guard::hint;
-use crate::guard::hook::{HookGuard, git_invocations, refusal};
+use crate::agent_hooks::{Adapter, Agent, Payload};
+use crate::guard::hook::{
+    HookGuard, Terminal, at_risk_by_edit, code_refusal, edit_refusal, git_invocations,
+    patch_targets, refusal, resolve_targets,
+};
 use crate::trust;
+use warnings::{Warning, off_warning, pending_copy, protect_here, unwatched_here, vault_here};
+
+#[path = "hook_answer.rs"]
+mod answer;
+#[path = "hook_deadline.rs"]
+mod deadline;
+#[path = "hook_home.rs"]
+mod home;
+#[path = "hook_reach.rs"]
+mod reach;
+#[path = "hook_warnings.rs"]
+mod warnings;
+#[path = "hook_worker.rs"]
+mod worker;
 
 struct Blocked {
     command: String,
@@ -25,12 +40,21 @@ pub fn run(agent: Option<String>, command: Option<String>, cwd: Option<PathBuf>)
         .and_then(Agent::from_id)
         .unwrap_or(Agent::Claude)
         .adapter();
-    match execute(adapter, command, cwd) {
-        Ok(()) => {
-            render_allow(adapter.allow);
+    if let Some(code) = worker::hand_over(adapter) {
+        return code;
+    }
+    deadline::start(adapter);
+    // Cleared once the input shows that Copilot CLI sent it.
+    let mut vscode = adapter.agent == Agent::Copilot;
+    let result = execute(adapter, command, cwd, &mut vscode);
+    // Only one answer may be printed: this one, or the deadline's.
+    deadline::claim_answer();
+    match result {
+        Ok(warnings) => {
+            answer::allow(adapter, &warnings, vscode);
             0
         }
-        Err(Blocked { command, error }) => render_deny(adapter, &command, &error),
+        Err(Blocked { command, error }) => answer::deny(adapter, &command, &error, vscode),
     }
 }
 
@@ -38,10 +62,11 @@ fn execute(
     adapter: &Adapter,
     command: Option<String>,
     cwd_arg: Option<PathBuf>,
-) -> Result<(), Blocked> {
+    vscode: &mut bool,
+) -> Result<Vec<Warning>, Blocked> {
     if let Some(command) = command {
         let cwd = cwd_arg.unwrap_or(current_dir()?);
-        return guard_command(command, cwd);
+        return guard_command(command, cwd, None);
     }
     let mut input = String::new();
     std::io::stdin()
@@ -50,30 +75,110 @@ fn execute(
             command: "<hook input>".to_string(),
             error: error.into(),
         })?;
+    worker::crash_if_asked();
+    // Cursor can start its payload with a byte order mark, which is not JSON.
+    let input = input.trim_start_matches('\u{feff}');
     if input.trim().is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let value: Value = serde_json::from_str(&input).map_err(|error| Blocked {
+    let value: Value = serde_json::from_str(input).map_err(|error| Blocked {
         command: "<hook input>".to_string(),
         error: anyhow::anyhow!("invalid hook JSON: {error}"),
     })?;
+    *vscode &= value.get("toolName").is_none();
+    deadline::sent_by_vscode(*vscode);
+    let terminal = terminal_of(adapter, &value);
     match (adapter.parse)(&value) {
-        Payload::Allow => Ok(()),
+        Payload::Allow => Ok(Vec::new()),
         Payload::MissingCommand => Err(Blocked {
             command: "<missing command>".to_string(),
             error: anyhow::anyhow!("the hook payload has no tool_input.command"),
         }),
+        Payload::Unclear {
+            label,
+            input,
+            cwd: payload_cwd,
+        } => {
+            let cwd = payload_cwd.or(cwd_arg).unwrap_or(current_dir()?);
+            let cwd = enter(&label, cwd)?;
+            // Typed text and program code can switch Flash off as well as a
+            // command can.
+            let code = value
+                .pointer("/tool_input/code")
+                .or_else(|| value.pointer("/toolCall/args/Script"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Ok(trusted) = trust::trusted_home()
+                && let Some(reason) = refusal(&input, &cwd, &trusted.path)
+                    .or_else(|| code_refusal(code, &trusted.path))
+            {
+                return Err(Blocked {
+                    command: label,
+                    error: anyhow::anyhow!(reason),
+                });
+            }
+            guard_edit(&[], "", cwd, &label)
+        }
         Payload::Command {
             command,
             cwd: payload_cwd,
         } => {
             let cwd = payload_cwd.or(cwd_arg).unwrap_or(current_dir()?);
-            guard_command(command, cwd)
+            guard_command(command, cwd, terminal)
+        }
+        Payload::SaveThenCommand {
+            files,
+            command,
+            cwd: payload_cwd,
+        } => {
+            let cwd = payload_cwd.or(cwd_arg).unwrap_or(current_dir()?);
+            save_then_guard(&files, command, cwd, terminal)
+        }
+        Payload::Roots { roots } => {
+            let mut warnings = Vec::new();
+            for root in roots {
+                warnings.extend(guard_edit(&[], input, root, "edit")?);
+            }
+            Ok(warnings)
+        }
+        Payload::Patch {
+            patch,
+            cwd: payload_cwd,
+        } => {
+            let cwd = payload_cwd.or(cwd_arg).unwrap_or(current_dir()?);
+            guard_edit(&patch_targets(&patch), input, cwd, "edit")
+        }
+        Payload::Edit {
+            files,
+            cwd: payload_cwd,
+        } => {
+            let cwd = payload_cwd.or(cwd_arg).unwrap_or(current_dir()?);
+            guard_edit(&files, input, cwd, "edit")
         }
     }
 }
 
-fn guard_command(command: String, cwd: PathBuf) -> Result<(), Blocked> {
+/// Save before a call that must be saved whatever its command does, then check
+/// the command like any other.
+fn save_then_guard(
+    files: &[PathBuf],
+    command: String,
+    cwd: PathBuf,
+    terminal: Option<Terminal>,
+) -> Result<Vec<Warning>, Blocked> {
+    let cwd = enter(&command, cwd)?;
+    let mut warnings = guard_edit(files, "", cwd.clone(), &command)?;
+    for warning in guard_command(command, cwd, terminal)? {
+        if !warnings.iter().any(|seen| seen.text == warning.text) {
+            warnings.push(warning);
+        }
+    }
+    Ok(warnings)
+}
+
+/// Move to the directory the agent's tool runs in.
+fn enter(label: &str, cwd: PathBuf) -> Result<PathBuf, Blocked> {
+    deadline::working_on(label);
     let base = current_dir()?;
     let cwd = if cwd.is_absolute() {
         cwd
@@ -81,9 +186,93 @@ fn guard_command(command: String, cwd: PathBuf) -> Result<(), Blocked> {
         base.join(cwd)
     };
     std::env::set_current_dir(&cwd).map_err(|error| Blocked {
-        command: command.clone(),
+        command: label.to_string(),
         error: anyhow::anyhow!("cannot enter working directory {}: {error}", cwd.display()),
     })?;
+    Ok(cwd)
+}
+
+/// Save the projects an edit tool is about to write in.
+fn guard_edit(
+    files: &[PathBuf],
+    written: &str,
+    cwd: PathBuf,
+    what: &str,
+) -> Result<Vec<Warning>, Blocked> {
+    let cwd = enter("this file edit", cwd)?;
+    let targets = resolve_targets(files, &cwd);
+    let line = match targets.as_slice() {
+        [] => what.to_string(),
+        [first, rest @ ..] => {
+            let name = first.strip_prefix(&cwd).unwrap_or(first).display();
+            match rest.len() {
+                0 => format!("edit {name}"),
+                more => format!("edit {name} and {more} more"),
+            }
+        }
+    };
+    deadline::working_on(&line);
+    let blocked = |error| Blocked {
+        command: line.clone(),
+        error,
+    };
+    if let Ok(trusted) = trust::trusted_home()
+        && let Some(reason) = edit_refusal(&targets, written, &trusted.path)
+    {
+        return Err(blocked(anyhow::anyhow!(reason)));
+    }
+    let mut warnings = Vec::new();
+    protect_here(&mut warnings);
+    let unwatched = unwatched_here();
+    let here = vault_here();
+    let mut guard = HookGuard::new();
+    let off = guard
+        .save_before_edit(&targets, &cwd, &line)
+        .map_err(blocked)?;
+    warnings.extend(off.iter().map(|root| off_warning(root, "this edit")));
+    let copied = home::keep(|flash| at_risk_by_edit(&targets, &cwd, flash), &line);
+    warnings.extend(copied.map_err(|error| Blocked {
+        command: line.clone(),
+        error,
+    })?);
+    warnings.extend(unwatched.map(|text| Warning {
+        text: text.to_string(),
+        said: false,
+    }));
+    warnings.extend(
+        here.filter(|(home, vault)| !guard.saved(home, vault))
+            .and_then(|(home, vault)| pending_copy(&home, &vault)),
+    );
+    Ok(warnings)
+}
+
+/// The shell of a Copilot or VS Code call. It keeps its folder from one call to
+/// the next, and the payload does not say which folder that is.
+fn terminal_of(adapter: &Adapter, value: &Value) -> Option<Terminal> {
+    let field = |a: &str, b: &str| value.get(a).or_else(|| value.get(b))?.as_str();
+    // A task starts in its workspace folder, not in the shared shell.
+    if adapter.agent != Agent::Copilot
+        || field("tool_name", "toolName") == Some("create_and_run_task")
+    {
+        return None;
+    }
+    let home = trust::trusted_home().ok()?.path;
+    // Copilot CLI names its fields in camel case and runs its own shell.
+    let vscode = value.get("toolName").is_none();
+    Some(Terminal::open(
+        &home,
+        field("session_id", "sessionId"),
+        vscode,
+    ))
+}
+
+fn guard_command(
+    command: String,
+    cwd: PathBuf,
+    terminal: Option<Terminal>,
+) -> Result<Vec<Warning>, Blocked> {
+    let _perf_fn = flash_engine::perf::span("hook.guard_command");
+    let cwd = enter(&command, cwd)?;
     if let Ok(trusted) = trust::trusted_home()
         && let Some(reason) = refusal(&command, &cwd, &trusted.path)
     {
@@ -92,33 +281,54 @@ fn guard_command(command: String, cwd: PathBuf) -> Result<(), Blocked> {
             error: anyhow::anyhow!(reason),
         });
     }
-    // Enrol at the agent's first shell command, not its first guarded one, so
-    // that even a plain `rm` has a snapshot behind it. This never blocks.
-    if let Ok(trusted) = trust::trusted_home()
-        && trust::setup_complete(&trusted.path)
-        && let Err(error) = protect_before_start(&trusted.path, "agent hook")
-    {
-        eprintln!("flash: warning: this project is not protected yet: {error:#}");
-    }
-    let invocations = git_invocations(&command, &cwd);
-    if invocations.is_empty() {
-        return Ok(());
-    }
+    let mut warnings = Vec::new();
+    protect_here(&mut warnings);
+    // Asked here, while still in the command's own directory.
+    let unwatched = unwatched_here();
+    let here = vault_here();
+    let mut guard = guard_invocations(&command, &cwd)?;
+    // Only the guard has already said its warnings on stderr.
+    let guard_spoke = guard.checkpointed();
+    let off = reach::save_and_copy(&mut guard, &command, &cwd, terminal, &mut warnings)?;
+    warnings.extend(off.iter().map(|root| off_warning(root, "this command")));
+    warnings.extend(guard.unprotected().iter().map(|root| Warning {
+        text: format!(
+            "Flash protection is OFF for {}: this Git command runs with no checkpoint. The user can turn it back on with `flash on`.",
+            root.display()
+        ),
+        said: true,
+    }));
+    warnings.extend(unwatched.map(|text| Warning {
+        text: text.to_string(),
+        said: guard_spoke,
+    }));
+    // A checkpoint taken just now holds everything, copied or not.
+    warnings.extend(
+        here.filter(|(home, vault)| !guard.saved(home, vault))
+            .and_then(|(home, vault)| pending_copy(&home, &vault)),
+    );
+    Ok(warnings)
+}
+
+/// Checkpoint before each Git invocation in the command that needs it. Lines
+/// that may change files some other way are saved afterwards.
+fn guard_invocations(command: &str, cwd: &Path) -> Result<HookGuard, Blocked> {
+    let invocations = flash_engine::perf::time("hook.parse", || git_invocations(command, cwd));
     let mut guard = HookGuard::new();
     for invocation in invocations {
         std::env::set_current_dir(&invocation.cwd).map_err(|error| Blocked {
-            command: command.clone(),
+            command: command.to_string(),
             error: anyhow::anyhow!(
                 "cannot enter working directory {}: {error}",
                 invocation.cwd.display()
             ),
         })?;
         guard.guard_git(&invocation.args).map_err(|error| Blocked {
-            command: command.clone(),
+            command: command.to_string(),
             error,
         })?;
     }
-    Ok(())
+    Ok(guard)
 }
 
 fn current_dir() -> Result<PathBuf, Blocked> {
@@ -126,89 +336,4 @@ fn current_dir() -> Result<PathBuf, Blocked> {
         command: "<hook input>".to_string(),
         error: error.into(),
     })
-}
-
-fn block_message(command: &str, error: &anyhow::Error) -> String {
-    format!(
-        "flash: BLOCKED {}\n  reason: {}\n  next:   {}",
-        display_command(command),
-        hint::reason_text(error),
-        hint::block_hint(error, false)
-    )
-}
-
-fn render_allow(allow: AllowStyle) {
-    match allow {
-        AllowStyle::Silent => {}
-        AllowStyle::EmptyJson => println!("{{}}"),
-        AllowStyle::Permission => println!("{}", json!({ "permission": "allow" })),
-    }
-}
-
-fn render_deny(adapter: &Adapter, command: &str, error: &anyhow::Error) -> u8 {
-    let message = block_message(command, error);
-    match adapter.deny {
-        Deny::Exit2Stderr => {
-            eprintln!("{message}");
-            2
-        }
-        Deny::CopilotJson => {
-            println!(
-                "{}",
-                json!({
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": message
-                })
-            );
-            0
-        }
-        Deny::HermesJson => {
-            println!("{}", json!({ "decision": "block", "reason": message }));
-            0
-        }
-        Deny::GrokJson => {
-            println!("{}", json!({ "decision": "deny", "reason": message }));
-            0
-        }
-        Deny::FactoryJson => {
-            println!(
-                "{}",
-                json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": message
-                    }
-                })
-            );
-            0
-        }
-        Deny::AntigravityJson => {
-            println!("{}", json!({ "decision": "deny", "reason": message }));
-            0
-        }
-        Deny::CursorJson => {
-            println!(
-                "{}",
-                json!({
-                    "permission": "deny",
-                    "user_message": message,
-                    "agent_message": message
-                })
-            );
-            0
-        }
-    }
-}
-
-fn display_command(command: &str) -> String {
-    let one_line: String = command
-        .chars()
-        .map(|ch| if ch == '\n' { ' ' } else { ch })
-        .collect();
-    if one_line.chars().count() > 300 {
-        format!("{}…", one_line.chars().take(300).collect::<String>())
-    } else {
-        one_line
-    }
 }

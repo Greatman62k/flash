@@ -451,6 +451,7 @@ pub fn partner_snapshots_for(home: &Path, partner_vault_root: &Path) -> Result<V
 
 /// `refs/heads/*` as Git sees it from the directory the guard runs in.
 pub fn snapshot_refs(real_git: &Path, globals: &[OsString]) -> Result<RefMap> {
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command
@@ -482,6 +483,7 @@ pub fn snapshot_refs(real_git: &Path, globals: &[OsString]) -> Result<RefMap> {
 /// The branch `HEAD` points at, as Git sees it from the directory the guard
 /// runs in: `None` when `HEAD` is detached (or not on a local branch).
 pub fn snapshot_head_branch(real_git: &Path, globals: &[OsString]) -> Result<Option<String>> {
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command
@@ -612,6 +614,7 @@ pub fn apply_ref_reverts(
             RefRevert::Create { name, to } => script.push_str(&format!("create {name} {to}\n")),
         }
     }
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let mut child = command

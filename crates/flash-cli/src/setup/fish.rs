@@ -53,7 +53,11 @@ fn quote(path: &Path) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn render_env_file(
+    flash_home: &Path,
+    bin_dir: &Path,
+    user_bin: Option<&Path>,
+) -> Result<Vec<u8>> {
     let bin = quote(bin_dir)?;
     let mut out = b"set -gx FLASH_HOME ".to_vec();
     out.extend(quote(flash_home)?);
@@ -62,13 +66,22 @@ pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u
     out.extend_from_slice(b"; or set -gx PATH ");
     out.extend_from_slice(&bin);
     out.extend_from_slice(b" $PATH\n");
+    if let Some(user_bin) = user_bin {
+        let dir = quote(user_bin)?;
+        out.extend_from_slice(b"contains -- ");
+        out.extend_from_slice(&dir);
+        out.extend_from_slice(b" $PATH; or set -gx PATH $PATH ");
+        out.extend_from_slice(&dir);
+        out.push(b'\n');
+    }
     Ok(out)
 }
 
 /// Report a missing or outdated `env.fish`.
 pub(super) fn check_env_file(paths: &SetupPaths, problems: &mut Vec<String>) {
     let file = paths.flash_home.join("env.fish");
-    let expected = render_env_file(&paths.flash_home, &paths.flash_home.join("bin")).ok();
+    let bin = paths.flash_home.join("bin");
+    let expected = render_env_file(&paths.flash_home, &bin, super::user_bin(paths).as_deref()).ok();
     if fs::read(&file).ok() != expected {
         problems.push(format!(
             "fish environment file {} is missing or outdated; run `flash setup`",

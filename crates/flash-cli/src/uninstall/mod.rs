@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::service;
 use crate::setup;
+use crate::setup::links;
 use crate::trust;
 
 mod binary;
@@ -118,6 +119,14 @@ pub fn apply(
         report
             .agent_hooks
             .extend(crate::agent_hooks::remove_all(&paths.user_home)?);
+        // Before a purge deletes the record of which projects there are.
+        for enrolled in crate::project::enrolled_projects_report(home)?.projects {
+            match crate::agent_hooks::unhook_project(&enrolled.workspace) {
+                Ok(files) => report.agent_hooks.extend(files),
+                // The hook left behind does nothing once the binary is gone.
+                Err(error) => eprintln!("flash: left a Kiro hook in a project: {error:#}"),
+            }
+        }
         Ok(())
     })?;
     progress.long_step("Removing Flash home registration", || {
@@ -193,40 +202,22 @@ fn daemon_locked(flash_home: &Path) -> bool {
     matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
-fn wrapper_paths(home: &Path) -> [PathBuf; 3] {
-    [
-        home.join("bin/git"),
-        home.join("run-bin/rm"),
-        home.join("run-bin/mv"),
-    ]
-}
-
 fn check_wrappers(paths: &UninstallPaths) -> Result<()> {
-    for wrapper in wrapper_paths(&paths.flash_home) {
-        match fs::symlink_metadata(&wrapper) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                if !points_to_flash(&wrapper, &paths.current_exe)? {
-                    let target = fs::read_link(&wrapper).unwrap_or_default();
-                    bail!(
-                        "{} points to {}, not the Flash binary; move it aside before uninstalling",
-                        wrapper.display(),
-                        target.display()
-                    );
-                }
-            }
-            Ok(_) => bail!(
-                "{} is not a Flash wrapper; move it aside before uninstalling",
-                wrapper.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("stat {}", wrapper.display())),
-        }
+    let taken = links::taken(&paths.flash_home, |link, _| {
+        points_to_flash(link, &paths.current_exe)
+    })?;
+    if taken.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut lines =
+        vec!["uninstall changed nothing: some paths it would remove are not Flash's".to_string()];
+    let heading = "Links to something that is not the Flash binary:";
+    lines.extend(taken.describe(heading, "flash uninstall"));
+    bail!(lines.join("\n"));
 }
 
 fn remove_wrappers(paths: &UninstallPaths, report: &mut UninstallReport) -> Result<()> {
-    for wrapper in wrapper_paths(&paths.flash_home) {
+    for wrapper in links::paths_in(&paths.flash_home) {
         if remove_file_if_exists(&wrapper)? {
             report.wrappers.push(wrapper);
         }

@@ -1,6 +1,7 @@
 //! Background service installation.
 
 pub mod launchd;
+pub(crate) mod stall;
 pub mod systemd;
 
 pub use launchd::render as render_launchd_plist;

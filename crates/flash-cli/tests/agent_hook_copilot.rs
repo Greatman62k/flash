@@ -56,8 +56,8 @@ fn setup_installs_copilot_hook_file_and_preserves_other_files() {
     let hooks = installed["hooks"]["preToolUse"].as_array().expect("array");
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0]["type"], "command");
-    assert_eq!(hooks[0]["matcher"], "bash");
-    assert_eq!(hooks[0]["timeoutSec"], 30);
+    assert_eq!(hooks[0]["matcher"], "bash|create|edit|apply_patch");
+    assert_eq!(hooks[0]["timeoutSec"], 600);
     assert!(
         hooks[0]["command"]
             .as_str()

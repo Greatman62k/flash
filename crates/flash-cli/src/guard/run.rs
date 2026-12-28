@@ -21,6 +21,7 @@ use crate::guard::hint::{self, ExternalGitMetadata, PartnerUnavailable, VaultMis
 use crate::guard::linked_worktree::{self, GitMetadataLayout};
 use crate::guard::locks::{wait_for_git_locks, wait_for_pair_locks};
 use crate::pair::{self, PairRecord};
+use crate::progress_line;
 use crate::project;
 use crate::trust;
 
@@ -46,10 +47,12 @@ pub fn run(args: Vec<OsString>) -> u8 {
 
 fn run_guard(git_args: &[OsString]) -> Result<u8> {
     // The registered home, not whatever `FLASH_HOME` says: see `trust`.
-    let trusted = trust::trusted_home()?;
+    let trusted = flash_engine::perf::time("guard.trust_home", trust::trusted_home)?;
     let home = trusted.path.clone();
-    let real_git = read_real_git(&home)?;
-    let (config, resolution, commands) = resolve_with_config(&real_git, git_args)?;
+    let real_git = flash_engine::perf::time("guard.read_real_git", || read_real_git(&home))?;
+    let (config, resolution, commands) = flash_engine::perf::time("guard.resolve_config", || {
+        resolve_with_config(&real_git, git_args)
+    })?;
     let mut classification = match &resolution {
         Resolution::Resolved(resolved) => classify_resolved(resolved, &config, &commands),
         Resolution::ShellAlias => Classification::guard("shell alias"),
@@ -213,6 +216,7 @@ pub(crate) fn guarded_steps(
     vault_path: &Path,
     git_args: &[OsString],
 ) -> Result<Option<PendingPair>> {
+    let _perf_fn = flash_engine::perf::span("guard.guarded_steps");
     let remove_target = worktree_remove_target_resolved(resolved_args);
     let add_target = worktree_add_target_resolved(resolved_args);
     if let Some(target) = add_target.as_deref() {
@@ -319,29 +323,34 @@ pub(crate) fn guarded_steps(
         vault
     };
     let command = command_text(git_args);
+    let what = saving_before(git_args);
     let mut pending = None;
     if let Some(linked) = linked {
         let refs_before = pair::snapshot_refs(real_git, globals)
             .context("could not read the branch heads; Git was not run")?;
         let head_before = pair::snapshot_head_branch(real_git, globals)
             .context("could not read which branch HEAD is on; Git was not run")?;
-        let partner_snapshot = checkpoint(
-            &linked.main_vault,
-            &linked.main_workspace,
-            SnapshotKind::Manual,
-            Some(format!(
-                "{}guard: {command} in {}",
-                pair::PARTNER_LABEL_PREFIX,
-                root.display()
-            )),
-        )
+        let partner_snapshot = progress_line::watch(&what, || {
+            checkpoint(
+                &linked.main_vault,
+                &linked.main_workspace,
+                SnapshotKind::Manual,
+                Some(format!(
+                    "{}guard: {command} in {}",
+                    pair::PARTNER_LABEL_PREFIX,
+                    root.display()
+                )),
+            )
+        })
         .context("checkpoint of the main repository failed; Git was not run")?;
-        let snapshot = checkpoint(
-            &vault,
-            root,
-            SnapshotKind::Guard,
-            Some(format!("guard: {command}{}", pair::PAIRED_SUFFIX)),
-        )
+        let snapshot = progress_line::watch(&what, || {
+            checkpoint(
+                &vault,
+                root,
+                SnapshotKind::Guard,
+                Some(format!("guard: {command}{}", pair::PAIRED_SUFFIX)),
+            )
+        })
         .context("checkpoint failed; Git was not run")?;
         let admin_name = linked
             .admin_dir
@@ -369,12 +378,14 @@ pub(crate) fn guarded_steps(
             snapshot,
         });
     } else {
-        checkpoint(
-            &vault,
-            root,
-            SnapshotKind::Guard,
-            Some(format!("guard: {command}")),
-        )
+        progress_line::watch(&what, || {
+            checkpoint(
+                &vault,
+                root,
+                SnapshotKind::Guard,
+                Some(format!("guard: {command}")),
+            )
+        })
         .context("checkpoint failed; Git was not run")?;
     }
     if !crate::service::daemon_is_fresh(home) {
@@ -551,6 +562,7 @@ pub(crate) fn command_hook_may_run(
     globals: &[OsString],
     args: &[OsString],
 ) -> Result<bool> {
+    let _perf_fn = flash_engine::perf::span("guard.hook_probe");
     let command_index = global_options(args).len();
     let command = args.get(command_index).and_then(|arg| arg.to_str());
     let hooks: &[&str] = match command {
@@ -584,6 +596,7 @@ pub(crate) fn command_hook_may_run(
 /// helper covers the repository's normal .git/hooks directory.
 fn git_hook_is_executable(real_git: &Path, globals: &[OsString], hook_name: &str) -> Result<bool> {
     let hook_name = format!("hooks/{hook_name}");
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command
@@ -736,12 +749,14 @@ fn checkpoint_worktree_target(home: &Path, globals: &[OsString], target: &OsStr)
     }
     let vault = Vault::open(&vault_path)
         .with_context(|| format!("open vault for worktree target {}", target_root.display()))?;
-    checkpoint(
-        &vault,
-        &target_root,
-        SnapshotKind::Guard,
-        Some(format!("guard: worktree remove {}", target_root.display())),
-    )
+    progress_line::watch("saving a snapshot before git worktree remove", || {
+        checkpoint(
+            &vault,
+            &target_root,
+            SnapshotKind::Guard,
+            Some(format!("guard: worktree remove {}", target_root.display())),
+        )
+    })
     .context("checkpoint target worktree failed; Git was not run")?;
     Ok(())
 }
@@ -819,6 +834,8 @@ pub(crate) fn read_real_git(home: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result<Option<PathBuf>> {
+    let _perf_fn = flash_engine::perf::span("guard.find_root");
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command
@@ -839,6 +856,8 @@ pub(crate) fn find_project_root(real_git: &Path, globals: &[OsString]) -> Result
 }
 
 fn exec_real_git(real_git: &Path, args: &[OsString]) -> Result<u8> {
+    let _perf_fn = flash_engine::perf::span("guard.exec_real_git");
+    flash_engine::perf::add("subprocess.git", 1);
     let status = Command::new(real_git)
         .args(args)
         .status()
@@ -889,6 +908,15 @@ fn external_metadata_error(layout: GitMetadataLayout, root: &Path) -> anyhow::Er
             main_workspace: None,
         }
         .into(),
+    }
+}
+
+/// Names only the subcommand: arguments can be long, or hold a URL's password.
+fn saving_before(args: &[OsString]) -> String {
+    let subcommand = args.get(global_options(args).len());
+    match subcommand {
+        Some(name) => format!("saving a snapshot before git {}", name.to_string_lossy()),
+        None => "saving a snapshot before git".to_string(),
     }
 }
 

@@ -1,6 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
@@ -12,12 +15,18 @@ const RACY_WINDOW_MS: i128 = 1_000;
 /// A rebuildable path-to-blob stat cache.
 #[derive(Debug, Default)]
 pub struct StatCache {
-    entries: HashMap<PathBuf, CacheEntry>,
+    /// Keyed by the path's bytes, which hash in one pass; `Path` hashes and
+    /// compares one component at a time.
+    entries: HashMap<Arc<OsStr>, CacheEntry>,
+    /// The same paths in byte order, so that those under a directory can be
+    /// found without looking at the rest. Built when first needed: only the
+    /// watcher asks.
+    ordered: Option<BTreeSet<Arc<OsStr>>>,
     /// Set when the in-memory entries differ from what is on disk.
     dirty: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct CacheEntry {
     fingerprint: FileFingerprint,
     blob: ObjectId,
@@ -62,10 +71,6 @@ impl FileFingerprint {
         }
     }
 
-    fn mtime_ms(self) -> i128 {
-        self.mtime_ns.div_euclid(1_000_000)
-    }
-
     /// Whether metadata timestamps are too close to `now_ms` to trust alone.
     pub(crate) fn is_racy(self, now_ms: u64) -> bool {
         let newest_ms = self.mtime_ns.max(self.ctime_ns).div_euclid(1_000_000);
@@ -100,12 +105,12 @@ impl StatCache {
         path: &Path,
         fingerprint: FileFingerprint,
     ) -> Option<ObjectId> {
-        let entry = self.entries.get(path)?;
+        let entry = self.entries.get(path.as_os_str())?;
         if entry.fingerprint != fingerprint {
             return None;
         }
-        if entry.fingerprint.mtime_ms().saturating_add(RACY_WINDOW_MS) > entry.hashed_at_ms as i128
-        {
+        // ctime too: unlike mtime, it cannot be set backwards.
+        if entry.fingerprint.is_racy(entry.hashed_at_ms) {
             return None;
         }
         Some(entry.blob)
@@ -125,8 +130,8 @@ impl StatCache {
         hashed_at_ms: u64,
     ) {
         self.dirty = true;
-        self.entries.insert(
-            path,
+        self.put(
+            &path,
             CacheEntry {
                 fingerprint: FileFingerprint::from_metadata(metadata),
                 blob,
@@ -135,39 +140,83 @@ impl StatCache {
         );
     }
 
-    /// Insert an entry using the exact fingerprint returned by a stable capture.
+    /// `flushed_ms` is from `flush_mapped_writes`, or 0 to never trust the entry.
     pub(crate) fn insert_verified(
         &mut self,
         path: PathBuf,
         fingerprint: FileFingerprint,
         blob: ObjectId,
+        flushed_ms: u64,
     ) {
-        self.dirty = true;
-        self.entries.insert(
-            path,
-            CacheEntry {
-                fingerprint,
-                blob,
-                hashed_at_ms: now_ms(),
-            },
-        );
+        let entry = CacheEntry {
+            fingerprint,
+            blob,
+            hashed_at_ms: flushed_ms,
+        };
+        // An identical entry, as on tmpfs, is no reason to rewrite the file.
+        self.dirty |= self.put(&path, entry) != Some(entry);
     }
 
     #[cfg(test)]
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        self.entries.contains_key(path)
+        self.entries.contains_key(path.as_os_str())
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    fn put(&mut self, path: &Path, entry: CacheEntry) -> Option<CacheEntry> {
+        let key: Arc<OsStr> = Arc::from(path.as_os_str());
+        if let Some(ordered) = &mut self.ordered {
+            ordered.insert(Arc::clone(&key));
+        }
+        self.entries.insert(key, entry)
+    }
+
     /// Keep only the entries whose path `keep` accepts, so deleted files do
     /// not pile up in the cache.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         let before = self.entries.len();
-        self.entries.retain(|path, _| keep(path));
+        let ordered = &mut self.ordered;
+        self.entries.retain(|path, _| {
+            let kept = keep(Path::new(path));
+            if !kept && let Some(ordered) = ordered {
+                ordered.remove(path);
+            }
+            kept
+        });
         if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Like `retain`, for the entries at or below `root` only.
+    pub(crate) fn retain_under(&mut self, root: &Path, mut keep: impl FnMut(&Path) -> bool) {
+        let ordered = self
+            .ordered
+            .get_or_insert_with(|| self.entries.keys().cloned().collect());
+        let mut below = root.as_os_str().to_os_string();
+        below.push(std::path::MAIN_SEPARATOR_STR);
+        // `a-b` sorts between `a` and `a/`, so the entry itself and what is
+        // under it are two separate look-ups.
+        let gone: Vec<Arc<OsStr>> = ordered
+            .get(root.as_os_str())
+            .into_iter()
+            .chain(
+                ordered
+                    .range::<OsStr, _>((Bound::Included(below.as_os_str()), Bound::Unbounded))
+                    .take_while(|path| {
+                        path.as_encoded_bytes()
+                            .starts_with(below.as_encoded_bytes())
+                    }),
+            )
+            .filter(|path| !keep(Path::new(path)))
+            .cloned()
+            .collect();
+        for path in gone {
+            ordered.remove(&*path);
+            self.entries.remove(&*path);
             self.dirty = true;
         }
     }
@@ -235,13 +284,14 @@ impl StatCache {
         let mut entries = HashMap::with_capacity(count);
         for _ in 0..count {
             let (entry_path, entry) = decode_entry(path, &mut reader)?;
-            entries.insert(entry_path, entry);
+            entries.insert(Arc::from(entry_path), entry);
         }
         if !reader.is_empty() {
             return Err(invalid_cache(path, "trailing bytes"));
         }
         Ok(Self {
             entries,
+            ordered: None,
             dirty: false,
         })
     }
@@ -268,11 +318,11 @@ impl StatCache {
     }
 }
 
-const CACHE_MAGIC: &[u8] = b"flash-cache 4\0";
+const CACHE_MAGIC: &[u8] = b"flash-cache 5\0";
 const CHECKSUM_LEN: usize = 32;
 const MIN_ENTRY_BYTES: usize = 4 + 8 + 16 + 16 + 8 + 32 + 8;
 
-fn decode_entry(cache_path: &Path, reader: &mut Reader<'_>) -> Result<(PathBuf, CacheEntry)> {
+fn decode_entry(cache_path: &Path, reader: &mut Reader<'_>) -> Result<(OsString, CacheEntry)> {
     let path_len = reader
         .u32()
         .ok_or_else(|| invalid_cache(cache_path, "missing path length"))?
@@ -304,7 +354,7 @@ fn decode_entry(cache_path: &Path, reader: &mut Reader<'_>) -> Result<(PathBuf, 
         .u64()
         .ok_or_else(|| invalid_cache(cache_path, "missing hash time"))?;
     Ok((
-        path,
+        path.into_os_string(),
         CacheEntry {
             fingerprint: FileFingerprint {
                 len,
@@ -367,13 +417,13 @@ fn invalid_cache(path: &Path, reason: &'static str) -> Error {
 }
 
 #[cfg(unix)]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+fn path_bytes(path: &OsStr) -> std::borrow::Cow<'_, [u8]> {
     use std::os::unix::ffi::OsStrExt;
-    std::borrow::Cow::Borrowed(path.as_os_str().as_bytes())
+    std::borrow::Cow::Borrowed(path.as_bytes())
 }
 
 #[cfg(not(unix))]
-fn path_bytes(path: &Path) -> std::borrow::Cow<'_, [u8]> {
+fn path_bytes(path: &OsStr) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(path.to_string_lossy().as_bytes().to_vec())
 }
 
@@ -386,7 +436,6 @@ pub(crate) fn now_ms() -> u64 {
 
 #[cfg(unix)]
 fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
-    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
     Some(PathBuf::from(OsString::from_vec(bytes.to_vec())))

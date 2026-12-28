@@ -49,10 +49,10 @@ fn setup_appends_crushrc_block_and_uninstall_removes_only_it() {
         .lines()
         .find(|line| line.starts_with("hook add PreToolUse"))
         .expect("hook add line");
-    assert!(line.contains("--matcher '^bash$'"), "{line}");
+    assert!(!line.contains("--matcher"), "{line}");
     assert!(line.contains("hook --agent crush"), "{line}");
     assert!(line.contains("--name flash-guard"), "{line}");
-    assert!(line.contains("--timeout 30"), "{line}");
+    assert!(line.contains("--timeout 600"), "{line}");
     assert!(line.contains("--on-error deny"), "{line}");
 
     let setup_again = agent_hook_util::run_flash(
@@ -65,7 +65,10 @@ fn setup_appends_crushrc_block_and_uninstall_removes_only_it() {
     common::assert_success(&setup_again);
     let text = fs::read_to_string(&crushrc).expect("crushrc");
     assert_eq!(text.matches("# flash-agent-hook crush").count(), 1);
-    assert_eq!(text.matches("hook add PreToolUse").count(), 1);
+    let hooks = text
+        .lines()
+        .filter(|line| line.starts_with("hook add PreToolUse"));
+    assert_eq!(hooks.count(), 1);
 
     let uninstall =
         agent_hook_util::run_flash(&home, &flash_home, &trust_dir, "y\n", &["uninstall"]);

@@ -52,7 +52,7 @@ fn setup_installs_grok_hook_file_and_uninstall_removes_only_ours() {
                 .is_some_and(|c| c.contains("hook --agent grok"))
         })
         .expect("grok hook");
-    assert_eq!(ours["timeout"], 30);
+    assert_eq!(ours["timeout"], 600);
     assert_eq!(ours["failClosed"], true);
     let user = fs::read_to_string(home.join(".grok/hooks/user.json")).expect("user hook");
     assert!(user.contains("echo user"), "{user}");

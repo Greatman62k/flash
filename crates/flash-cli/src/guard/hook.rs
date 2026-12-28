@@ -30,6 +30,7 @@ pub(crate) struct GitInvocation {
 pub(crate) struct HookGuard {
     seen: HashSet<PathBuf>,
     announced: bool,
+    unprotected: Vec<PathBuf>,
 }
 
 impl HookGuard {
@@ -37,7 +38,25 @@ impl HookGuard {
         Self {
             seen: HashSet::new(),
             announced: false,
+            unprotected: Vec::new(),
         }
+    }
+
+    /// Whether any command so far was checkpointed.
+    pub(crate) fn checkpointed(&self) -> bool {
+        !self.seen.is_empty()
+    }
+
+    /// Whether this command already checkpointed the project kept in `vault`.
+    pub(crate) fn saved(&self, home: &Path, vault: &Path) -> bool {
+        self.seen
+            .iter()
+            .any(|root| project::vault_path(home, root).is_ok_and(|path| path == vault))
+    }
+
+    /// Projects where a guarded command goes ahead with protection off.
+    pub(crate) fn unprotected(&self) -> &[PathBuf] {
+        &self.unprotected
     }
 
     pub(crate) fn guard_git(&mut self, args: &[OsString]) -> Result<()> {
@@ -90,6 +109,7 @@ impl HookGuard {
                 "linked-worktree command needs the Git wrapper to record branch heads; run this command through `flash run` or the `git` wrapper"
             );
         }
+        let off = project::is_disabled(&vault_path);
         match run::guarded_steps(
             &home,
             &real_git,
@@ -101,6 +121,9 @@ impl HookGuard {
             args,
         )? {
             None => {
+                if off {
+                    self.unprotected.push(root.clone());
+                }
                 self.seen.insert(root);
                 Ok(())
             }
@@ -111,7 +134,30 @@ impl HookGuard {
     }
 }
 
+mod copy;
+mod elsewhere;
+mod gather;
+mod jumps;
+mod live_shells;
 mod parse;
+mod patch;
+mod programs;
+mod remote;
+mod save;
+mod scripts;
+mod settings;
+mod switch_off;
+mod terminal;
+mod uncovered;
+
+pub(crate) use elsewhere::{Line, elsewhere, of_terminals};
+pub(crate) use gather::{Gathered, gather};
+pub(crate) use live_shells::Live;
+pub(crate) use patch::{edit_refusal, patch_targets, resolve_targets};
+pub(crate) use save::{AGENT_PREFIX, label as home_label};
+pub(crate) use scripts::{Script, scripts_run};
+pub(crate) use terminal::Terminal;
+pub(crate) use uncovered::{AtRisk, at_risk_by_edit, at_risk_by_lines};
 
 /// Find every Git invocation in a shell command string.
 pub(crate) fn git_invocations(command: &str, cwd: &Path) -> Vec<GitInvocation> {
@@ -126,10 +172,25 @@ pub(crate) fn refusal(command: &str, cwd: &Path, home: &Path) -> Option<&'static
     let edits_state = names(&home.join("projects"))
         || names(&home.join("enrolled"))
         || (names(home) && command.contains("DISABLED"));
-    (parse::scan(command, cwd).switches_off || edits_state).then_some(
-        "only a person may switch Flash off or touch its saved state; ask the user to do it",
-    )
+    let takes_apart = || {
+        if parse::is_read_only(command) {
+            return false;
+        }
+        let line = switch_off::without_data(command);
+        let protected = switch_off::Protected::load(home);
+        switch_off::line_switches_off(&protected, &parse::scan(&line, cwd), &line)
+    };
+    (parse::scan(command, cwd).switches_off || edits_state || takes_apart()).then_some(PERSON_ONLY)
 }
+
+/// Why an agent may not run this program code, which is not a shell line.
+pub(crate) fn code_refusal(code: &str, home: &Path) -> Option<&'static str> {
+    switch_off::Protected::load(home)
+        .named_in(code)
+        .then_some(PERSON_ONLY)
+}
+
+const PERSON_ONLY: &str = "only a person may switch Flash off, or change its hooks and saved state; ask the user to do it";
 
 #[cfg(test)]
 #[path = "hook_tests.rs"]

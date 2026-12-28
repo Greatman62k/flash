@@ -121,3 +121,25 @@ fn tracks_env_chdir_for_the_command() {
 fn git_dash_helpers_are_checked_conservatively() {
     assert_eq!(args("/usr/bin/git-lfs pull"), vec![vec!["lfs", "pull"]]);
 }
+
+/// Every way a shell takes its command string after `-c`.
+#[test]
+fn shell_command_strings_are_found_after_any_options() {
+    for line in [
+        "sh -c -- 'git reset --hard'",
+        "bash -c -- 'git reset --hard'",
+        "bash -c - 'git reset --hard'",
+        "bash -c -e 'git reset --hard'",
+        "bash -euo pipefail -c 'git reset --hard'",
+        "bash -co errexit 'git reset --hard'",
+        "bash -e -c -- 'git reset --hard'",
+        "eval -- 'git reset --hard'",
+    ] {
+        let found = super::git_invocations(line, std::path::Path::new("/"));
+        assert_eq!(found.len(), 1, "{line}");
+        assert_eq!(found[0].args, ["reset", "--hard"], "{line}");
+    }
+    let home = std::path::Path::new("/nowhere");
+    let refused = super::refusal("bash -c -- 'flash off'", home, home);
+    assert!(refused.is_some());
+}

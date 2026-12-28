@@ -178,10 +178,11 @@ fn the_hook_enrols_at_the_agents_first_shell_command_whatever_it_is() {
 
     assert_success(&f.hook(&f.repo, "rm -rf notes.txt"));
 
+    // The first snapshot, then the one `flash undo` takes `rm` back to.
     assert!(f.enrolled(&f.repo));
-    assert_eq!(f.snapshots(&f.repo), 1);
+    assert_eq!(f.snapshots(&f.repo), 2);
     assert_success(&f.hook(&f.repo, "ls"));
-    assert_eq!(f.snapshots(&f.repo), 1);
+    assert_eq!(f.snapshots(&f.repo), 2);
 }
 
 #[test]

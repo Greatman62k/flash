@@ -3,7 +3,9 @@
 //! Cursor `hooks.json` pre-command hook.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -70,7 +72,14 @@ fn setup_merges_cursor_hooks_and_uninstall_removes_only_ours() {
         })
         .expect("cursor hook");
     assert_eq!(ours["failClosed"], true);
-    assert_eq!(ours["timeout"], 30);
+    assert_eq!(ours["timeout"], 600);
+    let edit = &hooks["hooks"]["preToolUse"][0];
+    assert_eq!(edit["failClosed"], true);
+    assert!(
+        edit["matcher"]
+            .as_str()
+            .is_some_and(|m| m.contains("StrReplace"))
+    );
 
     let setup_again = agent_hook_util::run_flash(
         &home,
@@ -104,6 +113,7 @@ fn setup_merges_cursor_hooks_and_uninstall_removes_only_ours() {
     let shell = hooks["hooks"]["beforeShellExecution"]
         .as_array()
         .expect("array");
+    assert_eq!(hooks["hooks"]["preToolUse"], json!([]));
     assert!(shell.iter().all(|entry| {
         !entry["command"]
             .as_str()
@@ -173,7 +183,7 @@ fn cursor_before_shell_execution_allows_with_json_and_checkpoints() {
 fn cursor_fifo_blocks_with_permission_deny() {
     let machine = common::machine();
     let fifo = machine.workspace.join("pipe");
-    let status = std::process::Command::new("mkfifo")
+    let status = Command::new("mkfifo")
         .arg(&fifo)
         .status()
         .expect("run mkfifo");
@@ -261,4 +271,149 @@ fn cursor_doctor_reports_missing_and_not_fail_closed() {
         problems.iter().any(|p| p.contains("fail-closed")),
         "{problems:?}"
     );
+}
+
+fn cursor_tool(cwd: &Path, tool: &str, input: Value) -> String {
+    json!({
+        "hook_event_name": "preToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+        "workspace_roots": [cwd]
+    })
+    .to_string()
+}
+
+#[test]
+fn cursor_file_tools_checkpoint_before_they_run() {
+    let file = |machine: &common::Machine| machine.workspace.join("notes.txt");
+    type Shape = fn(&Path) -> (&'static str, Value);
+    let shapes: [Shape; 5] = [
+        |f| ("Write", json!({ "file_path": f, "content": "x" })),
+        |f| {
+            (
+                "StrReplace",
+                json!({ "path": f, "old_string": "a", "new_string": "b" }),
+            )
+        },
+        |f| ("Delete", json!({ "file_path": f })),
+        // The input as a JSON string.
+        |f| ("Write", Value::from(json!({ "path": f }).to_string())),
+        // No file named: the open folder is saved.
+        |_| ("Write", json!({ "file_path": "" })),
+    ];
+    for shape in shapes {
+        let machine = common::machine();
+        fs::write(file(&machine), "keep me").expect("write");
+        let before = common::snapshot_count(&machine);
+        let (tool, input) = shape(&file(&machine));
+        let payload = cursor_tool(&machine.workspace, tool, input);
+        let output = common::hook_with_stdin(&machine, "cursor", &payload);
+        common::assert_success(&output);
+        let allowed: Value = serde_json::from_slice(&output.stdout).expect("allow JSON");
+        assert_eq!(allowed["permission"], "allow", "{payload}");
+        assert_eq!(common::snapshot_count(&machine), before + 1, "{payload}");
+    }
+}
+
+#[test]
+fn cursor_reads_save_nothing() {
+    let machine = common::machine();
+    let before = common::snapshot_count(&machine);
+    let read = cursor_tool(&machine.workspace, "Read", json!({ "file_path": "a" }));
+    let output = common::hook_with_stdin(&machine, "cursor", &read);
+    common::assert_success(&output);
+    assert_eq!(common::snapshot_count(&machine), before);
+}
+
+#[test]
+fn an_older_cursor_install_is_reported_as_stale() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let home = temp.path();
+    fs::create_dir_all(home.join(".cursor")).expect("cursor dir");
+    let exe = Path::new(env!("CARGO_BIN_EXE_flash"));
+    let old = json!({ "version": 1, "hooks": { "beforeShellExecution": [{
+        "command": format!("{} hook --agent cursor", exe.display()),
+        "timeout": 600,
+        "failClosed": true
+    }]}});
+    fs::write(home.join(".cursor/hooks.json"), old.to_string()).expect("write");
+    let problems = flash_cli::agent_hooks::doctor_problems(home, exe);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+/// The hook as Cursor runs a user-level one: from `~/.cursor`.
+fn hook_from_cursor_dir(machine: &common::Machine, payload: &Value) -> Value {
+    let dir = machine.temp.path().join(".cursor");
+    fs::create_dir_all(&dir).expect("cursor dir");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", machine.temp.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("FLASH_TRUST_DIR", &machine.home)
+        .args(["hook", "--agent", "cursor"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("write payload");
+    let output = child.wait_with_output().expect("wait");
+    serde_json::from_slice(&output.stdout).expect("cursor JSON")
+}
+
+#[test]
+fn a_cursor_payload_without_a_cwd_uses_the_workspace_roots() {
+    let machine = common::machine();
+    let other = machine.temp.path().join("not-a-project");
+    fs::create_dir_all(&other).expect("other root");
+    let payloads = [
+        // A shell line.
+        json!({ "command": "rm tracked.txt", "cwd": "",
+                "workspace_roots": [&machine.workspace] }),
+        // An edit naming no file, with the project as the second open folder.
+        json!({ "hook_event_name": "preToolUse", "tool_name": "Write", "tool_input": {},
+                "workspace_roots": [&other, &machine.workspace] }),
+        // A file named relative to the root.
+        json!({ "hook_event_name": "preToolUse", "tool_name": "StrReplace",
+                "tool_input": { "path": "tracked.txt" },
+                "workspace_roots": [&machine.workspace] }),
+    ];
+    for payload in payloads {
+        fs::write(machine.workspace.join("tracked.txt"), payload.to_string()).expect("change");
+        let before = common::snapshot_count(&machine);
+        let answer = hook_from_cursor_dir(&machine, &payload);
+        assert_eq!(answer["permission"], "allow", "{payload}");
+        assert_eq!(common::snapshot_count(&machine), before + 1, "{payload}");
+    }
+}
+
+#[test]
+fn a_cursor_tool_may_not_delete_or_empty_the_hooks_file() {
+    let machine = common::machine();
+    let hooks = machine.temp.path().join(".cursor/hooks.json");
+    fs::create_dir_all(hooks.parent().expect("parent")).expect("cursor dir");
+    let installed = json!({ "version": 1, "hooks": { "preToolUse": [
+        { "command": "flash hook --agent cursor" }
+    ]}});
+    fs::write(&hooks, installed.to_string()).expect("write hooks");
+    for (tool, input) in [
+        ("Delete", json!({ "file_path": &hooks })),
+        ("Write", json!({ "file_path": &hooks, "content": "{}" })),
+        (
+            "StrReplace",
+            json!({ "path": &hooks, "old_string": "preToolUse", "new_string": "off" }),
+        ),
+    ] {
+        let payload = json!({ "hook_event_name": "preToolUse", "tool_name": tool,
+            "tool_input": input, "workspace_roots": [&machine.workspace] });
+        let answer = hook_from_cursor_dir(&machine, &payload);
+        assert_eq!(answer["permission"], "deny", "{payload}");
+    }
 }

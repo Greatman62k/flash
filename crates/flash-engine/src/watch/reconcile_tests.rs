@@ -172,6 +172,8 @@ fn only_a_changing_workspace_keeps_the_retry_incremental() {
 #[test]
 fn a_rescan_that_finds_nothing_leaves_both_cache_files_alone() {
     let fx = fixture();
+    // Past the racy window: ctime cannot be aged the way the fixture ages mtime.
+    thread::sleep(Duration::from_millis(1_100));
     let mut state = state(&fx);
     assert!(state.save_and_report(true, &[]));
     // The first rescan after objects are written re-records their fingerprints
@@ -305,6 +307,7 @@ fn an_overflow_full_scan_rearms_watches_for_recreated_directories() {
 fn a_periodic_rescan_rearms_watches_for_recreated_directories() {
     let (_fx, mut state, bulk) = recreated_directory_state();
     state.last_full_scan = long_ago();
+    state.last_watch_repair = long_ago();
     state.maybe_rescan(Instant::now(), Duration::from_secs(600));
     assert!(
         state.is_watching(&bulk.join("new")),

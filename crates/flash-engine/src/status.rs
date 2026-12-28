@@ -263,6 +263,7 @@ fn cached_directory_size(vault: &Vault, now_ms: u64) -> Result<u64> {
 }
 
 pub(crate) fn directory_size(path: &Path) -> Result<u64> {
+    let _perf_fn = crate::perf::span("status.directory_size");
     let mut total: u64 = 0;
     let entries = fs::read_dir(path).map_err(|error| Error::Io {
         action: "read",

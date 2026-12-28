@@ -503,7 +503,13 @@ pub fn write_daemon_heartbeat(flash_home: &Path) -> Result<()> {
     flash_engine::platform::create_private_dir_all(flash_home)
         .with_context(|| format!("create {}", flash_home.display()))?;
     let path = flash_home.join("DAEMON");
-    let contents = format!("pid={}\nupdated_ms={}\n", std::process::id(), current_ms());
+    // `backfill=1` tells `flash on` that this service finishes a first
+    // snapshot; an older one still running would leave it unfinished.
+    let contents = format!(
+        "pid={}\nupdated_ms={}\nbackfill=1\n",
+        std::process::id(),
+        current_ms()
+    );
     write_private_unsynced(&path, contents.as_bytes())
 }
 
@@ -520,6 +526,12 @@ pub fn daemon_is_fresh(flash_home: &Path, now_ms: u64, max_age_ms: u64) -> bool 
         return false;
     };
     now_ms.saturating_sub(updated_ms) <= max_age_ms
+}
+
+/// Whether the running daemon is one that finishes a source-only snapshot.
+pub(crate) fn daemon_backfills(flash_home: &Path) -> bool {
+    fs::read_to_string(flash_home.join("DAEMON"))
+        .is_ok_and(|contents| contents.lines().any(|line| line == "backfill=1"))
 }
 
 /// One enrolled project discovered from vault metadata.
@@ -720,6 +732,7 @@ pub fn timeline_keep_files(flash_home: &Path, workspace: &Path) -> Result<Vec<Pa
 }
 
 fn ls_files(real_git: &Path, workspace: &Path, args: &[String]) -> Result<Vec<PathBuf>> {
+    flash_engine::perf::add("subprocess.git", 1);
     let output = Command::new(real_git)
         .arg("-C")
         .arg(workspace)

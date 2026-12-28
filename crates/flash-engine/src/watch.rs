@@ -13,6 +13,7 @@ use notify::{Config, Event, EventKindMask};
 
 use crate::checkpoint::{build_tree_report, commit_snapshot};
 use crate::error::{Error, Result};
+use crate::progress::{self, Progress};
 use crate::types::{ObjectId, Snapshot, SnapshotKind};
 use crate::vault::{Vault, shared_cache};
 use crate::workspace::ScanPolicy;
@@ -43,6 +44,9 @@ pub use status::WatcherStatus;
 const EVENT_QUEUE_CAPACITY: usize = 256;
 const RETRY_BASE_MS: u64 = 200;
 const RETRY_MAX_MS: u64 = 10_000;
+/// A full scan waits this many times as long as the last one took, which keeps
+/// scanning to about one percent of the time.
+const RESCAN_COST_FACTOR: u32 = 100;
 /// Event paths kept for an incremental save. Past this many, a full scan is
 /// cheaper than planning the paths and cannot miss one.
 const MAX_PENDING_PATHS: usize = 1_000;
@@ -65,6 +69,7 @@ pub struct WatcherHandle {
     rescan_tx: SyncSender<Message>,
     control: Arc<Control>,
     join: Option<JoinHandle<()>>,
+    progress: Progress,
     last_error: Arc<Mutex<Option<String>>>,
     watch_error: Arc<Mutex<Option<String>>>,
 }
@@ -134,7 +139,10 @@ impl WatcherHandle {
             watch_error,
         };
         let thread_stop = Arc::clone(&stop);
+        let progress = Progress::default();
+        let thread_progress = progress.clone();
         let join = thread::spawn(move || {
+            let _counting = thread_progress.install();
             run_watcher(context, rx, thread_stop);
         });
 
@@ -143,6 +151,7 @@ impl WatcherHandle {
             rescan_tx: tx,
             control,
             join: Some(join),
+            progress,
             last_error,
             watch_error: watch_error_shared,
         })
@@ -186,6 +195,13 @@ impl WatcherHandle {
     /// Whether the watcher thread is still alive.
     pub fn is_running(&self) -> bool {
         self.join.as_ref().is_some_and(|join| !join.is_finished())
+    }
+
+    /// Steps the watcher thread has finished: every turn of its loop, and each
+    /// file, block or directory of a save. A count that stops moving means the
+    /// thread is stuck, although it is still running.
+    pub fn progress(&self) -> Progress {
+        self.progress.clone()
     }
 
     /// Stop the watcher and wait for its thread.
@@ -278,6 +294,11 @@ struct LoopState {
     retry_attempts: u32,
     /// When the last full scan was attempted. Incremental saves do not move it.
     last_full_scan: Instant,
+    /// How long the last full scan took.
+    last_scan_cost: Duration,
+    /// When the watch set was last built. Kept apart from the scans: changes
+    /// made while it is rebuilt raise no event, so it is not rebuilt each time.
+    last_watch_repair: Instant,
     last_heartbeat: Instant,
     degraded: bool,
     reconciling: bool,
@@ -339,6 +360,8 @@ impl LoopState {
             retry_at: None,
             retry_attempts: 0,
             last_full_scan: Instant::now(),
+            last_scan_cost: Duration::ZERO,
+            last_watch_repair: Instant::now(),
             last_heartbeat: Instant::now(),
             degraded,
             reconciling: true,
@@ -427,6 +450,7 @@ impl LoopState {
             *slot = self.watch_error.clone();
         }
         self.watcher = watcher;
+        self.last_watch_repair = Instant::now();
     }
 
     fn save_and_report(&mut self, full: bool, paths: &[PathBuf]) -> bool {
@@ -557,7 +581,7 @@ impl LoopState {
                         {
                             return true;
                         }
-                        self.config.tracked_files = files;
+                        self.config.tracked_files = files.into();
                         if let Ok(mut shared) = self.filter_config.lock() {
                             shared.tracked_files = self.config.tracked_files.clone();
                         }
@@ -627,9 +651,11 @@ impl LoopState {
     fn attempt_save(&mut self, now: Instant) {
         let full = self.force_full_save || !self.coverage_ok() || self.pending_paths.is_empty();
         let paths: Vec<PathBuf> = self.pending_paths.iter().cloned().collect();
+        let started = Instant::now();
         let success = self.save_and_report(full, &paths);
         if full {
             self.last_full_scan = now;
+            self.last_scan_cost = started.elapsed();
         }
         if success {
             self.finish_covering_save();
@@ -760,10 +786,10 @@ impl LoopState {
             }
             if self.scan_only && self.watch_error.is_some() {
                 self.repair_watch_coverage();
-            } else {
-                // Re-arm watches after the periodic full scan as well: a
+            } else if now.duration_since(self.last_watch_repair) >= self.config.rescan_interval {
+                // Re-arm watches after a periodic full scan as well: a
                 // delete/recreate burst can leave them stale without a live
-                // watch error, and the rescan is the regular chance to repair.
+                // watch error.
                 self.repair_watches_after_save = true;
             }
             // Events are only hints: the periodic rescan must look at everything
@@ -792,7 +818,10 @@ impl LoopState {
         if self.scan_only {
             self.config.fallback_scan_interval
         } else {
-            self.config.rescan_interval
+            self.last_scan_cost
+                .saturating_mul(RESCAN_COST_FACTOR)
+                .max(self.config.rescan_min_interval)
+                .min(self.config.rescan_interval)
         }
     }
 }
@@ -800,13 +829,17 @@ impl LoopState {
 fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicBool>) {
     let mut state = LoopState::new(context);
     let _ = state.write_status(crate::vault::cache::now_ms());
+    let started = Instant::now();
     let initial_success = state.save_and_report(true, &[]);
+    state.last_scan_cost = started.elapsed();
     state.last_full_scan = Instant::now();
     if initial_success {
         state.finish_covering_save();
     }
+    crate::perf::flush("daemon-watcher-initial");
     let _ = state.write_status(crate::vault::cache::now_ms());
     while !stop.load(Ordering::Relaxed) {
+        progress::step();
         match rx.recv_timeout(state.next_wait(Instant::now())) {
             Ok(message) => {
                 if !state.handle(message) {
@@ -822,6 +855,7 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
         state.maybe_rescan(now, state.rescan_interval());
         state.maybe_heartbeat(now);
         state.maybe_flush_cache(now);
+        crate::perf::flush("daemon-watcher");
     }
     // Leaving the loop: write what is still held so a restart starts warm.
     let _ = shared_cache::flush(&state.vault.root().join("cache"), Instant::now(), true);
@@ -853,6 +887,7 @@ fn save_if_changed_events(
     full: bool,
     event_paths: &[PathBuf],
 ) -> Result<SaveOutcome> {
+    let _perf_fn = crate::perf::span("watch.save_total");
     let _lock = vault.lock()?;
     let previous_root = match vault.read_head()? {
         Some(id) => Some(vault.read_snapshot(id)?.root),
@@ -887,8 +922,9 @@ fn save_tree(
     let Some(previous) = previous else {
         return save_full_tree(vault, workspace, policy);
     };
-    let (root_tree, skipped_files) =
-        incremental::incremental_tree(vault, workspace, previous, event_paths, policy)?;
+    let (root_tree, skipped_files) = crate::perf::time("watch.incremental_tree", || {
+        incremental::incremental_tree(vault, workspace, previous, event_paths, policy)
+    })?;
     if previous == root_tree {
         return Ok(SaveOutcome {
             snapshot: None,
@@ -931,6 +967,7 @@ fn save_without_git(
 }
 
 fn save_full_tree(vault: &Vault, workspace: &Path, policy: &ScanPolicy) -> Result<SaveOutcome> {
+    let _perf_fn = crate::perf::span("watch.save_full_tree");
     // A full scan reads the cache file and replaces it. Write what is held
     // first so the scan starts from it; if that fails the entries are only
     // rehashed.
@@ -1018,6 +1055,40 @@ mod tests {
             scan_only,
             watch_error,
         })
+    }
+
+    #[test]
+    fn rescan_wait_follows_the_cost_of_the_last_scan() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let vault = Vault::create(&home.path().join("vault")).unwrap();
+        let mut state = test_state(workspace.path(), &vault);
+        state.scan_only = false;
+        state.config.rescan_min_interval = Duration::from_secs(30);
+        state.config.rescan_interval = Duration::from_secs(600);
+
+        for (cost_ms, wait_s) in [(20, 30), (810, 81), (60_000, 600)] {
+            state.last_scan_cost = Duration::from_millis(cost_ms);
+            assert_eq!(state.rescan_interval(), Duration::from_secs(wait_s));
+        }
+    }
+
+    #[test]
+    fn a_sooner_rescan_leaves_the_watch_set_alone() {
+        let workspace = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let vault = Vault::create(&home.path().join("vault")).unwrap();
+        let mut state = test_state(workspace.path(), &vault);
+        state.config.rescan_interval = Duration::from_secs(600);
+        let built = state.last_watch_repair;
+        let soon = Duration::from_secs(30);
+
+        state.maybe_rescan(state.last_full_scan + soon, soon);
+        assert_eq!(state.last_watch_repair, built);
+
+        let late = built + Duration::from_secs(600);
+        state.maybe_rescan(late, soon);
+        assert!(state.last_watch_repair > built);
     }
 
     /// Make every write of a new object fail, whoever runs the test: the blob
@@ -1224,7 +1295,7 @@ mod tests {
         )])));
         assert_eq!(state.tracked_files_error, None);
         assert_eq!(
-            state.config.tracked_files,
+            state.config.tracked_files.to_vec(),
             vec![PathBuf::from("tracked.txt")]
         );
     }
@@ -1411,7 +1482,7 @@ mod tests {
         state.handle(Message::TrackedFiles(Ok(state
             .config
             .tracked_files
-            .clone())));
+            .to_vec())));
         assert!(
             !state.pending,
             "unchanged tracked files must not be pending"
@@ -1474,6 +1545,7 @@ mod tests {
             rescan_tx: tx,
             control: Arc::default(),
             join: None,
+            progress: Default::default(),
             last_error: Arc::new(Mutex::new(None)),
             watch_error: Arc::clone(&shared),
         };

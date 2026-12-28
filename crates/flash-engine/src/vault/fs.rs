@@ -108,6 +108,7 @@ pub(crate) fn hash_file(path: &Path) -> Result<ObjectId> {
             break;
         }
         hasher.update(&buffer[..read]);
+        crate::progress::step();
     }
     Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
 }
@@ -126,6 +127,7 @@ pub(crate) fn hash_open_file(file: &mut File, path: &Path) -> Result<ObjectId> {
             break;
         }
         hasher.update(&buffer[..read]);
+        crate::progress::step();
     }
     Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
 }

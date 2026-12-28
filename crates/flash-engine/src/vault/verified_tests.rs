@@ -43,6 +43,21 @@ fn a_full_vault_drops_a_tenth_not_everything() {
 }
 
 #[test]
+fn every_object_of_a_large_project_stays_recorded() {
+    let root = Path::new("/nonexistent/vault-large");
+    let mut cache = VerifiedCache::default();
+    let files: u32 = 250_000;
+    for n in 0..files {
+        cache.record(root, ObjectKind::Blob, id(n), fingerprint());
+    }
+    // An object that drops out is read and hashed again by every command.
+    let lost = (0..files)
+        .filter(|n| !cache.is_verified(root, ObjectKind::Blob, id(*n), fingerprint()))
+        .count();
+    assert_eq!(lost, 0, "objects that would be hashed again");
+}
+
+#[test]
 fn only_changes_make_the_record_unsaved() {
     let root = Path::new("/nonexistent/vault-c");
     let mut cache = VerifiedCache::default();

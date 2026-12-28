@@ -10,7 +10,8 @@
 //! Kinds: `off`, `on`, `auto-enroll` (a guarded command created the project's
 //! vault), `allow-once` (approved), `allow-once-used` (a guarded command ran
 //! without a checkpoint), `unprotected-run` (a guarded command ran while the
-//! project's `DISABLED` marker was set), `home-mismatch` (`FLASH_HOME` ignored).
+//! project's `DISABLED` marker was set), `home-mismatch` (`FLASH_HOME` ignored),
+//! `service-stalled` (the background service stopped itself).
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -40,6 +41,7 @@ pub struct Event {
 
 /// Append one event. Fails if the line cannot be written.
 pub fn record(home: &Path, kind: &str, project: Option<&Path>, detail: &str) -> Result<()> {
+    let _perf_fn = flash_engine::perf::span("events.record");
     let line = format!(
         "{}\t{}\t{}\t{}\n",
         now_ms(),

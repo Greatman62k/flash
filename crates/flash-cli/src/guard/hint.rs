@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Error;
 
@@ -93,6 +94,26 @@ impl fmt::Display for VaultMissing {
 
 impl std::error::Error for VaultMissing {}
 
+/// The hook was still working when its own deadline passed.
+#[derive(Debug)]
+pub(crate) struct TooSlow {
+    pub(crate) after: Duration,
+    pub(crate) folder: PathBuf,
+}
+
+impl fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Flash was still working in {} after {} s; the agent would soon stop waiting and could run this unsaved",
+            self.folder.display(),
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
 /// An alias that cannot be resolved to a known Git command.
 pub(super) fn unresolvable_alias() -> Error {
     anyhow::anyhow!("alias cannot be resolved safely, so Flash cannot checkpoint this command")
@@ -124,7 +145,7 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
     match (kind_of(error), interactive) {
         (Kind::LowDisk, true) => "free space, or run `flash allow-once`",
         (Kind::LowDisk, false) => {
-            "free disk space and retry; if it keeps failing, tell the user why Git was blocked and let them decide"
+            "free disk space and retry; if it keeps failing, tell the user why it was blocked and let them decide"
         }
         (Kind::VaultLimit, true) => {
             "raise or remove the limit with `flash limit` (it is MAX_BYTES in the vault directory), or run `flash allow-once` to run this command once without a checkpoint"
@@ -136,7 +157,7 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
             "move the sparse file out of the project or shrink it, or run `flash allow-once` to run this command once without a checkpoint"
         }
         (Kind::SparseFile, false) => {
-            "tell the user a sparse file in the project would be saved as gigabytes of zeros, so Git was blocked; moving the file out of the project is their decision. Do not work around Flash"
+            "tell the user a sparse file in the project would be saved as gigabytes of zeros, so it was blocked; moving the file out of the project is their decision. Do not work around Flash"
         }
         (Kind::ExternalMetadata, true) => {
             "Flash cannot checkpoint this command in linked worktrees or submodules; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
@@ -160,11 +181,17 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
             "something is still writing to the project; pause the build, dev server or watcher and retry, or run `flash allow-once`"
         }
         (Kind::WorkspaceChanging, false) => {
-            "something is still writing to the project; pause the build, dev server or watcher and retry; if it keeps failing, tell the user why Git was blocked"
+            "something is still writing to the project; pause the build, dev server or watcher and retry; if it keeps failing, tell the user why it was blocked"
+        }
+        (Kind::TooSlow, true) => {
+            "run `flash on` in the project, which has no time limit, then retry"
+        }
+        (Kind::TooSlow, false) => {
+            "retry once; if it is refused again, ask the user to run `flash on` in that folder from a terminal, which has no time limit. Do not work around Flash"
         }
         (Kind::Other, true) => "fix the problem and retry, or run `flash allow-once`",
         (Kind::Other, false) => {
-            "fix the problem and retry; if it keeps failing, tell the user why Git was blocked and let them decide. Do not work around Flash"
+            "fix the problem and retry; if it keeps failing, tell the user why it was blocked and let them decide. Do not work around Flash"
         }
     }
 }
@@ -186,6 +213,7 @@ enum Kind {
     PartnerUnavailable,
     VaultMissing,
     WorkspaceChanging,
+    TooSlow,
     Other,
 }
 
@@ -206,6 +234,9 @@ fn kind_of(error: &Error) -> Kind {
         }
         if cause.downcast_ref::<PartnerUnavailable>().is_some() {
             return Kind::PartnerUnavailable;
+        }
+        if cause.downcast_ref::<TooSlow>().is_some() {
+            return Kind::TooSlow;
         }
         if cause.downcast_ref::<VaultMissing>().is_some() {
             return Kind::VaultMissing;

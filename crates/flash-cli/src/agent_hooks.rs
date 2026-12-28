@@ -17,17 +17,34 @@ use anyhow::Result;
 
 mod adapters;
 mod agents;
+mod amp_payload;
 mod antigravity;
+mod antigravity_payload;
+mod claude_settings;
+mod codex_config;
 mod config;
+mod copilot;
+mod copilot_payload;
 mod crush;
 mod factory;
 mod files;
 mod grok;
+mod grok_payload;
+mod guarded;
 mod hermes;
+mod hermes_config;
+mod hermes_payload;
+mod kiro_agents;
+mod kiro_default;
+mod kiro_own;
+mod kiro_payload;
 mod payload;
 mod plugins;
+mod vscode;
+mod vscode_payload;
 
 pub(crate) use adapters::{Adapter, AllowStyle, Deny, Health};
+pub(crate) use guarded::{Format, Switch, hook_files, settings_files, switches};
 pub(crate) use payload::Payload;
 
 pub(super) const OPENCODE_MARKER: &str = "// flash-agent-hook opencode";
@@ -117,6 +134,34 @@ pub fn remove(home: &Path, agent: Agent) -> Result<Option<std::path::PathBuf>> {
     (agent.adapter().remove)(home)
 }
 
+/// What setup must tell the user about a change to how an agent starts.
+pub fn started_with(home: &Path, agent: Agent) -> Option<String> {
+    (agent == Agent::Kiro && kiro_own::selected(home)).then(|| {
+        format!(
+            "Kiro CLI now starts with the `{}` agent (`chat.defaultAgent`), so that its V2 engine runs Flash's hook; `flash uninstall` undoes this",
+            kiro_own::NAME
+        )
+    })
+}
+
+/// Hook the agents a project keeps for itself. Returns the files changed.
+pub fn hook_project(home: &Path, workspace: &Path, exe: &Path) -> Result<Vec<std::path::PathBuf>> {
+    // Home's own `.kiro` is the global one.
+    let is_home = std::fs::canonicalize(home).ok() == std::fs::canonicalize(workspace).ok();
+    // Project files are touched only while runs can still land on V2.
+    let on_v2 = kiro_default::settings(home)
+        .map_or(true, |settings| kiro_default::v3_fix(&settings).is_some());
+    if is_home || !on_v2 || !agents::detect_kiro(home) {
+        return Ok(Vec::new());
+    }
+    kiro_agents::install_project(workspace, exe)
+}
+
+/// Undo `hook_project`.
+pub fn unhook_project(workspace: &Path) -> Result<Vec<std::path::PathBuf>> {
+    kiro_agents::remove_project(workspace)
+}
+
 /// Problems doctor should report for detected agents.
 pub fn doctor_problems(home: &Path, current_exe: &Path) -> Vec<String> {
     let mut problems = Vec::new();
@@ -132,10 +177,15 @@ pub fn doctor_problems(home: &Path, current_exe: &Path) -> Vec<String> {
                 "{} hook points to another Flash binary; run `flash setup`",
                 adapter.name
             )),
+            Health::Outdated(reason) => problems.push(format!(
+                "{} hook is out of date: {reason}; run `flash setup`",
+                adapter.name
+            )),
             Health::Disabled(reason) => problems.push(format!(
                 "{} hook is disabled or untrusted: {reason}; re-enable it or run `flash setup`",
                 adapter.name
             )),
+            Health::Gap(reason) => problems.push(format!("{}: {reason}", adapter.name)),
             Health::Unreadable(reason) => problems.push(format!(
                 "{} hook config could not be read: {reason}",
                 adapter.name

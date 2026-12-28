@@ -34,24 +34,25 @@ the command does not run. Codex CLI asks you to trust new hooks: run `/hooks` in
 
 | Agent | Hook config | Status |
 | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` | config and payload tested only |
-| Codex CLI | `~/.codex/hooks.json` | config and payload tested only |
-| OpenCode | `~/.config/opencode/plugins/flash-guard.js` | config and payload tested only |
-| Gemini CLI | `~/.gemini/settings.json` | config and payload tested only |
-| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` | config and payload tested only |
+| Claude Code | `~/.claude/settings.json` | 2.1.358 run with a scripted model |
+| Codex CLI | `~/.codex/hooks.json` | 0.180.0 run with a scripted model, hook trust bypassed |
+| OpenCode | `~/.config/opencode/plugins/flash-guard.js` | 1.19.6 run with a scripted model |
+| Gemini CLI | `~/.gemini/settings.json` | 0.74.1 run with a scripted model |
+| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` | CLI: run with a scripted model; VS Code Local: run through its hook code, not in VS Code |
 | Cursor | `~/.cursor/hooks.json` | config and payload tested only |
-| Qwen Code | `~/.qwen/settings.json` | config and payload tested only |
-| Kiro | `~/.kiro/hooks/flash-guard.json` | config and payload tested only |
-| Crush | `~/.config/crush/crushrc` | config and payload tested only |
-| Google Antigravity | `~/.gemini/config/hooks.json` | config and payload tested only |
-| Factory Droid | `~/.factory/hooks.json` | config and payload tested only |
-| Amp | `~/.config/amp/plugins/flash-guard.ts` | config and payload tested only |
-| Grok | `~/.grok/hooks/flash-guard.json` | config and payload tested only |
-| Hermes | `~/.hermes/config.yaml` | config and payload tested only |
+| Qwen Code | `~/.qwen/settings.json` | 0.32.0 run with a scripted model |
+| Kiro | `~/.kiro/hooks/flash-guard.json`; CLI 2.x: `~/.kiro/agents/*.json`, project `.kiro/agents/*.json`, a `flash-guard` default agent | config and payload tested only; not run in Kiro |
+| Crush | `~/.config/crush/crushrc` | run with a scripted model (1.0.0, 1.1.0, 1.2.1) |
+| Google Antigravity | `~/.gemini/config/hooks.json` | argument names from the 0.1.24 engine; hook not run inside it |
+| Factory Droid | `~/.factory/settings.json`; `~/.factory/hooks.json` when it already has `PreToolUse` hooks | 1.33.0 run with a scripted model |
+| Amp | `~/.config/amp/plugins/flash-guard.ts` | handler run inside the real CLI, no live session |
+| Grok | `~/.grok/hooks/flash-guard.json` | 1.0.116 run with a scripted model |
+| Hermes | `~/.hermes/plugins/flash/` | 0.19.0 and a development commit run with a scripted model |
 | Continue | none | not supported: no official pre-command hook |
 | Aider | none | not supported: no pre-command hook |
 
-"config and payload tested only" means the installer, removal, doctor checks and recorded payload
+"Run with a scripted model" means the real agent ran the hook with a stand-in in place of a model; the runs are in
+[HOOKS-TESTS.md](HOOKS-TESTS.md). "config and payload tested only" means the installer, removal, doctor checks and recorded payload
 fixtures pass the test suite; no live agent session with model calls was run here. The full table,
 official doc links and status definitions are in
 [AGENT-COMPATIBILITY.md](AGENT-COMPATIBILITY.md). For an agent not listed, call

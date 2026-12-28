@@ -31,7 +31,7 @@ pub(crate) fn incremental_tree(
 ) -> Result<(ObjectId, Vec<PathBuf>)> {
     let targets = plan_targets(event_paths)?;
     let cache_path = vault.root().join("cache");
-    let mut cache = shared_cache::checkout(&cache_path);
+    let mut cache = crate::perf::time("inc.cache_checkout", || shared_cache::checkout(&cache_path));
     let saved = save_with_retries(
         vault,
         workspace,
@@ -42,7 +42,9 @@ pub(crate) fn incremental_tree(
     );
     // Hand the cache back even when the save failed: its entries are valid.
     // It is written to disk only when it changed and is due.
-    let handed_back = shared_cache::checkin(&cache_path, cache, Instant::now());
+    let handed_back = crate::perf::time("inc.cache_checkin", || {
+        shared_cache::checkin(&cache_path, cache, Instant::now())
+    });
     let saved = saved?;
     handed_back?;
     Ok(saved)
@@ -85,13 +87,16 @@ fn incremental_attempt(
     policy: &ScanPolicy,
     cache: &mut StatCache,
 ) -> Result<(ObjectId, Vec<PathBuf>)> {
-    let scan = scan_targets(workspace, targets, policy)?;
-    let captured = capture_scan(vault, &scan, cache)?;
-    let consistency = scan_targets(workspace, targets, policy)?;
+    let scan = crate::perf::time("inc.scan", || scan_targets(workspace, targets, policy))?;
+    let captured = crate::perf::time("inc.capture", || capture_scan(vault, &scan, cache))?;
+    let consistency = crate::perf::time("inc.rescan", || scan_targets(workspace, targets, policy))?;
     ensure_unchanged(&scan, &consistency, &captured)?;
-    forget_vanished_files(cache, workspace, targets, &scan);
+    crate::perf::time("inc.forget_vanished", || {
+        forget_vanished_files(cache, workspace, targets, &scan, policy)
+    });
 
-    let mut tree = TreeEdit::load(vault, previous_root)?;
+    let mut tree = crate::perf::time("inc.tree_load", || TreeEdit::load(vault, previous_root))?;
+    let _edit = crate::perf::span("inc.tree_edit_and_write");
     for target in &targets.deep {
         tree.remove_path(target)?;
     }
@@ -107,8 +112,8 @@ fn incremental_attempt(
     for (entry, id) in &captured {
         tree.insert_entry(entry, *id)?;
     }
-    vault.sync_blob_dir()?;
-    let root_tree = tree.write()?;
+    crate::perf::time("inc.sync_blob_dir", || vault.sync_blob_dir())?;
+    let root_tree = crate::perf::time("inc.tree_write", || tree.write())?;
     Ok((root_tree, scan.skipped_files))
 }
 
@@ -123,7 +128,7 @@ fn capture_scan(
         let id = match entry.kind() {
             EntryKind::Directory => ObjectId::from_bytes([0; 32]),
             EntryKind::File | EntryKind::ExecutableFile => {
-                capture_file_for_checkpoint(vault, entry.absolute_path(), cache, &batch)?
+                capture_file_for_checkpoint(vault, entry.absolute_path(), cache, &batch, 0)?
             }
             EntryKind::Symlink => capture_symlink_for_checkpoint(vault, entry.absolute_path())?,
         };

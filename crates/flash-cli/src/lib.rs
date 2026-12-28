@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub mod agent_hooks;
 mod alerts;
+mod backfill;
 mod bypass;
 pub mod commands;
 mod confirm;
@@ -14,11 +15,13 @@ pub mod enrolled;
 pub mod events;
 mod external_git;
 pub mod guard;
+mod home_files;
 mod identity;
 mod json;
 mod notify;
 mod output;
 pub mod pair;
+mod progress_line;
 pub mod project;
 pub mod service;
 pub mod setup;
@@ -69,9 +72,21 @@ pub fn run(mut args: Vec<OsString>) -> u8 {
         .first()
         .map_or(OsStr::new("flash"), OsString::as_os_str);
 
-    match role_from_argv0(argv0) {
+    let label = args
+        .iter()
+        .skip(1)
+        .take(2)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let role = role_from_argv0(argv0);
+    let perf = flash_engine::perf::span("process.total");
+    let code = match role {
         Role::Guard => guard::run(args),
         Role::ShellShim => shim::run(args),
         Role::Cli => commands::run(args),
-    }
+    };
+    drop(perf);
+    flash_engine::perf::flush(&format!("{role:?} {label}"));
+    code
 }

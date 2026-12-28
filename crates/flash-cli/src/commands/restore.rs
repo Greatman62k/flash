@@ -139,6 +139,12 @@ fn run_restore(
                 return Ok(());
             }
             print_note(&mut ui, note.as_deref())?;
+            if vault
+                .read_snapshot(id)
+                .is_ok_and(|snapshot| flash_engine::backfill::is_source_only(&snapshot))
+            {
+                print_note(&mut ui, Some(SOURCE_ONLY_NOTE))?;
+            }
             if !print_preview(&preview)? {
                 return Ok(());
             }
@@ -163,6 +169,9 @@ fn run_restore(
     }
     Ok(())
 }
+
+const SOURCE_ONLY_NOTE: &str =
+    "this snapshot holds source only; dependency and build folders are left as they are";
 
 /// Said before anything is changed, so a person confirming sees it first.
 fn print_note(ui: &mut Ui, note: Option<&str>) -> Result<()> {

@@ -457,3 +457,20 @@ The current combined worktree check result is recorded below; no live agent sess
 Pulled GitHub Actions run [51337764366](https://github.com/Greatman62k/flash/actions/runs/51337764366), head `45f69dd0383661fbc1da185a16f4ffc8279928a3`. `ubuntu-latest`, `rust-1.91`, and both macOS installer checks passed. `macos-latest` reached `make check`; `tests/fish.rs::a_fish_user_gets_the_wrapper_first_on_path` failed when it spawned `fish` with `PATH=/usr/bin:/bin`. Fish had been installed and its earlier version probe succeeded, but this clean child PATH excludes Homebrew's Fish binary, so the test failed with `No such file or directory`. This is a test-environment path issue, not a failure in the hook assertions. `macos-15-intel` failed before `make check`: Homebrew reported `Errno::EEXIST` creating `/usr/local/var/homebrew/locks` during `brew install fish`. Local `make check` on Linux passed for the current unpushed worktree. Not verified: a rerun on either macOS runner or a local macOS run.
 
 Follow-up fix: the test now resolves Fish to an absolute path before launching it with the restricted child `PATH`. Both macOS jobs now install the official fish 4.10.0 package listed for Intel and Apple silicon instead of building through Homebrew; the release URL returned HTTP 200. Local `make check` passed after these changes, but Fish is absent on this host so live Fish shell behavior was skipped. The fix is not yet verified on macOS CI.
+
+## 2026-12-28 — Combined owner patch v40
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds/fixes agent-hook payload handling and shared command classification, and adds coverage for agent file edits,
+shell tools, nested commands, cross-project paths and outside-home files, and adds `flash home` for listing and
+restoring saved home-folder files. It changes plugin worker/deadline handling, Kiro setup and agent selection, and
+setup/uninstall behavior for moved Flash links. Engine changes cover checkpoint caching, large-project scan costs,
+mapped writes, backfill, watcher rescan/repair behavior and stalled-service reporting. The patch also updates the
+README, reference, limits, agent compatibility, install, hook test, decision and build-log documents and includes
+corresponding tests. Reports embedded in the supplied build log were not independently reverified here.
+
+Local verification: `make check` passed on Linux, including formatting, Clippy with warnings denied, and all non-ignored
+tests. The first full run exposed two new backfill test assumptions about trusted cache entries on this host's tmpfs;
+the tests now check persisted cache retention and account for trusted versus untrusted entries. The targeted backfill
+suite and the final full check passed. Not verified: macOS, CI for this patch, live agent sessions, or the patch's
+embedded performance measurements.

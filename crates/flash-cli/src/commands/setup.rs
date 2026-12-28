@@ -167,6 +167,10 @@ pub(crate) fn run_setup_for_home(
         current_exe,
         shell_files: shell_files_for(&home),
     };
+    // All of them at once, and before any file is written.
+    ui.long_step("Checking Flash links", || {
+        crate::setup::links::check(&paths, &crate::setup::system_bin_dir())
+    })?;
     ui.long_step("Installing Git wrapper", || {
         crate::setup::setup_wrapper(&paths)
     })?;
@@ -198,6 +202,9 @@ pub(crate) fn run_setup_for_home(
         ui.long_step(&label, || {
             crate::agent_hooks::install(&home, &paths.current_exe, *agent)
         })?;
+        if let Some(change) = crate::agent_hooks::started_with(&home, *agent) {
+            let _ = ui.styled_line(Tone::Warn, format_args!("  note: {change}"))?;
+        }
         if let Some(note) = agent.adapter().note {
             let _ = ui.styled_line(Tone::Muted, format_args!("  note: {note}"))?;
         }

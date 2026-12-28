@@ -13,6 +13,7 @@ use crate::trust;
 
 use super::prompt::{confirm, print_preview};
 use super::undo_pair::{PairedUndo, restore_both};
+use super::undo_skip::{drop_unchanged, guard_is_read_only};
 use super::undo_snapshot::{GuardInfo, stale_message, unprotected_boundary};
 
 /// Guarded commands this close together are treated as one burst worth pointing out.
@@ -20,82 +21,12 @@ const EARLIER_GUARD_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// Earlier guarded commands listed before the rest are left to `flash log`.
 const EARLIER_GUARD_LISTED: usize = 3;
 
-/// Git subcommands that cannot change workspace files or refs. A guarded
-/// command with one of these labels and an empty restore preview is a no-op
-/// entry (for example `git status` guarded because `GIT_PAGER` is set); `undo`
-/// skips it and reverses the previous guarded command instead of stopping.
-const READ_ONLY_GUARD_SUBCOMMANDS: &[&str] = &[
-    "annotate",
-    "blame",
-    "cat-file",
-    "check-attr",
-    "check-ignore",
-    "check-mailmap",
-    "check-ref-format",
-    "cherry",
-    "count-objects",
-    "describe",
-    "diff",
-    "diff-files",
-    "diff-index",
-    "diff-tree",
-    "for-each-ref",
-    "fsck",
-    "fsck-objects",
-    "get-tar-commit-id",
-    "grep",
-    "help",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "ls-tree",
-    "merge-base",
-    "merge-tree",
-    "name-rev",
-    "patch-id",
-    "range-diff",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "show-branch",
-    "show-index",
-    "show-ref",
-    "status",
-    "stripspace",
-    "var",
-    "verify-pack",
-    "version",
-    "whatchanged",
-];
-
 struct UndoTarget {
     guard: ObjectId,
     info: GuardInfo,
     paired: Option<PairedUndo>,
     preview: RestorePreview,
     skipped: Option<GuardInfo>,
-}
-
-fn guard_is_read_only(label: Option<&str>) -> bool {
-    let Some(command) = label.and_then(|label| label.strip_prefix("guard: ")) else {
-        return false;
-    };
-    let Some(subcommand) = crate::bypass::guard_subcommand(command) else {
-        return false;
-    };
-    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand) || is_report_only_apply(subcommand, command)
-}
-
-/// `git apply` that only reports on a patch. It is still checkpointed, so it
-/// must not hide the command before it from `flash undo`.
-fn is_report_only_apply(subcommand: &str, command: &str) -> bool {
-    let has = |option: &str| command.split_whitespace().any(|word| word == option);
-    subcommand == "apply"
-        && !has("--apply")
-        && ["--stat", "--numstat", "--summary", "--check"]
-            .iter()
-            .any(|option| has(option))
 }
 
 fn select_undo_target(
@@ -121,8 +52,15 @@ fn select_undo_target(
             skipped: None,
         });
     }
+    let latest_root = vault.read_snapshot(latest)?.root;
     for earlier in earlier_guard_snapshots(vault, latest, EARLIER_GUARD_WINDOW_MS)? {
         let candidate_info = GuardInfo::read(vault, earlier.id, now_ms)?;
+        // The same files as `latest`, so its preview is empty too.
+        if earlier.snapshot.root == latest_root
+            && guard_is_read_only(candidate_info.label.as_deref())
+        {
+            continue;
+        }
         let candidate_paired = PairedUndo::plan(home, vault, workspace, earlier.id, force)?;
         let candidate_preview = preview_restore(vault, earlier.id, workspace, true)?;
         let candidate_empty = candidate_preview.changes.is_empty()
@@ -318,7 +256,8 @@ fn print_earlier_guard_hint(ui: &mut Ui, vault: &Vault, guard: ObjectId) {
 }
 
 fn try_print_earlier_guard_hint(ui: &mut Ui, vault: &Vault, guard: ObjectId) -> Result<()> {
-    let earlier = earlier_guard_snapshots(vault, guard, EARLIER_GUARD_WINDOW_MS)?;
+    let mut earlier = earlier_guard_snapshots(vault, guard, EARLIER_GUARD_WINDOW_MS)?;
+    drop_unchanged(vault.read_snapshot(guard)?.root, &mut earlier);
     if earlier.is_empty() {
         return Ok(());
     }

@@ -55,6 +55,15 @@ pub fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// A FIFO in a project makes every save of it fail.
+pub fn make_fifo(path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success());
+}
+
 pub struct Machine {
     pub temp: TempDir,
     /// The per-user directory a real machine reads from the password database.
@@ -182,6 +191,24 @@ impl Machine {
             .args(args);
         configure(&mut command);
         command.output().expect("run flash")
+    }
+
+    /// A second protected project beside the machine's own.
+    pub fn other_project(&self) -> PathBuf {
+        let other = self.workspace.with_file_name("other");
+        new_repo(&other);
+        let vault_root = vault_path(&self.home, &other).expect("vault path");
+        Vault::create(&vault_root).expect("create vault");
+        project::write_workspace(&vault_root, &other).expect("write workspace");
+        enrolled::refresh(&self.home, &other).expect("write enrolment record");
+        other
+    }
+
+    /// How many snapshots the project at `dir` has.
+    pub fn saves_in(&self, dir: &Path) -> usize {
+        let vault_root = vault_path(&self.home, dir).expect("vault path");
+        let vault = Vault::open(&vault_root).expect("open vault");
+        history(&vault).expect("read history").len()
     }
 
     /// Snapshots in the vault, newest first.

@@ -2,10 +2,14 @@
 
 //! Flash engine: vault, checkpoints, restore, and watcher.
 
+pub mod backfill;
 pub mod checkpoint;
 pub mod error;
 pub mod history;
+pub mod kept;
+pub mod perf;
 pub mod platform;
+pub mod progress;
 pub mod restore;
 pub mod status;
 pub mod types;
@@ -23,6 +27,7 @@ pub use history::{
     HistoryEntry, PathHistoryEntry, earlier_guard_snapshots, history, history_for_path,
     latest_guard_snapshot, latest_repository_snapshot, snapshot_at_or_before,
 };
+pub use kept::{KeptFile, KeptSet, PutBack, keep_files, kept_files, put_back};
 pub use restore::{
     RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,
     preview_restore_filtered, restore_in_place, restore_in_place_filtered, restore_to_new_dir,

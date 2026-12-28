@@ -105,7 +105,7 @@ fn setup_installs_gemini_hook_and_uninstall_removes_only_ours() {
                 .is_some_and(|c| c.contains("hook --agent gemini"))
         })
         .expect("gemini hook");
-    assert_eq!(ours["timeout"], 30_000);
+    assert_eq!(ours["timeout"], 600_000);
     assert_eq!(ours["name"], "flash-guard");
 
     let setup_again = run_flash(
@@ -180,7 +180,7 @@ fn gemini_before_tool_payload_checkpoints_guarded_git() {
     assert_eq!(common::snapshot_count(&machine), before + 1);
     let other_tool = json!({
         "hook_event_name": "BeforeTool",
-        "tool_name": "write_file",
+        "tool_name": "read_file",
         "cwd": machine.workspace,
         "tool_input": { "path": "x" }
     })

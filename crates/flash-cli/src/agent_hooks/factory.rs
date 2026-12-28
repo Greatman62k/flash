@@ -13,9 +13,12 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 use super::adapters::Health;
-use super::config::{read_json_object, write_json_object};
+use super::config::{TIMEOUT_SECS, read_json_object, write_json_object};
 
 const MARKER: &str = "hook --agent factory";
+
+/// The shell tool and the tools that write files.
+const MATCHER: &str = "Execute|Create|Edit|ApplyPatch";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loc {
@@ -192,11 +195,11 @@ pub(super) fn install(home: &Path, command: &str) -> Result<()> {
     let groups = groups_mut(&mut root, loc, &path)?;
     strip_ours(groups);
     groups.push(json!({
-        "matcher": "Execute",
+        "matcher": MATCHER,
         "hooks": [{
             "type": "command",
             "command": command,
-            "timeout": 60,
+            "timeout": TIMEOUT_SECS,
             "onFailure": "block"
         }]
     }));
@@ -216,7 +219,7 @@ pub(super) fn remove(home: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn health(home: &Path, exe: &str) -> Health {
-    let mut found: Option<(Loc, Value)> = None;
+    let mut found: Option<(Loc, String, Value)> = None;
     let mut roots: Vec<(Loc, Map<String, Value>)> = Vec::new();
     for loc in BOTH {
         let path = path_for(home, loc);
@@ -231,19 +234,21 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
     for (loc, root) in &roots {
         let hook = groups_ref(root, *loc).and_then(|groups| {
             groups.iter().find_map(|group| {
-                group["hooks"]
-                    .as_array()
-                    .and_then(|hooks| hooks.iter().find(|hook| command_contains(hook, MARKER)))
+                let hook = group["hooks"]
+                    .as_array()?
+                    .iter()
+                    .find(|hook| command_contains(hook, MARKER))?;
+                Some((group["matcher"].as_str().unwrap_or(""), hook))
             })
         });
-        if let Some(hook) = hook {
+        if let Some((matcher, hook)) = hook {
             // hooks.json wins over settings.json, so look there first.
             if found.is_none() || *loc == Loc::HooksJson {
-                found = Some((*loc, hook.clone()));
+                found = Some((*loc, matcher.to_string(), hook.clone()));
             }
         }
     }
-    let Some((loc, hook)) = found else {
+    let Some((loc, matcher, hook)) = found else {
         return Health::Missing;
     };
     if !command_contains(&hook, exe) {
@@ -280,6 +285,13 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
     if hook.get("onFailure").and_then(Value::as_str) != Some("block") {
         return Health::Disabled(
             "the Flash hook is not fail-closed (missing onFailure: block)".to_string(),
+        );
+    }
+    // A matcher of everything also covers the tools.
+    if matcher != MATCHER && !matches!(matcher.as_str(), "" | "*" | ".*") {
+        return Health::Disabled(
+            "the Flash hook does not run before every tool that changes files; run `flash setup` again"
+                .to_string(),
         );
     }
     Health::Ok

@@ -20,6 +20,8 @@ const PURGE_FILES: &[&str] = &[
 ];
 const DATA_ENTRIES: &[&str] = &[
     "projects",
+    "home-files",
+    "outside-files",
     "enrolled",
     "events.log",
     "DAEMON",
@@ -51,7 +53,9 @@ pub(super) fn purge_home(home: &Path, report: &mut UninstallReport) -> Result<()
         report.purged.push(path);
     }
     purge_projects(home, report)?;
+    purge_home_files(home, report)?;
     purge_enrolled(home, report)?;
+    purge_terminals(home, report)?;
     remove_empty_dirs(&[home.join("bin"), home.join("run-bin")]);
     match fs::remove_dir(home) {
         Ok(()) => report.home_removed = true,
@@ -96,6 +100,37 @@ fn purge_projects(home: &Path, report: &mut UninstallReport) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).with_context(|| format!("remove {}", projects.display())),
+    }
+    Ok(())
+}
+
+/// The copies of files from outside every project: one vault per store.
+fn purge_home_files(home: &Path, report: &mut UninstallReport) -> Result<()> {
+    for store in crate::home_files::STORES {
+        let path = home.join(store.dir());
+        let real_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
+        if real_dir && is_vault_dir(&path) {
+            fs::remove_dir_all(&path).with_context(|| format!("remove {}", path.display()))?;
+            report.purged.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The folders agents' shells went to. Only plain files are Flash's here.
+fn purge_terminals(home: &Path, report: &mut UninstallReport) -> Result<()> {
+    let dir = home.join("terminals");
+    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+    }
+    if fs::remove_dir(&dir).is_ok() {
+        report.purged.push(dir);
     }
     Ok(())
 }

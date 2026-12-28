@@ -166,11 +166,14 @@ mv -f "$tmp_bin" "$install_dir/flash" || {
 step_done "Installing Flash to $install_dir"
 
 printf '%sInstalled Flash %s to %s%s\n' "$green" "$version" "$install_dir/flash" "$reset"
+setup_command="flash setup"
 case ":${PATH:-}:" in
   *":$install_dir:"*) ;;
   *)
-    printf 'Note: %s is not on your PATH; add it or run %s directly.\n' \
-      "$install_dir" "$install_dir/flash"
+    setup_command="$install_dir/flash setup"
+    printf 'Note: %s is not on your PATH yet; `flash setup` adds it for new shells.\n' \
+      "$install_dir"
     ;;
 esac
-printf 'Run `flash setup` to install the Git wrapper, shell hooks, run shims, home registration and service.\n'
+printf 'Run `%s` to install the Git wrapper, shell hooks, run shims, home registration and service.\n' \
+  "$setup_command"

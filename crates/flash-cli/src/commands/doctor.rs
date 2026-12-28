@@ -295,7 +295,9 @@ fn current_ms() -> u64 {
 }
 
 pub(crate) fn check_env_file(paths: &SetupPaths, env_path: &Path, problems: &mut Vec<String>) {
-    let expected = match render_env_file(&paths.flash_home, &paths.flash_home.join("bin")) {
+    let bin = paths.flash_home.join("bin");
+    let user_bin = crate::setup::user_bin(paths);
+    let expected = match render_env_file(&paths.flash_home, &bin, user_bin.as_deref()) {
         Ok(bytes) => bytes,
         Err(error) => {
             problems.push(format!("cannot render expected env.sh: {error}"));

@@ -65,6 +65,28 @@ fn flash_run(home: &Path, flash_home: &Path, args: &[&str]) -> std::process::Out
 }
 
 #[test]
+fn run_warns_when_the_service_is_not_beating() {
+    let temp = tempdir().expect("temp dir");
+    let (home, flash_home, work) = setup_for(&temp);
+    fs::create_dir_all(&work).expect("create work");
+    let init = Command::new(find_git())
+        .args(["init", "-q"])
+        .current_dir(&work)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+
+    let output = flash_run(&home, &flash_home, &["true"]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("background service is not responding"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn run_sets_path_bash_env_and_flash_home() {
     let temp = tempdir().expect("temp dir");
     let (home, flash_home, _work) = setup_for(&temp);

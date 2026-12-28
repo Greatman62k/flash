@@ -8,7 +8,7 @@ use crate::vault::{ObjectKind, StatCache, Vault};
 
 /// Capture a regular file through the stat cache and stable blob store.
 pub fn capture_file(vault: &Vault, source: &Path, cache: &mut StatCache) -> Result<ObjectId> {
-    capture_file_with(vault, source, cache, false, |vault, source| {
+    capture_file_with(vault, source, cache, false, 0, |vault, source| {
         vault.put_blob_from_file_verified(source)
     })
 }
@@ -19,8 +19,9 @@ pub(crate) fn capture_file_for_checkpoint(
     source: &Path,
     cache: &mut StatCache,
     batch: &BlobBatch,
+    flushed_ms: u64,
 ) -> Result<ObjectId> {
-    capture_file_with(vault, source, cache, true, |vault, source| {
+    capture_file_with(vault, source, cache, true, flushed_ms, |vault, source| {
         vault.put_blob_from_file_deferred_batch(source, Some(batch))
     })
 }
@@ -30,6 +31,7 @@ fn capture_file_with(
     source: &Path,
     cache: &mut StatCache,
     map_kind_change: bool,
+    flushed_ms: u64,
     capture: impl FnOnce(&Vault, &Path) -> Result<crate::vault::objects::CapturedBlob>,
 ) -> Result<ObjectId> {
     let metadata =
@@ -55,7 +57,8 @@ fn capture_file_with(
         }
         Err(error) => return Err(capture_error("stat", source, error)),
     }
-    cache.insert_verified(source.to_path_buf(), captured.fingerprint, captured.id);
+    let path = source.to_path_buf();
+    cache.insert_verified(path, captured.fingerprint, captured.id, flushed_ms);
     Ok(captured.id)
 }
 
@@ -128,6 +131,7 @@ pub(crate) fn hash_file_nofollow(path: &Path) -> Result<ObjectId> {
                 break;
             }
             hasher.update(&buffer[..read]);
+            crate::progress::step();
         }
         Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
     }
@@ -192,7 +196,8 @@ mod tests {
         fs::write(&source, b"old").expect("write old");
         let mut cache = StatCache::new();
 
-        let id = capture_file_with(&vault, &source, &mut cache, false, |vault, source| {
+        let now = crate::vault::cache::now_ms();
+        let id = capture_file_with(&vault, &source, &mut cache, false, now, |vault, source| {
             let captured = vault.put_blob_from_file_verified(source)?;
             let old_modified = fs::metadata(source)
                 .expect("stat old")
@@ -221,7 +226,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("create dir");
         let mut cache = StatCache::new();
         assert!(matches!(
-            capture_file_for_checkpoint(&vault, &dir, &mut cache, &BlobBatch::new()),
+            capture_file_for_checkpoint(&vault, &dir, &mut cache, &BlobBatch::new(), 0),
             Err(Error::WorkspaceChanged { .. })
         ));
         #[cfg(unix)]
@@ -231,7 +236,7 @@ mod tests {
             let link = temp.path().join("link");
             std::os::unix::fs::symlink(&target, &link).expect("create symlink");
             assert!(matches!(
-                capture_file_for_checkpoint(&vault, &link, &mut cache, &BlobBatch::new()),
+                capture_file_for_checkpoint(&vault, &link, &mut cache, &BlobBatch::new(), 0),
                 Err(Error::WorkspaceChanged { .. })
             ));
             assert!(matches!(

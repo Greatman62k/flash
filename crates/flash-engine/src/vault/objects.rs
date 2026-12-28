@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -73,6 +73,8 @@ pub(crate) struct CapturedBlob {
 
 /// Blobs captured during one checkpoint, synced and renamed together.
 pub(crate) struct BlobBatch {
+    /// What every object in the batch is.
+    kind: ObjectKind,
     state: Mutex<BatchState>,
 }
 
@@ -94,6 +96,7 @@ impl BlobBatch {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(BatchState::default()),
+            kind: ObjectKind::Blob,
         }
     }
 
@@ -136,12 +139,20 @@ impl BlobBatch {
         {
             let mut cache = verified::lock(&vault.root)?;
             for (id, fingerprint) in records {
-                cache.record(&vault.root, ObjectKind::Blob, id, fingerprint);
+                cache.record(&vault.root, self.kind, id, fingerprint);
             }
         }
         self.lock().ids.clear();
-        vault.sync_blob_dir()?;
+        let dir = vault.object_dir(self.kind);
+        platform::sync_dir(&dir).map_err(|error| io_error("sync directory", &dir, error))?;
         Ok(())
+    }
+
+    pub(crate) fn for_trees() -> Self {
+        Self {
+            kind: ObjectKind::Tree,
+            ..Self::new()
+        }
     }
 }
 
@@ -149,6 +160,7 @@ impl BlobBatch {
 const SYNC_BATCH_MIN: usize = 64;
 
 fn sync_pending(vault: &Vault, pending: &[PendingBlob]) -> Result<()> {
+    let _perf_fn = crate::perf::span("batch.sync");
     #[cfg(target_os = "linux")]
     if pending.len() >= SYNC_BATCH_MIN {
         let dir = vault.object_dir(ObjectKind::Blob);
@@ -162,6 +174,7 @@ fn sync_pending(vault: &Vault, pending: &[PendingBlob]) -> Result<()> {
         let file = File::open(pending.temp.path())
             .map_err(|error| io_error("open", pending.temp.path(), error))?;
         platform::sync_file(&file).map_err(|error| io_error("sync", pending.temp.path(), error))?;
+        crate::progress::step();
     }
     Ok(())
 }
@@ -170,6 +183,7 @@ fn rename_pending(
     pending: Vec<PendingBlob>,
     threads: usize,
 ) -> Vec<Result<(ObjectId, FileFingerprint)>> {
+    let _perf_fn = crate::perf::span("batch.rename");
     if threads <= 1 || pending.len() < 256 {
         return pending.into_iter().map(rename_one_pending).collect();
     }
@@ -179,11 +193,14 @@ fn rename_pending(
     for (index, item) in pending.into_iter().enumerate() {
         chunks[index % threads].push(item);
     }
+    let progress = crate::progress::current();
     std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|chunk| {
+                let progress = &progress;
                 scope.spawn(move || {
+                    let _counting = progress.install();
                     chunk
                         .into_iter()
                         .map(rename_one_pending)
@@ -208,6 +225,7 @@ fn rename_pending(
 }
 
 fn rename_one_pending(pending: PendingBlob) -> Result<(ObjectId, FileFingerprint)> {
+    crate::progress::step();
     rename_temp_unsynced_dir(pending.temp, &pending.target)?;
     let metadata = fs::symlink_metadata(&pending.target)
         .map_err(|error| io_error("stat", &pending.target, error))?;
@@ -289,6 +307,7 @@ impl Vault {
 
     /// Open an existing vault and validate its layout and format marker.
     pub fn open(root: &Path) -> Result<Self> {
+        let _perf_fn = crate::perf::span("vault.open");
         require_dir(root, "vault root")?;
         let objects = root.join("objects");
         require_dir(&objects, "objects directory")?;
@@ -370,8 +389,10 @@ impl Vault {
         source: &Path,
         batch: Option<&BlobBatch>,
     ) -> Result<CapturedBlob> {
+        crate::progress::step();
         for attempt in 0..MAX_CAPTURE_ATTEMPTS {
-            let (mut source_file, before, sparse) = open_source_nofollow(source)?;
+            let (mut source_file, before, sparse) =
+                crate::perf::time("blob.open_inspect", || open_source_nofollow(source))?;
             if let Some(sparse) = sparse {
                 // Saving a sparse file would store its holes as zeros, unless
                 // the vault already holds its content, which takes no space.
@@ -391,12 +412,18 @@ impl Vault {
                     sparse_stored::Stored::Unstable => continue,
                 }
             }
-            let temp =
-                copy_source_to_temp(&mut source_file, &self.object_dir(ObjectKind::Blob), source)?;
+            let temp = crate::perf::time("blob.copy", || {
+                copy_source_to_temp(&mut source_file, &self.object_dir(ObjectKind::Blob), source)
+            })?;
             platform::set_private_file(temp.path())
                 .map_err(|error| io_error("secure temporary file", temp.path(), error))?;
 
-            let id = hash_file(temp.path())?;
+            let id = crate::perf::time("blob.hash_temp", || hash_file(temp.path()))?;
+            crate::perf::add("blob.captured", 1);
+            crate::perf::add(
+                "blob.bytes",
+                std::fs::metadata(temp.path()).map_or(0, |m| m.len()),
+            );
 
             // Check both the opened descriptor and the path after hashing so
             // writes, replacements and symlink swaps are treated as unstable.
@@ -414,7 +441,11 @@ impl Vault {
             // timestamp tick: an in-place rewrite of the same size can leave
             // every field equal while the copy read a mix of old and new bytes.
             // Re-read the source and accept the copy only if it hashes the same.
-            if before.is_racy(now_ms()) && hash_open_file(&mut source_file, source)? != id {
+            if before.is_racy(now_ms())
+                && crate::perf::time("blob.rehash_racy", || {
+                    hash_open_file(&mut source_file, source)
+                })? != id
+            {
                 if attempt + 1 == MAX_CAPTURE_ATTEMPTS {
                     return Err(Error::UnstableFile {
                         path: source.to_path_buf(),
@@ -460,6 +491,8 @@ impl Vault {
 
     /// Store raw object bytes under a content address.
     pub fn put_bytes(&self, kind: ObjectKind, bytes: &[u8]) -> Result<ObjectId> {
+        let _perf_fn = crate::perf::span("obj.put_bytes");
+        crate::progress::step();
         let id = ObjectId::from_content(bytes);
         let target = self.object_path(kind, id);
         if self.object_exists(&target)? {
@@ -479,6 +512,25 @@ impl Vault {
     }
 
     /// Store a canonical tree object.
+    /// Like [`Vault::put_tree`], but leaves the sync and rename to `batch`.
+    pub(crate) fn put_tree_batched(&self, tree: &Tree, batch: &BlobBatch) -> Result<ObjectId> {
+        crate::progress::step();
+        let bytes = tree.encode();
+        let id = ObjectId::from_content(&bytes);
+        let target = self.object_path(ObjectKind::Tree, id);
+        if self.object_exists(&target)? {
+            self.verify_object_cached(ObjectKind::Tree, id)?;
+            return Ok(id);
+        }
+        if batch.insert_id(id) {
+            let (temp, mut file) = create_unique_temp_file(&self.object_dir(ObjectKind::Tree))?;
+            file.write_all(&bytes)
+                .map_err(|error| io_error("write temporary file", temp.path(), error))?;
+            batch.push(PendingBlob { temp, target, id });
+        }
+        Ok(id)
+    }
+
     pub fn put_tree(&self, tree: &Tree) -> Result<ObjectId> {
         self.put_bytes(ObjectKind::Tree, &tree.encode())
     }
@@ -496,6 +548,7 @@ impl Vault {
 
     /// Read an object and verify that its bytes match its id.
     pub fn read_object(&self, kind: ObjectKind, id: ObjectId) -> Result<Vec<u8>> {
+        let _perf_fn = crate::perf::span("obj.read");
         let path = self.object_path(kind, id);
         require_regular_object(&path, "read")?;
         let bytes = fs::read(&path).map_err(|error| io_error("read", &path, error))?;
@@ -512,6 +565,7 @@ impl Vault {
 
     /// Verify an object without loading it all into memory.
     pub fn verify_object(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
+        let _perf_fn = crate::perf::span("obj.rehash_verify");
         let path = self.object_path(kind, id);
         require_regular_object(&path, "read")?;
         let actual = hash_file(&path)?;
@@ -600,7 +654,9 @@ impl Vault {
                     let end = (start + per_thread).min(ids.len());
                     let ids = &ids[start..end];
                     let expected = &expected[start..end];
+                    let progress = crate::progress::current();
                     scope.spawn(move || {
+                        let _counting = progress.install();
                         let mut path = PathBuf::new();
                         let mut local = Vec::with_capacity(ids.len());
                         for (id, slot) in ids.iter().zip(expected.iter()) {
@@ -633,6 +689,7 @@ impl Vault {
         dir: &Path,
         path: &mut PathBuf,
     ) -> BlobCheck {
+        crate::progress::step();
         push_object_path(path, dir, id);
         let metadata = match fs::symlink_metadata(&*path) {
             Ok(metadata) => metadata,
@@ -873,6 +930,7 @@ impl Vault {
 
     /// Take the project lock, waiting for another writer.
     pub fn lock(&self) -> Result<VaultLock> {
+        let _perf_fn = crate::perf::span("vault.lock_wait");
         let path = self.root.join("lock");
         let file = platform::open_private_file(&path)
             .map_err(|error| io_error("open lock", &path, error))?;
@@ -1035,11 +1093,24 @@ fn non_regular_source_error(source: &Path) -> Error {
     }
 }
 
+/// Copy to the end, a block at a time, so that a very large file on a slow disk
+/// still shows progress. Each block can still use the filesystem's fast copy.
+fn copy_in_steps(source: &mut File, destination: &mut File) -> io::Result<()> {
+    const BLOCK: u64 = 64 * 1024 * 1024;
+    while io::copy(&mut Read::by_ref(source).take(BLOCK), destination)? > 0 {
+        crate::progress::step();
+    }
+    Ok(())
+}
+
 fn copy_source_to_temp(source: &mut File, dir: &Path, source_path: &Path) -> Result<TempPath> {
     for _ in 0..MAX_TEMP_COLLISION_ATTEMPTS {
         let candidate = unique_temp_path(dir);
         match reflink_file_to_path(&*source, &candidate) {
-            Ok(()) => return Ok(TempPath::created(candidate)),
+            Ok(()) => {
+                crate::perf::add("blob.reflink_ok", 1);
+                return Ok(TempPath::created(candidate));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::WorkspaceChanged {
@@ -1050,13 +1121,14 @@ fn copy_source_to_temp(source: &mut File, dir: &Path, source_path: &Path) -> Res
                 return Err(io_error("copy", source_path, error));
             }
             Err(_) => {
+                crate::perf::add("blob.reflink_fallback_copy", 1);
                 source
                     .seek(SeekFrom::Start(0))
                     .map_err(|error| capture_source_error("seek", source_path, error))?;
                 match platform::create_temp_file(&candidate) {
                     Ok(mut destination) => {
                         let temp = TempPath::created(candidate);
-                        io::copy(source, &mut destination)
+                        copy_in_steps(source, &mut destination)
                             .map_err(|error| capture_source_error("copy", source_path, error))?;
                         return Ok(temp);
                     }

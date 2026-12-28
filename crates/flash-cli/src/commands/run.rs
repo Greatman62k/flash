@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::guard::run::auto_enroll;
+use crate::progress_line;
 use crate::{enrolled, events, external_git, project, trust};
 
 pub fn run(command: &[OsString]) -> u8 {
@@ -40,6 +41,9 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     if let Err(error) = protect_before_start(&flash_home, "flash run") {
         eprintln!("flash: warning: this project is not protected yet: {error:#}");
     }
+    if let Some(warning) = unwatched_warning(&flash_home) {
+        eprintln!("flash: warning: {warning}");
+    }
     let mut child = Command::new(program);
     child
         .args(&command[1..])
@@ -51,6 +55,8 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        drop(flash_engine::perf::span("run.exec"));
+        flash_engine::perf::flush("Cli run-before-exec");
         let error = child.exec();
         let code = match error.kind() {
             io::ErrorKind::NotFound => 127,
@@ -80,6 +86,7 @@ fn exec_command(command: &[OsString]) -> Result<u8> {
 /// outside a Git repository, in the home or root directory, in a layout the
 /// guard blocks, or where a vault is switched off or has a snapshot already.
 pub(crate) fn protect_before_start(home: &Path, source: &str) -> Result<()> {
+    let _perf_fn = flash_engine::perf::span("hook.protect_before_start");
     let current = std::env::current_dir().context("read current directory")?;
     let Ok(root) = project::find_workspace(&current) else {
         return Ok(());
@@ -119,14 +126,29 @@ pub(crate) fn protect_before_start(home: &Path, source: &str) -> Result<()> {
         root.display()
     );
     enrolled::refresh(home, &root)?;
-    checkpoint(
-        &vault,
-        &root,
-        SnapshotKind::Baseline,
-        Some(source.to_string()),
-    )
+    progress_line::watch("saving the first snapshot", || {
+        checkpoint(
+            &vault,
+            &root,
+            SnapshotKind::Baseline,
+            Some(source.to_string()),
+        )
+    })
     .context("save the first snapshot")?;
     Ok(())
+}
+
+const UNWATCHED: &str = "the Flash background service is not responding, so ordinary file changes in this project are not being captured; run `flash status`";
+
+/// What to tell an agent's user when the project here is protected but the
+/// service has no fresh heartbeat: it is stopped, stuck or was never started.
+pub(crate) fn unwatched_warning(home: &Path) -> Option<&'static str> {
+    let _perf_fn = flash_engine::perf::span("hook.unwatched_warning");
+    let current = std::env::current_dir().ok()?;
+    let root = project::find_workspace(&current).ok()?;
+    let vault = project::vault_path(home, &root).ok()?;
+    (vault.is_dir() && !project::is_disabled(&vault) && !crate::service::daemon_is_fresh(home))
+        .then_some(UNWATCHED)
 }
 
 fn child_path(run_bin: &Path, bin_dir: &Path) -> Result<OsString> {

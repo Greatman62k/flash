@@ -55,7 +55,7 @@ fn setup_merges_qwen_settings_and_uninstall_removes_only_ours() {
         })
         .expect("qwen hook");
     assert_eq!(ours["name"], "flash-guard");
-    assert_eq!(ours["timeout"], 300);
+    assert_eq!(ours["timeout"], 600_000);
     assert!(groups.iter().any(|group| {
         group["hooks"].as_array().is_some_and(|hooks| {
             hooks.iter().any(|hook| {

@@ -139,7 +139,7 @@ run_case() {
 # Linux x86_64, latest release.
 run_case Linux x86_64 "" "$RELEASE"
 [ "$code" -eq 0 ] || fail "Linux x86_64 install failed: $out"
-assert_contains "$out" "flash setup" "installer did not tell the user to run flash setup"
+assert_contains "$out" "/.local/bin/flash setup" "installer did not give a setup command that works without PATH"
 [ -x "$TMP/home-$case_count/.local/bin/flash" ] || fail "flash was not installed to ~/.local/bin"
 installed=$("$TMP/home-$case_count/.local/bin/flash")
 assert_contains "$installed" "flash 0.1.0 x86_64-unknown-linux-gnu" "latest Linux target was wrong"

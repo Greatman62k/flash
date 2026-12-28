@@ -144,7 +144,11 @@ pub(super) fn unwrap_wrappers(words: &[String], cwd: &Path) -> Option<Unwrapped>
                 });
             }
             "eval" => {
-                let command = words[index + 1..].join(" ");
+                let mut rest = &words[index + 1..];
+                if rest.first().is_some_and(|word| word == "--") {
+                    rest = &rest[1..];
+                }
+                let command = rest.join(" ");
                 if command.trim().is_empty() {
                     return None;
                 }
@@ -267,50 +271,62 @@ fn script_command(args: &[String]) -> Option<String> {
     shell_c_command(&args[file + 1..]).or_else(|| (!command.is_empty()).then_some(command))
 }
 
-fn shell_c_command(args: &[String]) -> Option<String> {
+/// The command string of `sh -c`. As in a real shell, `c` only says that the
+/// first word after all the options is the command, so `-c -- CMD`,
+/// `-c -e CMD` and `-co errexit CMD` all run `CMD`.
+pub(super) fn shell_c_command(args: &[String]) -> Option<String> {
     let mut index = 0;
+    let mut command_follows = false;
     while let Some(arg) = args.get(index) {
-        if arg == "--" {
+        if arg == "--" || arg == "-" {
+            index += 1;
+            break;
+        }
+        if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
             index += 1;
             continue;
         }
-        if arg.starts_with('-') && arg.len() > 1 {
-            let short = &arg[1..];
-            if !short.starts_with('-') && short.contains('c') {
-                return args.get(index + 1).cloned();
-            }
-            if matches!(
-                arg.as_str(),
-                "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
-            ) {
-                index += 2;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        break;
+        let Some(cluster) = arg.strip_prefix(['-', '+']) else {
+            break;
+        };
+        command_follows |= arg.starts_with('-') && cluster.contains('c');
+        // Each `o` or `O` takes one following word as an option name.
+        let names = cluster.chars().filter(|ch| matches!(ch, 'o' | 'O')).count();
+        index += 1 + names;
     }
-    None
+    command_follows.then(|| args.get(index).cloned()).flatten()
 }
 
 pub(super) fn resolve_dir(cwd: &Path, target: &str) -> Option<PathBuf> {
     if target == "-" {
         return None;
     }
-    let expanded = if target == "~" {
-        PathBuf::from(std::env::var_os("HOME")?)
-    } else if let Some(rest) = target.strip_prefix("~/") {
-        PathBuf::from(std::env::var_os("HOME")?).join(rest)
-    } else {
-        PathBuf::from(target)
-    };
-    let path = if expanded.is_absolute() {
-        expanded
-    } else {
-        cwd.join(expanded)
-    };
-    path.canonicalize().ok()
+    expand(cwd, target)?.canonicalize().ok()
+}
+
+/// `target` as a full path, with a leading `~`, `$HOME` or `$PWD` filled in.
+pub(in super::super) fn expand(cwd: &Path, target: &str) -> Option<PathBuf> {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    for (name, base) in [
+        ("~", home()),
+        ("$HOME", home()),
+        ("${HOME}", home()),
+        ("$PWD", Some(cwd.to_path_buf())),
+        ("${PWD}", Some(cwd.to_path_buf())),
+    ] {
+        match target.strip_prefix(name) {
+            Some("") => return base,
+            Some(rest) if rest.starts_with('/') => {
+                return Some(base?.join(rest.trim_start_matches('/')));
+            }
+            _ => {}
+        }
+    }
+    Some(cwd.join(target))
 }
 
 pub(super) fn basename(word: &str) -> &str {

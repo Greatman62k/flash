@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::tempdir;
 
-use super::cache::StatCache;
+use super::cache::{FileFingerprint, StatCache, now_ms};
 use crate::types::ObjectId;
 
 fn blob() -> ObjectId {
@@ -104,4 +104,81 @@ fn a_torn_or_edited_cache_is_rejected() {
     assert_ne!(edited, good);
     fs::write(&target, edited).expect("edit");
     assert!(StatCache::load(&target).is_err());
+}
+
+#[test]
+fn a_capture_made_without_a_flush_is_never_trusted() {
+    let path = PathBuf::from("/nonexistent/file");
+    let an_hour_ago = (i128::from(now_ms()) - 3_600_000) * 1_000_000;
+    let fingerprint = FileFingerprint::new_for_test(1, an_hour_ago, an_hour_ago, 1);
+    let blob = ObjectId::from_bytes([1; 32]);
+    let mut cache = StatCache::new();
+
+    cache.insert_verified(path.clone(), fingerprint, blob, 0);
+    assert_eq!(cache.lookup_fingerprint(&path, fingerprint), None);
+
+    cache.insert_verified(path.clone(), fingerprint, blob, now_ms());
+    assert_eq!(cache.lookup_fingerprint(&path, fingerprint), Some(blob));
+}
+
+#[test]
+fn a_back_dated_mtime_does_not_make_an_entry_trusted() {
+    let path = PathBuf::from("/nonexistent/file");
+    let now = i128::from(now_ms()) * 1_000_000;
+    let blob = ObjectId::from_bytes([1; 32]);
+    let mut cache = StatCache::new();
+
+    // Never flushed, and dated before 1970.
+    let before_epoch = FileFingerprint::new_for_test(1, -5_000_000_000, now, 1);
+    cache.insert_verified(path.clone(), before_epoch, blob, 0);
+    assert_eq!(cache.lookup_fingerprint(&path, before_epoch), None);
+
+    // Changed at the time of the flush, then given an old mtime.
+    let reset = FileFingerprint::new_for_test(1, now - 3_600_000_000_000, now, 1);
+    cache.insert_verified(path.clone(), reset, blob, now_ms());
+    assert_eq!(cache.lookup_fingerprint(&path, reset), None);
+}
+
+#[test]
+fn retain_under_drops_what_a_full_walk_would_and_looks_nowhere_else() {
+    let names = [
+        "/w/a", "/w/a-b", "/w/a.txt", "/w/a/x", "/w/a/y/z", "/w/a0", "/w/b",
+    ];
+    let meta = std::fs::metadata(".").expect("stat");
+    let mut cache = StatCache::new();
+    for name in names {
+        cache.insert(PathBuf::from(name), &meta, ObjectId::from_bytes([1; 32]));
+    }
+
+    let mut asked = Vec::new();
+    cache.retain_under(Path::new("/w/a"), |path| {
+        asked.push(path.to_path_buf());
+        path == Path::new("/w/a/x")
+    });
+
+    let under = ["/w/a", "/w/a/x", "/w/a/y/z"].map(PathBuf::from);
+    assert_eq!(asked, under);
+    for name in names {
+        let kept = !["/w/a", "/w/a/y/z"].contains(&name);
+        assert_eq!(cache.contains(Path::new(name)), kept, "{name}");
+    }
+}
+
+#[test]
+fn the_ordered_paths_follow_later_changes() {
+    let meta = std::fs::metadata(".").expect("stat");
+    let blob = ObjectId::from_bytes([1; 32]);
+    let mut cache = StatCache::new();
+    cache.insert(PathBuf::from("/w/a/old"), &meta, blob);
+    cache.retain_under(Path::new("/w/none"), |_| false);
+
+    cache.insert(PathBuf::from("/w/a/new"), &meta, blob);
+    cache.retain(|path| path != Path::new("/w/a/old"));
+
+    let mut asked = Vec::new();
+    cache.retain_under(Path::new("/w/a"), |path| {
+        asked.push(path.to_path_buf());
+        true
+    });
+    assert_eq!(asked, [PathBuf::from("/w/a/new")]);
 }

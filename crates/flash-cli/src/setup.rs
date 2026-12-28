@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use flash_engine::platform;
 
 pub(crate) mod fish;
+pub(crate) mod links;
 
 const MARKER_START: &str = "# >>> flash >>>";
 const MARKER_END: &str = "# <<< flash <<<";
@@ -123,6 +124,7 @@ pub fn shell_files_for(home: &Path) -> Vec<PathBuf> {
 
 /// Install the Git wrapper, environment file and shell hooks.
 pub fn setup_machine(paths: &SetupPaths) -> Result<()> {
+    links::check(paths, &system_bin_dir())?;
     setup_wrapper(paths)?;
     setup_env(paths)?;
     setup_shell_hooks(paths)?;
@@ -223,11 +225,24 @@ pub(crate) fn setup_run_shims(paths: &SetupPaths) -> Result<()> {
 pub(crate) fn setup_env(paths: &SetupPaths) -> Result<()> {
     let bin_dir = ensure_layout(paths)?;
     let env_path = paths.flash_home.join("env.sh");
-    write_private(&env_path, &render_env_file(&paths.flash_home, &bin_dir)?)?;
+    let user_bin = user_bin(paths);
+    let user_bin = user_bin.as_deref();
+    write_private(
+        &env_path,
+        &render_env_file(&paths.flash_home, &bin_dir, user_bin)?,
+    )?;
     write_private(
         &env_path.with_extension("fish"),
-        &fish::render_env_file(&paths.flash_home, &bin_dir)?,
+        &fish::render_env_file(&paths.flash_home, &bin_dir, user_bin)?,
     )
+}
+
+/// `~/.local/bin`, when this `flash` is installed there. `install.sh` uses that
+/// folder, and not every system puts it on PATH.
+pub(crate) fn user_bin(paths: &SetupPaths) -> Option<PathBuf> {
+    let dir = home_from_shell_files(&paths.shell_files)?.join(".local/bin");
+    let installed = paths.current_exe.parent()?;
+    (fs::canonicalize(&dir).ok()? == fs::canonicalize(installed).ok()?).then_some(dir)
 }
 
 pub(crate) fn setup_shell_hooks(paths: &SetupPaths) -> Result<()> {
@@ -320,7 +335,11 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     crate::project::write_private_atomic(path, bytes)
 }
 
-pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn render_env_file(
+    flash_home: &Path,
+    bin_dir: &Path,
+    user_bin: Option<&Path>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(b"export FLASH_HOME=");
     out.extend_from_slice(&shell_quote(flash_home)?);
@@ -333,6 +352,15 @@ pub(crate) fn render_env_file(flash_home: &Path, bin_dir: &Path) -> Result<Vec<u
     out.extend_from_slice(b"  *) export PATH=\"${_flash_bin}${PATH:+:${PATH}}\" ;;\n");
     out.extend_from_slice(b"esac\n");
     out.extend_from_slice(b"unset _flash_bin\n");
+    // Added at the end, so that it shadows nothing.
+    if let Some(user_bin) = user_bin {
+        out.extend_from_slice(b"_flash_user_bin=");
+        out.extend_from_slice(&shell_quote(user_bin)?);
+        out.extend_from_slice(b"\ncase \":${PATH:-}:\" in\n");
+        out.extend_from_slice(b"  *\":${_flash_user_bin}:\"*) ;;\n");
+        out.extend_from_slice(b"  *) export PATH=\"${PATH:+${PATH}:}${_flash_user_bin}\" ;;\n");
+        out.extend_from_slice(b"esac\nunset _flash_user_bin\n");
+    }
     Ok(out)
 }
 

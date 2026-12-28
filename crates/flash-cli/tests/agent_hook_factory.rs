@@ -52,7 +52,7 @@ fn setup_merges_factory_hooks_and_uninstall_removes_only_ours() {
                 .is_some_and(|c| c.contains("hook --agent factory"))
         })
         .expect("factory hook");
-    assert_eq!(ours["timeout"], 60);
+    assert_eq!(ours["timeout"], 600);
     assert_eq!(ours["onFailure"], "block");
     assert!(groups.iter().any(|group| {
         group["hooks"].as_array().is_some_and(|hooks| {
@@ -267,7 +267,10 @@ fn fresh_setup_writes_settings_json_and_keeps_its_other_keys() {
         "echo post"
     );
     assert_eq!(ours(&settings["hooks"]["PreToolUse"]), 1);
-    assert_eq!(settings["hooks"]["PreToolUse"][0]["matcher"], "Execute");
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["matcher"],
+        "Execute|Create|Edit|ApplyPatch"
+    );
     assert!(!home.join(".factory/hooks.json").exists());
 
     common::assert_success(&setup(&home, &flash_home, &trust_dir));

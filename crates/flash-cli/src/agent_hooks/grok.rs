@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use super::adapters::Health;
-use super::config::{read_json_object, write_json_object};
+use super::config::{TIMEOUT_SECS, read_json_object, write_json_object};
 
 const MARKER: &str = "hook --agent grok";
 const PLUGIN: &str = "flash-guard.json";
@@ -87,12 +87,12 @@ pub(super) fn install(home: &Path, command: &str) -> Result<()> {
         )
     })?;
     remove_marker_groups(groups);
+    // No matcher: edits, `monitor` and MCP tools must be seen too.
     groups.push(json!({
-        "matcher": "Bash",
         "hooks": [{
             "type": "command",
             "command": command,
-            "timeout": 30,
+            "timeout": TIMEOUT_SECS,
             "failClosed": true
         }]
     }));
@@ -133,7 +133,7 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
         Ok(root) => root,
         Err(error) => return Health::Unreadable(error.to_string()),
     };
-    let Some(hook) = root
+    let Some((group, hook)) = root
         .get("hooks")
         .and_then(Value::as_object)
         .and_then(|hooks| hooks.get("PreToolUse"))
@@ -143,6 +143,7 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
                 group["hooks"]
                     .as_array()
                     .and_then(|hooks| hooks.iter().find(|hook| command_contains(hook, MARKER)))
+                    .map(|hook| (group, hook))
             })
         })
     else {
@@ -155,6 +156,10 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
         return Health::Disabled(
             "the Flash hook is not fail-closed (missing failClosed: true)".to_string(),
         );
+    }
+    let matcher = group.get("matcher").and_then(Value::as_str);
+    if matcher.is_some_and(|matcher| !matches!(matcher, "" | "*")) {
+        return Health::Outdated("file edits, `monitor` and MCP tools are not saved first");
     }
     Health::Ok
 }

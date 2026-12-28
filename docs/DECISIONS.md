@@ -65,7 +65,11 @@
 - The verified-object record moved to `vault/verified.rs`, kept per vault with a dirty flag. Saving no longer stats every object: use already compares the stored fingerprint with the file's, so a stale entry costs a rehash and nothing else. GC forgets the objects it deletes and rewrites `VERIFIED` once. A vault at the 100,000-entry cap drops a tenth of its own entries instead of clearing every vault.
 - `ensure_unchanged` in the incremental path matches captures to scan entries by position (both are in scan order); a capture out of position is a `WorkspaceChanged`. Racy files are still rehashed there: that second hash is the check for a write that landed after capture within the timestamp tick.
 - `removal_plan` relies on `current` being in scan order, where a directory's descendants follow it directly, so a directory that became a file takes its subtree in one forward walk instead of a pass over every entry. A `debug_assert` guards the ordering. The directory-depth sorts in restore use `sort_by_cached_key`.
-- Watcher rescans: the 10-minute (or fallback) rescan is tracked by `last_full_scan`, which only a full scan moves, so incremental saves in a busy workspace no longer postpone it. The periodic rescan always runs full, even while event paths are pending; events are only hints. A failed full save stays full. A failed incremental save keeps its pending paths and retries incrementally when the cause was a changing workspace (`WorkspaceChanged`, `UnstableFile`); any other failure escalates to a full save.
+- Watcher rescan timing (2026-12-25): a write through an outside hard link made after the watches were set, or
+  through a mapping that is still open, raises no event. The periodic full scan now waits 100 times as long as the last
+  one took (30 seconds to 10 minutes). Watches are still rebuilt only every 10 minutes, because a change made during a
+  rebuild raises no event.
+- Watcher rescans: the periodic (or fallback) rescan is tracked by `last_full_scan`, which only a full scan moves, so incremental saves in a busy workspace no longer postpone it. The periodic rescan always runs full, even while event paths are pending; events are only hints. A failed full save stays full. A failed incremental save keeps its pending paths and retries incrementally when the cause was a changing workspace (`WorkspaceChanged`, `UnstableFile`); any other failure escalates to a full save.
 - Blob capture re-reads a racy source: when the source's newest timestamp is within the racy window, `put_blob_from_file_deferred` re-hashes the open file after the copy and retries (then `UnstableFile`) if the copy's hash differs. Unchanged metadata alone cannot show that a same-size in-place rewrite did not land mid-copy.
 - Restore verifies only what it will write: `collect_files` no longer hashes blobs. `restore_in_place` verifies (full hash, once per id) the blobs of files that do not already match the workspace, in `prepare_apply`, after the pre-restore checkpoint and before any removal or write, so a corrupt blob still leaves the workspace untouched. That error is returned as it is, not as `RestoreFailed`, and a pre-restore snapshot already exists. `verify_snapshot` and `restore_to_new_dir` still hash every blob. `preview_restore` hashes no blobs and reports `blobs_verified: false`.
 - Restore hashes workspace files through the stat cache (`current_entries_map`): a file whose fingerprint matches a non-racy entry keeps the cached id, everything else is hashed. Restore only reads the cache and never inserts, because a fingerprint taken at scan time could outlive the hash. `entry_matches_target` still re-stats right before any skip.
@@ -92,6 +96,7 @@
 
 
 - `serde_json` is a direct `flash-cli` dependency so `--json` output uses correct JSON escaping and stable types instead of hand-built strings.
+- `toml_edit` is a direct `flash-cli` dependency so Codex's `config.toml` can be updated and our setting removed while preserving unrelated TOML settings and formatting.
 - Agent shell coverage: `env.sh` prepends the wrapper directory when `PATH` does not already start with it (so nested shells do not stack and macOS `path_helper` reordering cannot leave real Git first), and `setup` also writes `.zprofile` for zsh login shells. `flash doctor` runs separate fresh-environment probes for `bash -c`, `bash -lc`, `bash -ic`, `sh -c`, `zsh -c` and `zsh -lc` with a 2 second timeout, reports missing shells as skipped, warns when `BASH_ENV` is not set, and treats an uncovered fresh mode as a problem (exit 1) with `flash run` or `sudo flash setup --system` as remediation.
 - `flash run -- <command>` sets `PATH` (run shims then wrapper), `BASH_ENV`, `ENV` and `FLASH_HOME` and uses `exec` on Unix so signals, TTY and exit codes are the child's. `flash setup --system` opts into a `/usr/local/bin/git` symlink to the canonical Flash binary, refuses non-Flash targets, and never runs per-user setup as root. `find_real_git` already skips a candidate whose canonical path is the current executable, so the system wrapper cannot be chosen as real Git.
 - `flash agent-instructions` prints a plain Markdown block for `AGENTS.md`/`CLAUDE.md`; it is also pasted into the README. Agent pre-command hooks are deliberately not implemented: hook formats differ, command strings need a shell parser, and absolute paths or library calls still bypass them.
@@ -235,6 +240,16 @@ Real-Git verification (review follow-up, 2026-12-20): the `git --version` probe 
 
 - Hermes config is YAML: `yaml-rust2` (0.13) validates `~/.hermes/config.yaml` before and after a textual edit, so Flash never rewrites an invalid file. The comment marker `# flash-agent-hook hermes` is used only for text removal; the YAML lookup matches the command string `hook --agent hermes`. Hermes consent is left to the user (allowlist or `hooks_auto_accept`), and doctor reports the hook as untrusted until approved.
 
+## Factory Droid file edits (2026-12-27)
+
+- The matcher is `Execute|Create|Edit|ApplyPatch`. The older `Execute`-only entry saved nothing before an edit, so
+  `flash doctor` reports it until `flash setup` is run again.
+- `ApplyPatch` sends the patch as `tool_input.input`. It is read as a patch, never as a shell command.
+- An `Edit` or `Create` of `~/.factory/settings.json` runs if the hook settings come out the same, like the other
+  agents whose edits give the exact new text.
+- Real Droid 1.33.0 fires hooks from both files and lets `hooks.json` override `settings.json`, which settles the
+  question left open below. The install location is unchanged.
+
 ## Factory Droid install location and Kiro version (2026-12-21)
 
 - Factory Droid: the docs list `~/.factory/hooks.json` as the user-level hook file, and one tool reports verifying it against Droid v0.153.1, but a Factory bug report (Factory-AI/factory#3) says hooks in `hooks.json` never fire and only the `hooks` key of `settings.json` does. Flash now installs into `~/.factory/settings.json` (`hooks.PreToolUse`) and uses `hooks.json` only when that file already has foreign `PreToolUse` hooks, since an event defined there overrides `settings.json`. A Flash entry left in `hooks.json` by the earlier version is moved on the next `flash setup`; uninstall cleans both files; `flash doctor` reports a `settings.json` hook shadowed by `hooks.json`. Which account is right has not been checked in a live Droid session.
@@ -284,3 +299,197 @@ Real-Git verification (review follow-up, 2026-12-20): the `git --version` probe 
   package on both architectures; Fish's website lists that installer for Intel and Apple silicon. This avoids the
   Intel Homebrew source build and its observed lock-directory failure. Linux continues to install Fish with apt.
   The local Linux suite passes, but these changes still need a macOS CI run.
+- Stalled service (2026-12-24): the heartbeat thread counts steps made by the main loop and each project watcher and
+  exits the process when one has not moved for 10 minutes. A step is one file, 64 KiB hashed (64 MiB copied),
+  directory or loop turn, so a large first snapshot keeps counting. Waiting for the vault lock counts as no progress:
+  if the holder is the service's own collector, a restart frees it. Exiting, rather than replacing the stuck thread,
+  is the only way out without unsafe code. Claude Code gets the hook warning as `systemMessage`, because its
+  documentation says it never passes on the stderr of a hook that exits 0.
+- Verified-object cap (2026-12-24): raised from 100,000 to 1,000,000 entries per vault. Above 100,000 files, every
+  checkpoint re-read and re-hashed the objects that did not fit. Each use still compares the object's fingerprint with
+  the recorded one, so the check is unchanged. The cost is memory and a larger `VERIFIED` file, both only for objects
+  in use (16 MB on disk at 200,000 files).
+- Mapped writes (2026-12-24): a store to an already dirty mapped page moves no timestamp, so a checkpoint could
+  report success with older bytes. A full checkpoint calls `syncfs` before its scan, and the stat cache records that
+  time, not the hash time. It does so only on filesystem types where a test showed the next store moving the
+  timestamps again (ext4, which shares its type number with ext2 and ext3, XFS and Btrfs), and only for files on the
+  flushed device. An allowlist, because excluding tmpfs alone still gave stale snapshots on ramfs, on a volatile
+  overlay and on mounts inside the project. Everything else is rehashed, including macOS until someone tests it: a
+  slower checkpoint is better than a wrong one. The lookup also compares `ctime` with the flush time, because `mtime`
+  can be set backwards. Entries written without a flush (incremental watcher saves too) are never trusted. The header
+  is `flash-cache 5`, so every file is hashed once after the upgrade. The incremental-rescan idea stays rejected: a
+  write through a hard link outside the project raises no event, even after the file is closed.
+- Stat cache key (2026-12-24): the map is keyed by the path's bytes (`OsString`), not `PathBuf`, which hashes and
+  compares one component at a time. The file format is unchanged. A differently spelled path to the same file is now a
+  miss, which only costs a rehash.
+- First snapshot in two steps (2026-12-26): `flash on` saves source, `.env`, Git's files and tracked files, marks the
+  vault `BACKFILL` and returns; the service copies the rest in chunks, releasing the vault lock between them, and ends
+  with an ordinary full checkpoint. Without a service that advertises `backfill=1`, everything is saved at once, as
+  before. The partial snapshot is told apart by its label, so the object format is unchanged.
+- Folder records (2026-12-26) are synced and renamed as one batch, before the snapshot that refers to them.
+- Hook failures, warnings and patches (2026-12-26): (1) **Claude Code's entry sets `onFailure: "block"`** and every
+  hook gets 600 s, so a slow first snapshot stops the command instead of running it unsaved. Qwen's and Gemini's are
+  written in milliseconds (Qwen reads 1000 or more that way, old and new). Hermes clamps at 300. **Codex's entry is
+  unchanged**: Codex skips a changed hook until the user trusts it again, which is worse than 300 s against 600.
+  `flash doctor` reports an older Claude Code, Gemini or Qwen entry as out of date. (2) **Claude Code and Codex get
+  warnings as `additionalContext`** as well as `systemMessage`; this replaces the 2026-12-24 `systemMessage`-only
+  choice. "Protection is OFF" is sent only when a guarded Git command goes ahead. (3) **`apply_patch` is not parsed as
+  a shell command.** Only the files it names are checked, with `..` and symlinks resolved, against Flash's saved
+  state. It still protects a project on first use. No checkpoint is taken before the edit itself.
+- Saving before shell commands that are not Git (2026-12-26): (1) **The hook saves unless a line is clearly
+  read-only.** An unknown program costs one save; a destructive list would miss `$X`, scripts and interpreters. About
+  0.3 s warm on a 43,500-file project (Linux, release build). (2) **A failed save blocks**, as for Git. (3) The
+  snapshot is a Guard snapshot labelled `agent: <command>`, so `flash undo` can reverse it. The label does not start
+  with `guard: `, so it never hides a Git command that bypassed the wrapper. (4) `flash undo` steps over `agent:`
+  snapshots with an empty preview.
+- Unfinished copy and disabled hooks (2026-12-26): (1) While the `BACKFILL` mark is there, hooks pass on the
+  `flash status` warning, unless this command just checkpointed the project: that checkpoint is full, although the
+  mark stays until the service finishes. (2) `flash doctor` reads `disableAllHooks` from managed, project-local,
+  project and user settings in that order, and `allowManagedHooksOnly` from managed settings. It checks a session
+  started in the current folder and one started at the top of the repository, so it may warn about only one of them.
+- Saving before an agent's own file edits (2026-12-26): (1) Claude Code (`Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit`), Gemini CLI (`write_file`, `replace`), Qwen Code (`write_file`, `edit`, `notebook_edit`) and Codex
+  (`apply_patch`, already matched). Other agents keep shell-only hooks until their tool names are checked. (2) The
+  project of each edited file is saved, as before a shell command; a failed save blocks the edit. (3) An edit may not
+  write Flash's saved state. (4) The Codex hook entry is unchanged, so it needs no new trust approval. (5) `flash
+  doctor` reports an earlier matcher as out of date.
+- `~/.local/bin` on PATH (2026-12-26): the environment file appends it, only when `flash` is installed there. Appending
+  means it shadows no other program.
+- Edit hooks for OpenCode and Copilot CLI (2026-12-26): tool names and arguments were recorded from the real agents. The OpenCode plugin is now a file of its own (`agent_hooks/opencode_plugin.js`) and `flash doctor` reports a plugin that differs from the one this binary writes, so that an upgrade without `flash setup` is visible; a plugin the user edited is reported too, and `setup` rewrites it. When OpenCode's shell runs in another `workdir`, the plugin puts `cd -- '<workdir>';` in front of the command it sends to Flash, which saves that project as well as the session's one; the label in `flash log` shows the prefix. Copilot's code moved to `agent_hooks/copilot.rs` to keep files under 400 lines. `uniq` with `-` and a second name, and `/usr/bin/time` with any option but `-p`, are no longer taken as read-only.
+- Crush hooks (2026-12-26): (1) No matcher; `payload::crush` lists the read-only tools and every other tool saves
+  first, so custom, MCP and later tools are covered. (2) `flash setup` reads `crush --version` and leaves out
+  `--on-error deny` below 1.1.0, where it stops Crush from starting; if no version can be read, the flag is written.
+  (3) Text typed into `terminal` is checked like a command line, then the project is saved.
+- Cross-project lines (2026-12-26): a changing line saves every project it names, not only those it runs in
+  (`guard/hook/named.rs`). Arguments of reading commands and of Git are left out unless the line passes targets along
+  (`xargs`, `$(...)`, `$VAR`). Every other path counts, without a list of destructive programs, because a missed save
+  loses work and an extra one costs time.
+- Hermes plugin (2026-12-27), replacing the shell hook and the 2026-12-21 entries about it: (1) The hook payload's
+  folder is the one Hermes started in (development branch: its install folder), so saves went to the wrong project.
+  `agent_hooks/hermes_plugin.py` asks Hermes for the session's folder and passes the call to `flash hook`; all
+  decisions stay in Rust. (2) It depends on the private `_resolve_base_dir`; if that is gone, checked tools are blocked,
+  because a save of the wrong folder is worse than a clear refusal. (3) MCP tools save before every call, since Flash
+  cannot tell which of them change files. (4) Setup adds `flash` to `plugins.enabled` itself and removes the old shell
+  hook; it does not touch `plugins.disabled` or `plugins.hook_callback_timeout`. (5) On a Hermes config from before
+  plugins became opt-in, adding the list may stop Hermes from enabling plugins the user already had. Not tested.
+- Grok tools (2026-12-27): the `Bash` matcher missed `write`, `search_replace`, `monitor` (which runs a shell command)
+  and MCP tools. The hook now has no matcher and, as for Crush, only tools known to change nothing skip the save, so
+  later tools are covered. `spawn_subagent` and `scheduler_create` skip it because what they start runs its own tool
+  calls (seen for sub-agents, not for scheduled runs).
+- Keeping the hooks (2026-12-27): v11 refused only `flash off` and the like, so an agent could disable, overwrite or
+  delete its own hook. (1) A file that holds a Flash hook is refused whole, not only an edit that removes the entry:
+  what `sed` or a patch will leave behind cannot be told from the call. Agents without a Flash hook keep their settings
+  editable. (2) `agent_hooks/guarded.rs` lists the files; `guard/hook/switch_off.rs` judges calls. (3) A
+  here-document that only feeds `cat` or `tee` is text, so documentation that names these paths can still be written.
+  (4) The old Hermes shell hook is now found by parsing each `pre_tool_call` entry, not by its layout: upgrading from
+  v10 failed because its entry did not start with `matcher`.
+- Ordinary settings edits and folder copies (2026-12-27): (1) Refusing every change to a settings file stopped
+  harmless work such as choosing a model. An edit tool's call holds the exact new text, so `guard/hook/settings.rs`
+  compares hook settings before and after and lets the edit run if they match. A shell line holds no such text and
+  is still refused. Anything uncertain (loose match, empty replacement, unknown tool, unreadable file) is refused.
+  (2) `cp -r mine/.claude ~/` merged over the settings file unnoticed. `guard/hook/copy.rs` now looks into the source
+  folder and refuses only if it holds a file that would land on a protected one. A source not there yet, or
+  `$VAR/.claude`, cannot be looked into and is refused when its name is a folder around one.
+
+## Antigravity: every tool, read-only list (2026-12-27)
+
+- The hook matches `*` instead of naming edit tools. The 0.1.24 engine calls them `write_to_file` and
+  `replace_file_content`, Google's page calls them `write_file` and `edit_file` and says matchers are compared
+  verbatim, and the engine's own notes derive matcher names from step types. A list that misses a name saves nothing
+  and says nothing; saving before every tool not known to be read-only fails the safe way, as for Grok and Crush.
+- Allow stays `{}`: Google's page says it keeps the normal permission checks. `auto_approve` would skip them.
+
+## Kiro: every tool, read-only list (2026-12-27)
+
+- The hook matches `*`, as for Grok, Crush and Antigravity, so an unknown or renamed tool is saved for.
+- `timeout` is written on the hook entry, where Kiro's schema has it. `flash doctor` asks for `flash setup` when the
+  matcher or the limit is missing.
+
+## Kiro: report unhooked V2 runs instead of changing the default agent (2026-12-27)
+
+- V2 is still what headless runs use on Kiro CLI 3, so `flash doctor` reports a default or project agent with no hook
+  unless `chat.agentEngine` is saved as `v3`. A problem, not a warning: a command in such a run gets no hook at all.
+- `flash setup` does not write a `kiro_default.json`, set `chat.defaultAgent` or edit project agents. The first would
+  replace Kiro's own agent, the second changes which agent you get, and project agents are usually committed.
+
+## Amp: every tool, read-only list (2026-12-27)
+
+- The plugin asks Flash about every tool call. The read-only list is in `agent_hooks/amp_payload.rs`, as for Grok and
+  Crush, so an MCP tool, a plugin tool or a new built-in one is saved for, whatever its name.
+- `async_shell_command` is in the CLI's tool list but not known to its shell helper, so the plugin reads its command
+  itself. Its argument names are assumed to be `command` or `cmd`; without either, the project is saved.
+
+## VS Code Local harness: every tool, nested refusal (2026-12-27)
+
+- One hook file serves Copilot CLI and VS Code. A payload with `toolName` is the CLI's and is answered as before.
+  Anything else, unreadable input included, also gets `hookSpecificOutput`, the only form VS Code reads.
+- Local ignores matchers, so `agent_hooks/vscode_payload.rs` lists the tools that change nothing and saves before all
+  others.
+- `send_to_terminal` and `create_and_run_task` save first and then check the command, so a read-only-looking answer
+  or task still has a snapshot behind it.
+- Early refusal before the agent's limit (2026-12-27): `flash hook` answers "deny" 30 s before the limit `flash setup`
+  asks for, then exits. A call that is refused can be retried; one that runs unsaved cannot be undone. A save cut off
+  this way may start over next time, so the message points to `flash on`, which has no limit. The limit comes from the
+  agent id, not a new argument, so Codex's entry stays unchanged and trusted. `FLASH_HOOK_DEADLINE_MS` can only shorten
+  it. A leading byte order mark is removed from the payload, for Cursor.
+- Antigravity allow (2026-12-27): the answer is `{"decision":"allow"}`, not `{}`. Public reports say agy 1.5.14, 1.5.15
+  and 1.5.21 refuse a `PreToolUse` answer with no decision, so with a `*` matcher Flash stopped every call. Not `ask`:
+  since 1.5.27 it is reported to prompt for tools that normally run unasked, and to refuse them headless. Not
+  `auto_approve`: it skips the user's prompt. Not observed here.
+
+## Home-folder copies and VS Code terminal folders (2026-12-28)
+
+- Home files go to a separate store (`home-files`) of single files, not a vault rooted at the home folder: a project
+  restore compares whole trees, and on a partial one could remove everything it lacks. `flash home restore` only
+  writes, copies what it overwrites first, and leaves a file that changed meanwhile.
+- A failed copy, or under 2 GiB free, blocks the call, as a failed project save does. Before, the call ran with a
+  warning. A file left out by a size limit is a warning, not a block.
+- VS Code's shell folders are read from the running processes, not from a prompt hook in shell startup files: it needs
+  no setup, covers every shell and terminals already open. Every VS Code shell counts, since the payload does not say
+  which is the agent's. Linux uses `TERM_PROGRAM` and `HOME` from `/proc`; macOS hides system shells' environment, so
+  there the parent process names are used.
+- Shell scripts are read only to add places to save and copy, never to refuse a call.
+
+## A time limit in the OpenCode and Amp plugins (2026-12-28)
+
+- Neither agent limits a plugin, and the plugins call `flash hook` with `spawnSync`, so a frozen Flash held the call
+  for ever. The plugins now pass `timeout` (600 s, from `TIMEOUT_SECS`) and `killSignal: "SIGKILL"`; a stopped
+  process takes no other signal. `flash hook` uses its usual early refusal (570 s) for both.
+- Changed behaviour: a save longer than 570 s is now refused in these two agents, as in the others, instead of being
+  waited for.
+
+## The hook works in a second process (2026-12-28)
+
+- Several agents run the call when a hook exits with anything but their refusal code. A panic, a stack overflow, a
+  failed allocation or a kill ended `flash hook` that way. `#![forbid(unsafe_code)]` rules out catching signals and
+  `catch_unwind` catches only panics, so `flash hook` starts itself again (`FLASH_HOOK_WORKER`) and passes the answer
+  on only if the worker exits 0 or 2. Anything else becomes a refusal.
+- The worker exits when its parent is gone, so a killed hook does not leave a save running while the call runs.
+- If no worker can be started, the work is done in the first process, as before.
+- Wrapper words (`xargs`, `nice`, ...) now count toward `MAX_SHELL_DEPTH` in the read-only check. A debug build ran out
+  of stack on a long chain; the release build did not.
+
+## Copies outside home, and names the shell fills in (2026-12-28)
+
+- Outside files go to a second store, `outside-files`, saved by their path under `/`. Sharing `home-files` would have
+  changed what its saved paths mean for copies already made. An older Flash does not know the new folder: its
+  `uninstall --purge` leaves it.
+- Only what a line names is copied outside home; a folder a program runs in is reported, as for plain home folders.
+- System and shared folders, and folders holding the home folder, are never copied whole outside home: a line such as
+  `find / ...` or `cp x /tmp` would copy unrelated data up to the call limit.
+- A variable after a spelled folder is read as a pattern over that folder. Where it matches nothing, or is bare in the
+  home or a system folder, the old warning stays. A path starting with the variable is unchanged.
+- A command substitution inside a path is read the same way. The tokenizer wrote it as `_`, so `dir/$(cmd)` was taken
+  for a file named `_`: no copy and no warning. It can also make the project search reach more projects under `dir`.
+- A link matched by a pattern is now copied as a link, as a named link already was.
+
+## Kiro 2.x: Flash's own default agent, and project agents on `flash on` (2026-12-28)
+
+Replaces "report unhooked V2 runs instead of changing the default agent" (2026-12-27): reporting left the two most
+common V2 setups, a fresh install and a project with its own agents, with no hook.
+
+- `kiro_default.json` is not used: V2 stopped accepting it (kirodotdev/Kiro#11729).
+- `flash setup` writes `flash-guard` and selects it only if no default was chosen and runs can land on V2. It prints
+  what it changed, and `flash uninstall` undoes it.
+- Project agents are hooked by `flash on`, an explicit request to protect that project, after the baseline is saved.
+  The committed command does nothing where the Flash binary is absent.

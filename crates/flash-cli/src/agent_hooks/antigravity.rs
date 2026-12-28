@@ -6,52 +6,35 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
 use super::adapters::Health;
-use super::config::{read_json_object, write_json_object};
+use super::config::{TIMEOUT_SECS, read_json_object, write_json_object};
 
 const GROUP: &str = "flash-guard";
 const MARKER: &str = "hook --agent antigravity";
+/// Every tool: the parser lets the ones that change nothing through.
+const MATCHER: &str = "*";
 
 fn hooks_path(home: &Path) -> PathBuf {
     home.join(".gemini/config/hooks.json")
 }
 
-fn group_contains_marker(group: &Value) -> bool {
+/// Flash's hook and the matcher of the group it is in.
+fn marker_hook(group: &Value) -> Option<(&str, &Value)> {
     group
         .get("PreToolUse")
-        .and_then(Value::as_array)
-        .is_some_and(|groups| {
-            groups.iter().any(|matcher_group| {
-                matcher_group
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|hooks| {
-                        hooks.iter().any(|hook| {
-                            hook.get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(|command| command.contains(MARKER))
-                        })
-                    })
-            })
-        })
-}
-
-fn marker_hook(group: &Value) -> Option<&Value> {
-    group
-        .get("PreToolUse")
-        .and_then(Value::as_array)
-        .and_then(|groups| {
-            groups.iter().find_map(|matcher_group| {
-                matcher_group
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .and_then(|hooks| {
-                        hooks.iter().find(|hook| {
-                            hook.get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(|command| command.contains(MARKER))
-                        })
-                    })
-            })
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|matcher_group| {
+            let hook = matcher_group
+                .get("hooks")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|hook| {
+                    hook.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|command| command.contains(MARKER))
+                })?;
+            let matcher = matcher_group.get("matcher").and_then(Value::as_str);
+            Some((matcher.unwrap_or(""), hook))
         })
 }
 
@@ -63,7 +46,7 @@ pub(super) fn install(home: &Path, command: &str) -> Result<()> {
         Map::new()
     };
     if let Some(existing) = root.get(GROUP)
-        && !group_contains_marker(existing)
+        && marker_hook(existing).is_none()
     {
         bail!(
             "{} already has a \"{GROUP}\" hook group that was not written by Flash; rename it before installing the Flash hook",
@@ -74,11 +57,11 @@ pub(super) fn install(home: &Path, command: &str) -> Result<()> {
         GROUP.to_string(),
         json!({
             "PreToolUse": [{
-                "matcher": "run_command",
+                "matcher": MATCHER,
                 "hooks": [{
                     "type": "command",
                     "command": command,
-                    "timeout": 30
+                    "timeout": TIMEOUT_SECS
                 }]
             }]
         }),
@@ -95,7 +78,7 @@ pub(super) fn remove(home: &Path) -> Result<Option<PathBuf>> {
     let Some(group) = root.get(GROUP) else {
         return Ok(None);
     };
-    if !group_contains_marker(group) {
+    if marker_hook(group).is_none() {
         return Ok(None);
     }
     root.remove(GROUP);
@@ -118,7 +101,7 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
     if group.get("enabled").and_then(Value::as_bool) == Some(false) {
         return Health::Disabled("the flash-guard hook group has enabled = false".to_string());
     }
-    let Some(hook) = marker_hook(group) else {
+    let Some((matcher, hook)) = marker_hook(group) else {
         return Health::Missing;
     };
     if !hook
@@ -127,6 +110,12 @@ pub(super) fn health(home: &Path, exe: &str) -> Health {
         .is_some_and(|command| command.contains(exe))
     {
         return Health::Stale;
+    }
+    if !matches!(matcher, "" | "*" | ".*") {
+        return Health::Disabled(
+            "the Flash hook does not run before every tool that changes files; run `flash setup` again"
+                .to_string(),
+        );
     }
     Health::Ok
 }

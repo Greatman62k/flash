@@ -113,36 +113,77 @@ every other setting and hook. Tests use payload fixtures taken from the
 official docs plus malformed input, in a temporary `HOME`.
 
 This catches absolute `/usr/bin/git`, `bash -c`, `env`, `sudo`, chains and
-command substitutions. Hooks never cover: library calls (libgit2), agents with
+command substitutions.
+
+Any other shell command is saved first too, unless it clearly only reads
+(`guard/hook/read_only.rs`): a list of destructive commands would always miss
+some. Redirects, scripts, unknown programs and anything the parser cannot follow
+count as changes. See [LIMITS.md](LIMITS.md).
+
+Hooks never cover: library calls (libgit2), agents with
 hooks disabled, an agent that ignores a block, or agents that have no
 pre-command hook. `flash run` and `flash setup --system` remain the fallback.
+
+#### When the hook is slow or fails
+
+`flash setup` asks each agent to wait 600 s (the Hermes plugin waits 300, Codex
+keeps the 300 it already has). **Flash refuses the call itself 30 s before
+that**, at 570 or 270 s, so a slow save does not run into the agent's limit.
+OpenCode and Amp set no limit on a plugin, so Flash's plugins set their own: after
+600 s they stop `flash hook` and refuse the call, which covers a frozen process.
+
+`flash hook` does its work in a second process. If that one crashes, runs out of
+memory or is killed, the first still refuses the call, in every agent. It costs
+about 1.4 ms a call (release build, Linux).
+
+This cannot help when the agent waits less than `flash setup` asked (an older
+entry that `flash doctor` reports), or when the process the agent started is
+itself killed or crashes, or never starts. What happens then is up to the agent:
+
+| Agent | A hook that times out or crashes |
+| --- | --- |
+| Claude Code 2.1.295 or later | command blocked (`onFailure: block`) |
+| Cursor, Grok, Crush 1.1.0 or later, Factory Droid | command blocked (set in the hook entry) |
+| Hermes (Flash's plugin) | call blocked. The development branch gives up after 30 s by default (`plugins.hook_callback_timeout`) and blocks; 0.19.0 waits for the plugin |
+| Crush before 1.1.0 | **the command runs** |
+| Copilot CLI | a crash blocks; **after a timeout the command runs** |
+| VS Code (Local harness) | **after a crash the command runs** (any exit but 0 or 2) |
+| OpenCode, Amp (Flash's plugins) | a frozen or killed `flash hook` is refused. If the plugin itself or the agent fails, Flash cannot refuse |
+| Codex, Gemini, Qwen, Kiro, Antigravity, older Claude Code | **assume the command runs** |
+
+Claude Code and Codex get Flash's warnings as `additionalContext`, so the model
+sees them. Other agents get them on stderr, which some never show.
 
 #### Agent support
 
 | Agent | Hook config | Status | Official docs |
 | --- | --- | --- | --- |
-| Claude Code | `~/.claude/settings.json` (`PreToolUse`, matcher `Bash`) | config and payload tested only | <https://code.claude.com/docs/en/hooks> |
-| Codex CLI | `~/.codex/hooks.json` (`PreToolUse`); trust with `/hooks` | config and payload tested only | <https://developers.openai.com/codex/hooks/> |
-| OpenCode | `~/.config/opencode/plugins/flash-guard.js` (`tool.execute.before`) | config and payload tested only | <https://opencode.ai/docs/plugins/> |
-| Gemini CLI | `~/.gemini/settings.json` (`hooks.BeforeTool`, matcher `run_shell_command`) | config and payload tested only | <https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md> |
-| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` (`preToolUse`, matcher `bash`) | config and payload tested only | <https://docs.github.com/en/copilot/reference/hooks-reference> |
-| Cursor | `~/.cursor/hooks.json` (`beforeShellExecution`) | config and payload tested only | <https://cursor.com/docs/agent/hooks> |
-| Qwen Code | `~/.qwen/settings.json` (`hooks.PreToolUse`, matcher `^run_shell_command$`) | config and payload tested only | <https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/hooks.md> |
-| Kiro CLI v3 | `~/.kiro/hooks/flash-guard.json` (`trigger: PreToolUse`, matcher `shell`). **Kiro CLI v3 only:** CLI 2.x keeps hooks inside each agent's config (`~/.kiro/agents/*.json`), which Flash does not edit, so a 2.x install is not covered | config and payload tested only | <https://kiro.dev/docs/hooks/> |
-| Crush | `~/.config/crush/crushrc` (`hook add PreToolUse`, `--on-error deny`) | config and payload tested only | <https://crush.charm.land/integrations/hooks/reference/> |
-| Google Antigravity | `~/.gemini/config/hooks.json` (top-level `flash-guard` group, `PreToolUse`, matcher `run_command`) | config and payload tested only | <https://antigravity.google/docs/hooks> |
-| Factory Droid | `~/.factory/settings.json` (`hooks.PreToolUse`, matcher `Execute`, `onFailure: block`); `~/.factory/hooks.json` only when it already defines `PreToolUse` hooks of its own, because that event then overrides `settings.json`. The docs name `hooks.json`, but a reported bug says it is silently ignored; `settings.json` fires in both accounts. **Needs a live check** | config and payload tested only | <https://docs.factory.ai/harness/hooks> |
-| Amp | `~/.config/amp/plugins/flash-guard.ts` (`tool.call`, `shell_command`, `reject-and-continue`) | config and payload tested only | <https://ampcode.com/docs/customize/plugins> |
-| Grok | `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, matcher `Bash`, `failClosed: true`) | config and payload tested only | <https://docs.grok.com/build/features/hooks> |
-| Hermes | `~/.hermes/config.yaml` (`hooks.pre_tool_call`, matcher `terminal`, `fail_closed: true`) | config and payload tested only | <https://hermesagent.com/docs/user-guide/features/hooks> |
+| Claude Code | `~/.claude/settings.json` (`PreToolUse`, matcher `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit`) | 2.1.358 run with a scripted model, headless, see `HOOKS-TESTS.md`; no real model | <https://code.claude.com/docs/en/hooks> |
+| Codex CLI | `~/.codex/hooks.json` (`PreToolUse`); trust with `/hooks` | 0.180.0 run with a scripted model, headless, with hook trust bypassed, see `HOOKS-TESTS.md`; no real model | <https://developers.openai.com/codex/hooks/> |
+| OpenCode | `~/.config/opencode/plugins/flash-guard.js` (`tool.execute.before`: `bash`, with its `workdir`; `edit`, `write`, `apply_patch`) | run in OpenCode 1.19.6 with a scripted model | <https://opencode.ai/docs/plugins/> |
+| Gemini CLI | `~/.gemini/settings.json` (`hooks.BeforeTool`, matcher `run_shell_command\|write_file\|replace`; a command's `dir_path` is the folder saved) | 0.74.1 run with a scripted model, headless, see `HOOKS-TESTS.md`; no real model | <https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/index.md> |
+| GitHub Copilot CLI / VS Code Copilot Chat | `~/.copilot/hooks/flash.json` (`preToolUse`, matcher `bash\|create\|edit\|apply_patch`; VS Code's Local harness ignores the matcher) | CLI: run in Copilot CLI 1.0.129 with a scripted model. VS Code Local: commands, file edits, tasks and other tools not known to be read-only; run through VS Code's own hook code, not in VS Code itself | <https://docs.github.com/en/copilot/reference/hooks-reference>, <https://code.visualstudio.com/docs/agents/reference/hooks-reference> |
+| Cursor | `~/.cursor/hooks.json` (`beforeShellExecution`; `preToolUse`, matcher `Write\|StrReplace\|Delete\|Edit\|MultiEdit\|EditNotebook\|ApplyPatch`) | config and payload tested only. The docs name `Write` and `Delete` but give no input fields for them, so the other tool names and the fields come from third-party reports; an edit that names no file saves every open folder. Tab completions and MCP tools are not covered | <https://cursor.com/docs/hooks> |
+| Qwen Code | `~/.qwen/settings.json` (`hooks.PreToolUse`, matcher `^(run_shell_command\|monitor\|write_file\|edit\|notebook_edit)$`; a command's `directory` is the folder saved) | 0.32.0 run with a scripted model, headless and interactive, see `HOOKS-TESTS.md`; no real model | <https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/hooks.md> |
+| Kiro CLI | V3: `~/.kiro/hooks/flash-guard.json` (`trigger: PreToolUse`, matcher `*`). CLI 2.x: a `preToolUse` entry (matcher `*`, `timeout_ms`) in each `~/.kiro/agents/*.json` (`flash setup`) and in a project's `.kiro/agents/*.json` (`flash on`). In place of the built-in default agent, which has no file, setup selects its own `flash-guard` agent unless a default was chosen or `chat.agentEngine` is `v3`. Built-in agents you switch to and built-in sub-agents stay uncovered ([LIMITS.md](LIMITS.md)). Commands with their `cwd`, file edits, and other tools not known to be read-only | V3 tool names from Kiro's docs, argument names from third-party reports, 2.x format from Kiro's 2.x reference; not run in Kiro | <https://kiro.dev/docs/hooks/>, <https://kiro.dev/docs/cli/2x-reference/> |
+| Crush | `~/.config/crush/crushrc` (`hook add PreToolUse`, no matcher; `--on-error deny` from 1.1.0) | 1.0.0, 1.1.0 and 1.2.1 run with a scripted model, see `HOOKS-TESTS.md`; no real model | <https://crush.charm.land/integrations/hooks/reference/> |
+| Google Antigravity | `~/.gemini/config/hooks.json` (top-level `flash-guard` group, `PreToolUse`, matcher `*`): commands with their `Cwd`, file edits, typed task input, and other tools not known to be read-only | tool and argument names recorded from the `google-antigravity` 0.1.24 engine, whose SDK does not load `hooks.json`; hook not run inside Antigravity | <https://antigravity.google/docs/hooks> |
+| Factory Droid | `~/.factory/settings.json` (`hooks.PreToolUse`, matcher `Execute\|Create\|Edit\|ApplyPatch`, `onFailure: block`); `~/.factory/hooks.json` only when it already defines `PreToolUse` hooks of its own, because that event then overrides `settings.json` | real Droid 1.33.0 with a scripted model: see [HOOKS-TESTS.md](HOOKS-TESTS.md) | <https://docs.factory.ai/harness/hooks> |
+| Amp | `~/.config/amp/plugins/flash-guard.ts` (`tool.call`, `reject-and-continue`): shell commands with their `dir`, edits to the files Amp's `filesModifiedByToolCall` helper reports, and MCP, plugin and other tools not known to be read-only | handler called inside the real Amp CLI `0.0.1798358444-gba1ebc` with its own helpers, see `HOOKS-TESTS.md`; no live session, so Amp calling it was not seen. Tools on Amp's servers are not covered | <https://ampcode.com/docs/customize/plugins> |
+| Grok | `~/.grok/hooks/flash-guard.json` (`hooks.PreToolUse`, no matcher, `failClosed: true`): shell and `monitor` commands, `write`, `search_replace`, MCP and other tools not known to be read-only | 1.0.116 run with a scripted model, headless | <https://docs.grok.com/build/features/hooks> |
+| Hermes | `~/.hermes/plugins/flash/`, listed under `plugins.enabled` in `~/.hermes/config.yaml` (`terminal` with its `workdir`, `write_file`, `patch`, `execute_code`, typed `process` input, `text_to_speech` to a file, MCP tools) | 0.19.0 and development commit `9fb552fe` run with a scripted model | <https://hermesagent.com/docs/user-guide/features/hooks> |
 | Continue | none | not supported: no official pre-command hook docs; hook code in source is undocumented and reported not to fire in current releases | <https://docs.continue.dev/> |
 | Aider | none | not supported: no pre-command hook, only Git hooks | <https://aider.chat/docs/> |
 
-VS Code Copilot Chat coverage: the VS Code docs list the same user hook
-directory, `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/` when `COPILOT_HOME`
-is set), so one `flash.json` covers both the CLI and the VS Code chat. Copilot
-does not read user-level `~/.claude/settings.json`; only repository
-`.claude/settings.json` is read as a cross-tool source.
+VS Code coverage: VS Code has two harnesses that read `~/.copilot/hooks/`. Its
+**Copilot** session target shares Copilot CLI's runtime, so the CLI row applies.
+Its **Local** target (deprecated, to be removed in February 2027) sends
+`tool_name` and `tool_input`, runs the hook for every tool, and reads a refusal
+only from `hookSpecificOutput`; Flash answers it in that form. `flash setup`
+finds VS Code by Copilot Chat's storage folder. `flash doctor` reports user
+settings that stop the hook. The **Claude** and **Codex** targets use those
+agents' own hooks. Copilot does not read user-level `~/.claude/settings.json`;
+VS Code's Local harness does when `chat.useClaudeHooks` allows it.
 
 Cursor overlap: Cursor reads user `~/.claude/settings.json` hooks when
 "Include Third-Party Plugins, Skills, and Other Configs" is enabled (default),
@@ -154,20 +195,28 @@ depend on that import setting.
 
 Grok overlap: Grok also reads Claude Code hooks from `~/.claude/settings.json`
 and the desktop app's `~/.cursor/hooks.json`; the native `~/.grok/hooks/flash-guard.json`
-entry keeps coverage independent of those imports.
+entry keeps coverage independent of those imports. With Claude Code also set up,
+a Grok shell command is saved twice. `write` and `search_replace` are saved by the
+Grok entry only.
 
-Hermes consent: Hermes asks for approval of a new `(event, command)` pair on
-first use and stores it in `~/.hermes/shell-hooks-allowlist.json`; setting
-`hooks_auto_accept: true` in `~/.hermes/config.yaml` also trusts it. Flash
-writes the hook with `fail_closed: true` but does not change Hermes's consent
-setting, so `flash doctor` reports the hook as untrusted until it is approved
-or `hooks_auto_accept` is set. Flash validates the YAML with `yaml-rust2`
-before and after its text edit and refuses to rewrite invalid YAML.
+Hermes uses a plugin, not its shell hooks. A shell hook runs in the folder
+Hermes started in, and on the development branch in Hermes's own install folder,
+so it saved the wrong project. The plugin runs inside Hermes, asks it which
+folder the session's tools work in (this follows `cd`) and passes the call to
+`flash hook`. It asks an internal Hermes function; if a Hermes update moves it,
+the checked tools are blocked with a message, and removing `flash` from
+`plugins.enabled` turns the check off. `flash setup` removes the shell hook an
+earlier Flash wrote. Restart Hermes, and `hermes gateway` if it runs, after
+setup. Flash validates the YAML before and after its text edit, and does not
+write a change to anything but its own entries.
 
 Codex trust: Codex stores hook trust in its own state and requires `/hooks`
 once; Flash does not write that state. `flash doctor` reports a missing,
 stale or feature-disabled Codex hook (`[features] hooks = false` in
 `~/.codex/config.toml`) but cannot confirm Codex's per-hook trust.
+
+"run in ... with a scripted model" means the real agent, installed from npm, loaded Flash's hook and ran its own
+tools, while a local stand-in chose the calls; no real model was involved (see [HOOKS-TESTS.md](HOOKS-TESTS.md)).
 
 "config and payload tested only" means the installer, removal, doctor checks
 and recorded payload fixtures pass the test suite, but no live agent session

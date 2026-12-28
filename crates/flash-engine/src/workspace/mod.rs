@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod filter;
+mod order;
 pub mod scan;
 mod tracked;
 
@@ -12,3 +13,4 @@ pub use scan::{
     ScanPolicy, ScanReport, ScannedEntry, scan_entries_report, scan_paths_report, scan_workspace,
     scan_workspace_report,
 };
+pub use tracked::TrackedList;

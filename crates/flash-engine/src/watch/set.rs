@@ -23,6 +23,30 @@ use super::{Message, WatchConfig, events, watcher_config};
 
 const WATCH_FILES: bool = cfg!(target_os = "macos");
 
+/// Linux watches directories, which hear nothing about a write made through a
+/// link outside the project. A watch on the file itself does.
+fn wants_file_watch(path: &Path) -> bool {
+    if WATCH_FILES {
+        return is_file(path);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.nlink() > 1)
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+fn is_git_object(relative: &Path) -> bool {
+    let mut parts = relative.components().map(|part| part.as_os_str());
+    parts.any(|part| part == ".git") && parts.next().is_some_and(|part| part == "objects")
+}
+
+/// Past this many, hard-linked files are left to the periodic scan, so that one
+/// project cannot use up the user's inotify watches.
+const MAX_LINKED_FILE_WATCHES: usize = 4096;
+
 pub(super) struct WatchSet {
     watcher: RecommendedWatcher,
     workspace: PathBuf,
@@ -121,9 +145,10 @@ impl WatchSet {
             Err(_) => return Ok(()),
         };
         let mut dirs = Vec::new();
-        for file in &tracked {
-            if WATCH_FILES {
-                self.watch_file(&self.workspace.join(file))?;
+        for file in tracked.iter() {
+            let full = self.workspace.join(file);
+            if wants_file_watch(&full) {
+                self.watch_file(&full)?;
             }
             let mut parent = file.parent();
             while let Some(dir) = parent {
@@ -144,9 +169,13 @@ impl WatchSet {
     }
 
     fn refresh_path(&mut self, path: &Path) -> notify::Result<()> {
+        // The name may now hold another file than the one that was watched.
+        if self.watched_files.remove(path) {
+            let _ = self.watcher.unwatch(path);
+        }
         if is_dir(path) {
             self.watch_tree(path)?;
-        } else if WATCH_FILES && is_file(path) {
+        } else if wants_file_watch(path) {
             self.watch_file(path)?;
         } else {
             self.forget_prefix(path);
@@ -175,6 +204,7 @@ impl WatchSet {
 
     fn watch_tree(&mut self, dir: &Path) -> notify::Result<()> {
         let mut stack = vec![dir.to_path_buf()];
+        let mut files = Vec::new();
         while let Some(current) = stack.pop() {
             if !self.watch_one_dir(&current)? {
                 continue;
@@ -187,10 +217,13 @@ impl WatchSet {
             for path in entries {
                 if is_dir(&path) {
                     stack.push(path);
-                } else if WATCH_FILES && is_file(&path) {
-                    self.watch_file(&path)?;
+                } else if wants_file_watch(&path) {
+                    files.push(path);
                 }
             }
+        }
+        for file in files {
+            self.watch_file(&file)?;
         }
         Ok(())
     }
@@ -211,7 +244,7 @@ impl WatchSet {
             if is_dir(&path) {
                 present_dirs.insert(path.clone());
                 self.watch_tree(&path)?;
-            } else if WATCH_FILES && is_file(&path) {
+            } else if wants_file_watch(&path) {
                 present_files.insert(path.clone());
                 self.watch_file(&path)?;
             }
@@ -225,23 +258,20 @@ impl WatchSet {
         for path in gone_dirs {
             self.forget_prefix(&path);
         }
-        if WATCH_FILES {
-            let gone_files: Vec<PathBuf> = self
-                .watched_files
-                .iter()
-                .filter(|path| {
-                    path.parent() == Some(dir) && !present_files.contains(path.as_path())
-                })
-                .cloned()
-                .collect();
-            for path in gone_files {
-                self.watched_files.remove(&path);
-            }
+        let gone_files: Vec<PathBuf> = self
+            .watched_files
+            .iter()
+            .filter(|path| path.parent() == Some(dir) && !present_files.contains(path.as_path()))
+            .cloned()
+            .collect();
+        for path in gone_files {
+            self.watched_files.remove(&path);
         }
         Ok(())
     }
 
     fn watch_one_dir(&mut self, dir: &Path) -> notify::Result<bool> {
+        crate::progress::step();
         let relative = dir.strip_prefix(&self.workspace).unwrap_or(dir);
         if !self.should_watch_dir(relative) || !is_dir(dir) {
             return Ok(false);
@@ -255,9 +285,6 @@ impl WatchSet {
     }
 
     fn watch_file(&mut self, path: &Path) -> notify::Result<()> {
-        if !WATCH_FILES {
-            return Ok(());
-        }
         let relative = path.strip_prefix(&self.workspace).unwrap_or(path);
         if !self.should_watch_file(relative) || !is_file(path) {
             return Ok(());
@@ -265,8 +292,25 @@ impl WatchSet {
         if self.watched_files.contains(path) {
             return Ok(());
         }
-        self.watcher.watch(path, RecursiveMode::NonRecursive)?;
-        self.watched_files.insert(path.to_path_buf());
+        if WATCH_FILES {
+            self.watcher.watch(path, RecursiveMode::NonRecursive)?;
+            self.watched_files.insert(path.to_path_buf());
+            return Ok(());
+        }
+        // Here the directory watches already cover the project. A file watch
+        // adds to them, so failing to get one (none left, or the file is gone
+        // again) is not a failure to watch. A local clone hard-links every Git
+        // object, and Git never rewrites one, so those are left alone.
+        if is_git_object(relative) || self.watched_files.len() >= MAX_LINKED_FILE_WATCHES {
+            return Ok(());
+        }
+        if self
+            .watcher
+            .watch(path, RecursiveMode::NonRecursive)
+            .is_ok()
+        {
+            self.watched_files.insert(path.to_path_buf());
+        }
         Ok(())
     }
 
@@ -387,6 +431,92 @@ mod tests {
         .expect("start watch set")
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hard_linked_file_is_watched_on_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let single = temp.path().join("single.txt");
+        let linked = temp.path().join("linked.txt");
+        std::fs::write(&single, "a").unwrap();
+        std::fs::write(&linked, "a").unwrap();
+        std::fs::hard_link(&linked, outside.path().join("alias")).unwrap();
+
+        let set = start(temp.path(), WatchConfig::default());
+
+        assert!(set.is_watching_file(&linked));
+        assert!(!set.is_watching_file(&single));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_objects_are_the_only_linked_files_left_unwatched() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let objects = temp.path().join(".git/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("object");
+        std::fs::write(&object, "a").unwrap();
+        std::fs::hard_link(&object, outside.path().join("alias")).unwrap();
+        let config = temp.path().join(".git/config");
+        std::fs::write(&config, "a").unwrap();
+        std::fs::hard_link(&config, outside.path().join("config")).unwrap();
+
+        let set = start(temp.path(), WatchConfig::default());
+
+        assert!(!set.is_watching_file(&object));
+        assert!(set.is_watching_file(&config));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_replaced_under_the_same_name_is_watched_again() {
+        use std::io::Write as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::hard_link(&file, outside.path().join("old")).unwrap();
+        let (sender, events) = mpsc::sync_channel(64);
+        let mut set = WatchSet::start(
+            temp.path(),
+            sender,
+            Arc::default(),
+            Arc::default(),
+            Arc::new(Mutex::new(WatchConfig::default())),
+        )
+        .unwrap();
+        // Handle events as the loop does, until none arrive for a while.
+        let drain = |set: &mut WatchSet| {
+            let mut seen = Vec::new();
+            while let Ok(message) = events.recv_timeout(Duration::from_millis(500)) {
+                if let Message::Event(Ok(event)) = message {
+                    set.on_event(&event).unwrap();
+                    seen.extend(event.paths);
+                }
+            }
+            seen
+        };
+
+        let new = outside.path().join("new");
+        let alias = outside.path().join("alias");
+        std::fs::write(&new, "new").unwrap();
+        std::fs::hard_link(&new, &alias).unwrap();
+        std::fs::rename(&new, &file).unwrap();
+        drain(&mut set);
+        let mut handle = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&alias)
+            .unwrap();
+        handle.write_all(b"more").unwrap();
+        drop(handle);
+
+        assert!(drain(&mut set).contains(&file));
+    }
+
     #[test]
     fn default_skipped_directories_are_not_watched() {
         let temp = tempdir().expect("temp dir");
@@ -415,7 +545,7 @@ mod tests {
         fs::create_dir_all(workspace.join("target")).expect("create target");
         fs::write(workspace.join("target/keep.txt"), b"keep").expect("write keep");
         let config = WatchConfig {
-            tracked_files: vec![PathBuf::from("target/keep.txt")],
+            tracked_files: vec![PathBuf::from("target/keep.txt")].into(),
             ..WatchConfig::default()
         };
         let set = start(&workspace, config);
@@ -453,7 +583,7 @@ mod tests {
         assert!(!set.is_watching(&workspace.join("target")));
 
         *set.filter_config.lock().expect("config") = WatchConfig {
-            tracked_files: vec![PathBuf::from("target/keep.txt")],
+            tracked_files: vec![PathBuf::from("target/keep.txt")].into(),
             ..WatchConfig::default()
         };
         set.refresh_tracked().expect("refresh tracked");

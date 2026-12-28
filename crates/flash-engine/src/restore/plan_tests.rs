@@ -100,7 +100,14 @@ fn a_directory_that_became_a_file_takes_its_whole_subtree_and_only_that() {
         ("a.txt", File),
         ("z.txt", File),
     ]);
-    let plan = removal_plan(&current, &target, &PathFilter::default(), false, false);
+    let plan = removal_plan(
+        &current,
+        &target,
+        &PathFilter::default(),
+        false,
+        false,
+        false,
+    );
     assert_eq!(paths(&plan), ["a", "a/b", "a/b/c.txt", "a/d.txt"]);
 }
 
@@ -109,7 +116,14 @@ fn a_file_that_became_a_directory_is_replaced() {
     use EntryKind::{Directory, File};
     let current = scan(&[("a", File), ("b", File)]);
     let target = kinds(&[("a", Directory), ("a/inner.txt", File), ("b", File)]);
-    let plan = removal_plan(&current, &target, &PathFilter::default(), false, false);
+    let plan = removal_plan(
+        &current,
+        &target,
+        &PathFilter::default(),
+        false,
+        false,
+        false,
+    );
     assert_eq!(paths(&plan), ["a"]);
 }
 
@@ -124,7 +138,14 @@ fn nested_conflicts_are_all_planned() {
         ("a/b/g", File),
     ]);
     let target = kinds(&[("a", File), ("a/b", File), ("a/b/c", File)]);
-    let plan = removal_plan(&current, &target, &PathFilter::default(), false, false);
+    let plan = removal_plan(
+        &current,
+        &target,
+        &PathFilter::default(),
+        false,
+        false,
+        false,
+    );
     assert_eq!(paths(&plan), ["a", "a/b", "a/b/c", "a/b/c/f", "a/b/g"]);
 }
 
@@ -134,9 +155,11 @@ fn extras_are_removed_only_when_exact() {
     let current = scan(&[("keep", File), ("extra", File)]);
     let target = kinds(&[("keep", File)]);
     let filter = PathFilter::default();
-    assert!(removal_plan(&current, &target, &filter, false, false).is_empty());
+    assert!(removal_plan(&current, &target, &filter, false, false, false).is_empty());
     assert_eq!(
-        paths(&removal_plan(&current, &target, &filter, true, false)),
+        paths(&removal_plan(
+            &current, &target, &filter, true, false, false
+        )),
         ["extra"]
     );
 }
@@ -173,7 +196,14 @@ fn many_conflicting_directories_match_the_reference() {
     let snapshot = kinds(&target_pairs);
 
     let started = Instant::now();
-    let plan = removal_plan(&current, &snapshot, &PathFilter::default(), true, false);
+    let plan = removal_plan(
+        &current,
+        &snapshot,
+        &PathFilter::default(),
+        true,
+        false,
+        false,
+    );
     println!(
         "removal_plan: {} entries in {:?}",
         current.len(),

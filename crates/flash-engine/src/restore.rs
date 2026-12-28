@@ -92,6 +92,7 @@ impl Drop for LockedPin {
 
 /// Verify every object needed by a snapshot without writing anything.
 pub fn verify_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.verify_snapshot_full");
     verify_snapshot_with(vault, snapshot_id, false)
 }
 
@@ -99,6 +100,7 @@ pub fn verify_snapshot(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
 /// it was last verified is not hashed again. This is the trust model the
 /// checkpoint already uses for cache hits.
 fn verify_snapshot_cached(vault: &Vault, snapshot_id: ObjectId) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.verify_snapshot_cached");
     verify_snapshot_with(vault, snapshot_id, true)
 }
 
@@ -133,6 +135,7 @@ pub fn preview_restore_filtered(
     exact: bool,
     paths: &[PathBuf],
 ) -> Result<RestorePreview> {
+    let _perf_fn = crate::perf::span("restore.preview");
     let filter = PathFilter::new(paths)?;
     let snapshot = vault.read_snapshot(snapshot_id)?;
     let mut files = Vec::new();
@@ -153,6 +156,7 @@ pub fn preview_restore_filtered(
         &filter,
         exact,
         snapshot_has_git,
+        crate::backfill::is_source_only(&snapshot),
     );
 
     let mut changes = Vec::new();
@@ -202,6 +206,7 @@ pub fn restore_to_new_dir_filtered(
     target: &Path,
     paths: &[PathBuf],
 ) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.to_new_dir");
     let _pin = vault.pin_snapshot(snapshot_id)?;
     let filter = PathFilter::new(paths)?;
     let snapshot = vault.read_snapshot(snapshot_id)?;
@@ -259,6 +264,7 @@ pub fn restore_in_place_filtered(
     exact: bool,
     paths: &[PathBuf],
 ) -> Result<RestoreReport> {
+    let _perf_fn = crate::perf::span("restore.in_place_total");
     let _pin = vault.pin_snapshot(snapshot_id)?;
     let filter = PathFilter::new(paths)?;
     let snapshot = vault.read_snapshot(snapshot_id)?;
@@ -296,6 +302,7 @@ pub fn restore_in_place_filtered(
         &files,
         exact,
         &filter,
+        crate::backfill::is_source_only(&snapshot),
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -357,7 +364,9 @@ fn prepare_apply(
     files: &[SnapshotFile],
     exact: bool,
     filter: &PathFilter,
+    source_only: bool,
 ) -> Result<PreparedApply> {
+    let _perf_fn = crate::perf::span("restore.prepare");
     let snapshot_kinds: HashMap<PathBuf, EntryKind> = files
         .iter()
         .map(|file| (file.path.clone(), file.kind))
@@ -372,6 +381,7 @@ fn prepare_apply(
         filter,
         exact,
         snapshot_has_git,
+        source_only,
     );
 
     // Files that already match are left alone, so their blobs are not read.
@@ -435,6 +445,7 @@ fn verify_against_pre_restore(
     plan: &HashSet<PathBuf>,
     pending: &[&SnapshotFile],
 ) -> Result<HashMap<PathBuf, Verified>> {
+    let _perf_fn = crate::perf::span("restore.verify_vs_pre");
     let overwritten: HashSet<&Path> = pending
         .iter()
         .filter(|file| file.kind != EntryKind::Directory)
@@ -536,6 +547,7 @@ fn remove_planned(
     later: bool,
     removed: &mut Vec<PathBuf>,
 ) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.remove");
     let selected =
         |path: &Path| prepared.plan.contains(path) && prepared.deferred.contains(path) == later;
     for entry in &prepared.entries {
@@ -571,6 +583,7 @@ fn apply_in_place(
     mut prepared: PreparedApply,
     relaxed: &mut RelaxedModes,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let _perf_fn = crate::perf::span("restore.apply");
     #[cfg(test)]
     if take_fail_apply() {
         return Err(Error::InvalidWorkspace {
@@ -648,6 +661,7 @@ fn removal_plan(
     filter: &PathFilter,
     exact: bool,
     snapshot_has_git: bool,
+    source_only: bool,
 ) -> HashSet<PathBuf> {
     debug_assert!(
         current
@@ -656,6 +670,8 @@ fn removal_plan(
         "removal_plan needs entries in scan order"
     );
     let mut plan = HashSet::new();
+    // Extra entries that stay because the snapshot never looked at them.
+    let mut spared = Vec::new();
     for (index, entry) in current.iter().enumerate() {
         let path = entry.relative_path().to_path_buf();
         match snapshot_kinds.get(&path) {
@@ -676,9 +692,22 @@ fn removal_plan(
                 plan.insert(path);
             }
             None => {
-                if filter.matches(&path) && should_remove_extra(&path, exact, snapshot_has_git) {
+                let is_directory = entry.kind() == EntryKind::Directory;
+                if source_only && crate::backfill::is_deferred(&path, is_directory) {
+                    spared.push(path);
+                } else if filter.matches(&path)
+                    && should_remove_extra(&path, exact, snapshot_has_git)
+                {
                     plan.insert(path);
                 }
+            }
+        }
+    }
+    // Nor may a folder above a spared entry go.
+    for path in spared {
+        for folder in path.ancestors().skip(1) {
+            if !snapshot_kinds.contains_key(folder) {
+                plan.remove(folder);
             }
         }
     }
@@ -863,6 +892,7 @@ fn pin_locked(vault: &Vault, id: ObjectId) -> Result<LockedPin> {
 }
 
 fn wait_for_git_locks(workspace: &Path) -> Result<()> {
+    let _perf_fn = crate::perf::span("restore.git_lock_wait");
     let git_dir = workspace.join(".git");
     let metadata = match std_fs::symlink_metadata(&git_dir) {
         Ok(metadata) => metadata,

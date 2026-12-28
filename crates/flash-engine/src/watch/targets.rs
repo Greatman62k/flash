@@ -91,20 +91,21 @@ pub(super) fn forget_vanished_files(
     workspace: &Path,
     targets: &Targets,
     scan: &ScanReport,
+    policy: &ScanPolicy,
 ) {
-    let roots: HashSet<PathBuf> = targets
-        .deep
-        .iter()
-        .map(|target| workspace.join(target))
-        .collect();
     let present: HashSet<&Path> = scan
         .entries
         .iter()
         .map(ScannedEntry::absolute_path)
         .collect();
-    cache.retain(|path| {
-        present.contains(path) || !path.ancestors().any(|ancestor| roots.contains(ancestor))
-    });
+    for target in &targets.deep {
+        cache.retain_under(&workspace.join(target), |path| {
+            present.contains(path)
+                || path
+                    .strip_prefix(workspace)
+                    .is_ok_and(|relative| policy.may_omit(relative))
+        });
+    }
 }
 
 fn is_relative_normal(path: &Path) -> bool {

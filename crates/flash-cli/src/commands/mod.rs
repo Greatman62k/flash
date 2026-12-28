@@ -10,6 +10,7 @@ pub mod allow_once;
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
+pub mod home;
 pub mod hook;
 pub mod limit;
 pub mod log;
@@ -26,6 +27,7 @@ pub mod status;
 mod status_headline;
 pub mod undo;
 mod undo_pair;
+mod undo_skip;
 mod undo_snapshot;
 pub mod uninstall;
 
@@ -75,6 +77,12 @@ pub enum Command {
 
     /// Save a verified checkpoint of this project now.
     Checkpoint,
+
+    /// List or restore the files copied from your home folder, outside any project.
+    Home {
+        #[command(subcommand)]
+        action: Option<home::HomeAction>,
+    },
 
     /// List snapshots, or versions of one path, newest first.
     Log {
@@ -213,6 +221,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::On => on::run(),
         Command::Off => off::run(),
         Command::Checkpoint => checkpoint::run(),
+        Command::Home { action } => home::run(action),
         Command::Log { path, json } => log::run(path.as_deref(), json),
         Command::Restore {
             targets,

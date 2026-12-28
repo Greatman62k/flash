@@ -1,270 +1,157 @@
-//! Hermes shell hook (`~/.hermes/config.yaml`).
+//! The Flash plugin for Hermes (`~/.hermes/plugins/flash`).
 //!
-//! The config is YAML and may contain comments and user formatting, so Flash
-//! edits it as text but validates the whole file with a YAML parser before
-//! and after the edit. An invalid YAML file is never rewritten.
+//! A shell hook cannot tell which folder a Hermes tool works in: it stays in
+//! the start folder after a `cd`, and on the development branch it runs from
+//! Hermes's install folder. A plugin runs inside Hermes and can ask.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value as JsonValue;
-use yaml_rust2::{Yaml, YamlLoader};
 
 use super::adapters::Health;
-use super::config::{read_json_object, write_config_atomic};
+use super::config::write_config_atomic;
+use super::hermes_config::{self, MARKER};
 
-const MARKER: &str = "# flash-agent-hook hermes";
-const HOOK_MARKER: &str = "hook --agent hermes";
+const PLUGIN: &str = "__init__.py";
+const MANIFEST: &str = "plugin.yaml";
+const MANIFEST_BODY: &str = "name: flash\nversion: \"1\"\ndescription: Saves a Flash snapshot before a tool call that may change files.\n";
 
 fn config_path(home: &Path) -> PathBuf {
     home.join(".hermes/config.yaml")
 }
 
-fn parse_document(text: &str) -> Result<Option<Yaml>> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let docs = YamlLoader::load_from_str(text)
-        .map_err(|error| anyhow::anyhow!("not valid YAML; Flash did not change it: {error}"))?;
-    if docs.len() > 1 {
-        bail!("multiple YAML documents; Flash did not change it");
-    }
-    let doc = docs.into_iter().next();
-    if let Some(doc) = &doc
-        && !matches!(doc, Yaml::Hash(_) | Yaml::Null)
-    {
-        bail!("config.yaml must be a mapping; Flash did not change it");
-    }
-    Ok(doc)
+fn plugin_dir(home: &Path) -> PathBuf {
+    home.join(".hermes/plugins/flash")
 }
 
-fn get<'a>(yaml: &'a Yaml, key: &str) -> Option<&'a Yaml> {
-    yaml.as_hash()?.get(&Yaml::String(key.to_string()))
-}
-
-fn indent_of(line: &str) -> usize {
-    line.len() - line.trim_start_matches(' ').len()
-}
-
-fn remove_block(text: &str) -> (String, bool) {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut kept = Vec::new();
-    let mut removed = false;
-    let mut index = 0;
-    while index < lines.len() {
-        if lines[index].trim() == MARKER {
-            let indent = indent_of(lines[index]);
-            removed = true;
-            index += 1;
-            if index < lines.len()
-                && indent_of(lines[index]) == indent
-                && lines[index].trim_start().starts_with("- matcher:")
-            {
-                index += 1;
-                while index < lines.len() && indent_of(lines[index]) > indent {
-                    index += 1;
-                }
-            }
-            continue;
-        }
-        kept.push(lines[index]);
-        index += 1;
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    (out, removed)
 }
 
-fn block_lines(indent: usize, command: &str) -> Vec<String> {
-    let pad = " ".repeat(indent);
-    let cont = " ".repeat(indent + 2);
-    let quoted = serde_json::to_string(command).expect("quote hook command");
-    vec![
-        format!("{pad}{MARKER}"),
-        format!("{pad}- matcher: \"terminal\""),
-        format!("{cont}command: {quoted}"),
-        format!("{cont}timeout: 30"),
-        format!("{cont}fail_closed: true"),
-    ]
+fn script(exe: &str) -> Result<String> {
+    let literal = serde_json::to_string(exe).context("quote Flash binary path")?;
+    let body = include_str!("hermes_plugin.py").replace("__FLASH__", &literal);
+    Ok(format!("{MARKER}\n{body}"))
 }
 
-fn insert_block(text: &str, command: &str) -> Result<String> {
-    let mut lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
-    let hooks_line = lines
-        .iter()
-        .position(|line| indent_of(line) == 0 && line.trim_start().starts_with("hooks:"));
-    let Some(hooks_index) = hooks_line else {
-        lines.push("hooks:".to_string());
-        lines.push("  pre_tool_call:".to_string());
-        lines.extend(block_lines(4, command));
-        let mut out = lines.join("\n");
-        out.push('\n');
-        parse_document(&out)?;
-        return Ok(out);
-    };
-    let hooks_end = lines
-        .iter()
-        .enumerate()
-        .skip(hooks_index + 1)
-        .find(|(_, line)| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && !trimmed.starts_with('#') && indent_of(line) == 0
-        })
-        .map(|(index, _)| index)
-        .unwrap_or(lines.len());
-    let pre_index = (hooks_index + 1..hooks_end).find(|&index| {
-        let trimmed = lines[index].trim_start();
-        indent_of(&lines[index]) > 0 && trimmed.starts_with("pre_tool_call:")
-    });
-    match pre_index {
-        None => {
-            let mut new_block = vec!["  pre_tool_call:".to_string()];
-            new_block.extend(block_lines(4, command));
-            lines.splice(hooks_end..hooks_end, new_block);
-        }
-        Some(pre_index) => {
-            let pre_indent = indent_of(&lines[pre_index]);
-            let pre_end = lines
-                .iter()
-                .enumerate()
-                .skip(pre_index + 1)
-                .take_while(|(index, _)| *index < hooks_end)
-                .find(|(_, line)| {
-                    let trimmed = line.trim();
-                    !trimmed.is_empty()
-                        && !trimmed.starts_with('#')
-                        && indent_of(line) <= pre_indent
-                })
-                .map(|(index, _)| index)
-                .unwrap_or(hooks_end);
-            let block = block_lines(pre_indent + 2, command);
-            lines.splice(pre_end..pre_end, block);
+/// Whether the plugin folder holds something Flash did not write.
+fn foreign(home: &Path) -> Result<bool> {
+    for name in [PLUGIN, MANIFEST] {
+        if read(&plugin_dir(home).join(name))?.is_some_and(|text| !text.starts_with(MARKER)) {
+            return Ok(true);
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    parse_document(&out)?;
-    Ok(out)
+    Ok(false)
 }
 
-pub(super) fn install(home: &Path, command: &str) -> Result<()> {
-    let path = config_path(home);
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
-    parse_document(&existing)?;
-    let (text, _) = remove_block(&existing);
-    let text = insert_block(&text, command)?;
-    write_config_atomic(&path, text.as_bytes())
-}
-
-pub(super) fn remove(home: &Path) -> Result<Option<PathBuf>> {
-    let path = config_path(home);
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
-    parse_document(&existing)?;
-    let (text, removed) = remove_block(&existing);
-    if !removed {
-        return Ok(None);
-    }
-    parse_document(&text)?;
-    write_config_atomic(&path, text.as_bytes())?;
-    Ok(Some(path))
-}
-
-fn hook_entry(doc: &Yaml) -> Option<(&str, bool)> {
-    let hooks = get(doc, "hooks")?;
-    let entries = get(hooks, "pre_tool_call")?.as_vec()?;
-    for entry in entries {
-        let command = get(entry, "command")?.as_str()?;
-        if command.contains(HOOK_MARKER) {
-            let fail_closed = get(entry, "fail_closed")
-                .or_else(|| get(entry, "failClosed"))
-                .and_then(Yaml::as_bool)
-                .unwrap_or(false);
-            return Some((command, fail_closed));
-        }
-    }
-    None
-}
-
-fn approved(home: &Path, command: &str, doc: &Yaml) -> bool {
-    if get(doc, "hooks_auto_accept").and_then(Yaml::as_bool) == Some(true) {
-        return true;
-    }
-    let allowlist = home.join(".hermes/shell-hooks-allowlist.json");
-    let Ok(root) = read_json_object(&allowlist) else {
-        return false;
-    };
-    root.get("approvals")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|approvals| {
-            approvals.iter().any(|entry| {
-                entry.get("event").and_then(JsonValue::as_str) == Some("pre_tool_call")
-                    && entry.get("command").and_then(JsonValue::as_str) == Some(command)
-            })
-        })
-}
-
-pub(super) fn health(home: &Path, exe: &str) -> Health {
-    let path = config_path(home);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Health::Missing,
-        Err(error) => return Health::Unreadable(error.to_string()),
-    };
-    let doc = match parse_document(&text) {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return Health::Missing,
-        Err(error) => return Health::Unreadable(error.to_string()),
-    };
-    let Some((command, fail_closed)) = hook_entry(&doc) else {
-        return Health::Missing;
-    };
-    if !command.contains(exe) {
-        return Health::Stale;
-    }
-    if !fail_closed {
-        return Health::Disabled(
-            "the Flash hook is not fail-closed (missing fail_closed: true)".to_string(),
+pub(super) fn install(home: &Path, exe: &Path) -> Result<()> {
+    let dir = plugin_dir(home);
+    if foreign(home)? {
+        bail!(
+            "{} holds a plugin Flash did not write; move it aside, then run `flash setup` again",
+            dir.display()
         );
     }
-    if !approved(home, command, &doc) {
-        return Health::Disabled(
-            "Hermes has not approved the Flash hook yet; run Hermes once and approve it, or set hooks_auto_accept: true"
-                .to_string(),
-        );
-    }
-    Health::Ok
-}
-
-pub(super) fn preflight(home: &Path) -> Result<()> {
+    let exe = exe
+        .to_str()
+        .context("Flash binary path is not valid UTF-8")?;
     let path = config_path(home);
-    if path.exists() {
-        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        parse_document(&text)?;
+    let existing = read(&path)?.unwrap_or_default();
+    // Worked out before anything is written, so a refusal changes nothing.
+    let config = hermes_config::enable(&existing)?;
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    write_config_atomic(
+        &dir.join(MANIFEST),
+        format!("{MARKER}\n{MANIFEST_BODY}").as_bytes(),
+    )?;
+    write_config_atomic(&dir.join(PLUGIN), script(exe)?.as_bytes())?;
+    if config != existing {
+        write_config_atomic(&path, config.as_bytes())?;
     }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_our_block() {
-        let text = "hooks:\n  pre_tool_call:\n    # flash-agent-hook hermes\n    - matcher: \"terminal\"\n      command: \"'/bin/flash' hook --agent hermes\"\n      timeout: 30\n      fail_closed: true\n";
-        let doc = parse_document(text).expect("parse").expect("doc");
-        let (command, fail_closed) = hook_entry(&doc).expect("entry");
-        assert!(command.contains("hook --agent hermes"));
-        assert!(fail_closed);
+pub(super) fn remove(home: &Path) -> Result<Option<PathBuf>> {
+    // Someone else's plugin of this name stays, and stays enabled.
+    if foreign(home)? {
+        return Ok(None);
     }
+    let dir = plugin_dir(home);
+    let mut changed = None;
+    let path = config_path(home);
+    if let Some(existing) = read(&path)? {
+        let config = hermes_config::disable(&existing)?;
+        if config != existing {
+            write_config_atomic(&path, config.as_bytes())?;
+            changed = Some(path);
+        }
+    }
+    let mut had_plugin = false;
+    for name in [PLUGIN, MANIFEST] {
+        let file = dir.join(name);
+        if file.exists() {
+            fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
+            had_plugin = true;
+        }
+    }
+    if had_plugin {
+        // Python's compiled copy. A folder with other files in it stays.
+        let _ = fs::remove_dir_all(dir.join("__pycache__"));
+        let _ = fs::remove_dir(&dir);
+        changed = changed.or(Some(dir));
+    }
+    Ok(changed)
+}
+
+pub(super) fn health(home: &Path, exe: &str) -> Health {
+    match check(home, exe) {
+        Ok(health) => health,
+        Err(error) => Health::Unreadable(error.to_string()),
+    }
+}
+
+fn check(home: &Path, exe: &str) -> Result<Health> {
+    let doc = hermes_config::parse(&read(&config_path(home))?.unwrap_or_default())?;
+    let shell_hook = hermes_config::has_shell_hook(&doc);
+    let Some(installed) = read(&plugin_dir(home).join(PLUGIN))? else {
+        return Ok(if shell_hook {
+            Health::Outdated("the old shell hook does not see which folder a command runs in")
+        } else {
+            Health::Missing
+        });
+    };
+    if foreign(home)? {
+        return Ok(Health::Disabled(
+            "plugins/flash holds a plugin Flash did not write".to_string(),
+        ));
+    }
+    let literal = serde_json::to_string(exe).context("quote Flash binary path")?;
+    Ok(if !installed.contains(&literal) {
+        Health::Stale
+    } else if installed != script(exe)? || !plugin_dir(home).join(MANIFEST).is_file() {
+        Health::Outdated("the plugin differs from the one this Flash installs")
+    } else if shell_hook {
+        Health::Outdated("the old shell hook is still there")
+    } else if hermes_config::listed(&doc, "disabled") {
+        Health::Disabled("`flash` is listed under plugins.disabled; remove it there".to_string())
+    } else if !hermes_config::listed(&doc, "enabled") {
+        Health::Disabled("`flash` is not listed under plugins.enabled".to_string())
+    } else {
+        Health::Ok
+    })
+}
+
+pub(super) fn preflight(home: &Path) -> Result<()> {
+    if !foreign(home)?
+        && let Some(existing) = read(&config_path(home))?
+    {
+        hermes_config::disable(&existing)?;
+    }
+    Ok(())
 }

@@ -118,6 +118,12 @@ Flash. To cover an AI agent, start it through Flash, for example `flash run -- c
 
 **You want to remove Flash.** Type `flash uninstall`. Your saved copies are kept.
 
+### If you moved the Flash binary
+
+Run `flash setup` from its new location. If links still point at the old one, setup changes nothing and lists all
+of them in one message, with the command that removes them. Run that command, then `flash setup` again. If the
+system-wide Git wrapper was left behind too, the message gives its two `sudo` commands.
+
 ### For developers
 
 The installer verifies the release checksum and installs to `~/.local/bin/flash` without requiring

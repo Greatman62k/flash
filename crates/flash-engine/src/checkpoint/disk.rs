@@ -39,7 +39,7 @@ fn floor_for(kind: SnapshotKind) -> u64 {
     }
 }
 
-pub(super) fn ensure_free_space(path: &Path, kind: SnapshotKind) -> Result<()> {
+pub(crate) fn ensure_free_space(path: &Path, kind: SnapshotKind) -> Result<()> {
     let required = floor_for(kind);
     let available = available_bytes(path).map_err(|error| Error::Io {
         action: "check free space at",

@@ -63,6 +63,9 @@ Deleting or changing a key does not remove older copies. The newest 100 snapshot
 are kept however old they are, so a quiet project can hold an old key indefinitely. If a key may have been
 exposed, rotate it.
 
+Before an agent changes files that are in no project, Flash copies them to `home-files` (your home folder) or
+`outside-files` (anywhere else) in the Flash home. These copies can include files such as `.netrc` or a shell history. See [the limits](docs/LIMITS.md).
+
 To erase one project's history, find its `vault:` path with `flash status`, run `flash off`, delete that folder,
 then run `flash on`. This removes all of that history and saves your current files again. To remove Flash and all
 its saved data, run `flash uninstall --purge`. Neither removes restored copies or your own backups.
@@ -177,7 +180,8 @@ flash undo
 
 Flash shows what will change and asks first. Type `y` and press **Enter**.
 
-`flash undo` only reverses the **last** risky Git command.
+`flash undo` only reverses the **last** command Flash saved before. For an older one, use `flash log` and
+`flash restore` (below).
 
 ### To choose exactly what comes back
 
@@ -285,6 +289,13 @@ flash restore --at "2026-12-18 14:15" src   # restore a path as it was (UTC)
 - **Agent hooks:** `flash setup` installs a pre-command hook for each agent it detects, which also catches absolute
   paths like `/usr/bin/git`. Hooks exist for Claude Code, Codex CLI, OpenCode, Gemini CLI, GitHub Copilot CLI and
   VS Code Copilot Chat, Cursor, Qwen Code, Kiro, Crush, Google Antigravity, Factory Droid, Amp, Grok and Hermes.
+  The hook also saves before any other shell command that is not clearly read-only (`rm`, `make`, a script), and
+  before file edits in every agent listed here. After upgrading Flash, run `flash setup` again so the hooks are
+  rewritten.
+  For Kiro CLI 2.x, setup may make a `flash-guard` agent your default, and `flash on` adds the hook to the project's
+  own agents (see [docs/LIMITS.md](docs/LIMITS.md)).
+  For Codex CLI, setup also turns off typing into a running shell, which no hook can see (see
+  [docs/LIMITS.md](docs/LIMITS.md)).
 - **Any other agent:** start it with `flash run -- <agent>`.
 - **Tell your agent about Flash:** `flash agent-instructions` prints a block to paste into `AGENTS.md` or `CLAUDE.md`.
 
@@ -298,7 +309,8 @@ flash restore --at "2026-12-18 14:15" src   # restore a path as it was (UTC)
 
 - **Fails closed.** A risky command only runs once its checkpoint is saved and verified.
 - **Hard to switch off by accident, not tamper-proof.** `flash off`, `flash allow-once` and `flash uninstall` ask at a
-  terminal, and agent hooks refuse them. An agent running as your user can still get around both.
+  terminal, and agent hooks refuse them, along with changes to the hook files Flash installed. An agent running as
+  your user can still get around both.
 - **Verified restores.** Saved objects are checked before anything is written, and a restore is preceded by a
   snapshot of the current state.
 - **Never deletes history to make room.** Set a size limit with `flash limit`; at the limit Flash stops saving and
@@ -336,8 +348,9 @@ worse than the table. Everything, including the misses, is in [docs/BENCH.md](do
 
 - Calling `/usr/bin/git` directly, or using a Git library, skips the Git wrapper. Agent hooks, `flash run` and
   `sudo flash setup --system` cover most cases, but not library calls or an agent that disables its hooks.
-- A plain `rm` outside `flash run` is covered by the timeline only: you get the last saved version, and a change
-  made and destroyed before it was saved is lost.
+- A plain `rm` that you type yourself, outside `flash run`, is covered by the timeline only: you get the last saved
+  version, and a change made and destroyed before it was saved is lost. So are an agent's own file edits when it has
+  no Flash hook, and Cursor's Tab completions.
 - A file written continuously, such as a dev-server log, can make a guarded command block until writes stop.
 - Without filesystem cloning (for example on ext4), the first snapshot is a full copy of your project.
 - `undo` reverses only the last guarded command; earlier ones need `flash restore`.
@@ -357,6 +370,7 @@ The full list: [docs/LIMITS.md](docs/LIMITS.md).
 | `flash undo` | Reverse the last guarded command |
 | `flash log [path]` | List snapshots or file versions |
 | `flash restore` | Recover a snapshot or selected paths |
+| `flash home` | List or restore files copied from outside any project |
 | `flash run -- <command>` | Run an agent or command with Flash active |
 | `flash doctor` | Diagnose problems |
 | `flash limit [SIZE]` | Show or set a size limit for the vault |

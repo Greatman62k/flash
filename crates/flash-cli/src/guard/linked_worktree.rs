@@ -100,6 +100,7 @@ pub(crate) fn inspect(
 }
 
 fn rev_parse_path(real_git: &Path, globals: &[OsString], options: &[&str]) -> Result<PathBuf> {
+    flash_engine::perf::add("subprocess.git", 1);
     let mut command = Command::new(real_git);
     sanitize_git_probe(&mut command);
     let output = command

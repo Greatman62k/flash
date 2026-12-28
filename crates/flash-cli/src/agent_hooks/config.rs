@@ -14,11 +14,21 @@ use crate::setup::shell_quote_path;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Seconds an agent waits for the hook. A first snapshot of a large project can
+/// take minutes, and most agents run the command anyway once they give up.
+pub(super) const TIMEOUT_SECS: u64 = 600;
+/// Codex keeps its earlier limit: see `codex_spec`.
+pub(super) const CODEX_TIMEOUT_SECS: u64 = 300;
+/// The limit in `hermes_plugin.py`.
+pub(super) const HERMES_TIMEOUT_SECS: u64 = 300;
+
 pub(super) struct NestedSpec {
     pub(super) path: PathBuf,
     pub(super) event: &'static str,
     pub(super) matcher: &'static str,
     pub(super) timeout: u64,
+    /// Ask the agent to stop the command when the hook fails or times out.
+    pub(super) block_on_failure: bool,
     pub(super) name: Option<&'static str>,
     pub(super) marker: &'static str,
     pub(super) disabled: fn(&Map<String, Value>) -> Option<String>,
@@ -33,8 +43,9 @@ pub(super) fn claude_spec(home: &Path) -> NestedSpec {
     NestedSpec {
         path: home.join(".claude/settings.json"),
         event: "PreToolUse",
-        matcher: "Bash",
-        timeout: 300,
+        matcher: "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        timeout: TIMEOUT_SECS,
+        block_on_failure: true,
         name: None,
         marker: "hook --agent claude",
         disabled: |_| None,
@@ -46,7 +57,10 @@ pub(super) fn codex_spec(home: &Path) -> NestedSpec {
         path: home.join(".codex/hooks.json"),
         event: "PreToolUse",
         matcher: ".*",
-        timeout: 300,
+        // Do not change this entry lightly: Codex skips a changed hook until
+        // the user trusts it again. It has no setting to block on failure.
+        timeout: CODEX_TIMEOUT_SECS,
+        block_on_failure: false,
         name: None,
         marker: "hook --agent codex",
         disabled: |_| None,
@@ -57,8 +71,9 @@ pub(super) fn gemini_spec(home: &Path) -> NestedSpec {
     NestedSpec {
         path: home.join(".gemini/settings.json"),
         event: "BeforeTool",
-        matcher: "run_shell_command",
-        timeout: 30_000,
+        matcher: "run_shell_command|write_file|replace",
+        timeout: TIMEOUT_SECS * 1000,
+        block_on_failure: false,
         name: Some("flash-guard"),
         marker: "hook --agent gemini",
         disabled: gemini_disabled,
@@ -69,8 +84,9 @@ pub(super) fn qwen_spec(home: &Path) -> NestedSpec {
     NestedSpec {
         path: home.join(".qwen/settings.json"),
         event: "PreToolUse",
-        matcher: "^run_shell_command$",
-        timeout: 300,
+        matcher: "^(run_shell_command|monitor|write_file|edit|notebook_edit)$",
+        timeout: TIMEOUT_SECS * 1000,
+        block_on_failure: false,
         name: Some("flash-guard"),
         marker: "hook --agent qwen",
         disabled: qwen_disabled,
@@ -104,6 +120,9 @@ pub(super) fn install_nested(spec: &NestedSpec, command: &str) -> Result<()> {
         "command": command,
         "timeout": spec.timeout
     });
+    if spec.block_on_failure {
+        hook["onFailure"] = Value::String("block".to_string());
+    }
     if let Some(name) = spec.name {
         hook["name"] = Value::String(name.to_string());
     }
@@ -149,7 +168,7 @@ pub(super) fn health_nested(spec: &NestedSpec, exe: &str) -> Health {
         Ok(root) => root,
         Err(error) => return Health::Unreadable(error.to_string()),
     };
-    let Some(hook) = find_marker_hook(&root, spec.event, spec.marker) else {
+    let Some((matcher, hook)) = find_marker_hook(&root, spec.event, spec.marker) else {
         return Health::Missing;
     };
     if !hook
@@ -162,6 +181,20 @@ pub(super) fn health_nested(spec: &NestedSpec, exe: &str) -> Health {
     if let Some(reason) = (spec.disabled)(&root) {
         return Health::Disabled(reason);
     }
+    // A matcher of everything also covers the tools.
+    if matcher != spec.matcher && !matches!(matcher, "" | "*" | ".*") {
+        return Health::Outdated("its matcher misses tools that change files");
+    }
+    if spec.block_on_failure && hook.get("onFailure").and_then(Value::as_str) != Some("block") {
+        return Health::Outdated("a failed or slow hook lets the command run");
+    }
+    if hook
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .is_none_or(|timeout| timeout < spec.timeout)
+    {
+        return Health::Outdated("its timeout is too short");
+    }
     Health::Ok
 }
 
@@ -172,26 +205,21 @@ pub(super) fn preflight_json(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Flash's hook and the matcher of the group that holds it.
 fn find_marker_hook<'a>(
     root: &'a Map<String, Value>,
     event: &str,
     marker: &str,
-) -> Option<&'a Value> {
-    root.get("hooks")
-        .and_then(Value::as_object)
-        .and_then(|hooks| hooks.get(event))
-        .and_then(Value::as_array)
-        .and_then(|groups| {
-            groups.iter().find_map(|group| {
-                group["hooks"].as_array().and_then(|hooks| {
-                    hooks.iter().find(|hook| {
-                        hook.get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|command| command.contains(marker))
-                    })
-                })
-            })
-        })
+) -> Option<(&'a str, &'a Value)> {
+    let groups = root.get("hooks")?.get(event)?.as_array()?;
+    groups.iter().find_map(|group| {
+        let hook = group["hooks"].as_array()?.iter().find(|hook| {
+            hook.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| command.contains(marker))
+        })?;
+        Some((group["matcher"].as_str().unwrap_or(""), hook))
+    })
 }
 
 fn gemini_disabled(root: &Map<String, Value>) -> Option<String> {
@@ -227,7 +255,7 @@ fn qwen_disabled(root: &Map<String, Value>) -> Option<String> {
 }
 
 fn hook_disabled(root: &Map<String, Value>, event: &str, marker: &str) -> Option<String> {
-    let hook = find_marker_hook(root, event, marker)?;
+    let (_, hook) = find_marker_hook(root, event, marker)?;
     if hook.get("enabled").and_then(Value::as_bool) == Some(false) {
         return Some("the flash-guard hook has enabled = false".to_string());
     }

@@ -9,7 +9,10 @@ use super::adapters::{Health, opencode_config_dir};
 use super::config::{self, NestedSpec};
 use super::plugins;
 use super::{Agent, OPENCODE_PLUGIN};
-use super::{antigravity, crush, factory, files, grok, hermes};
+use super::{
+    antigravity, claude_settings, codex_config, copilot, crush, factory, files, grok, hermes,
+    kiro_agents, vscode,
+};
 
 pub(super) fn detect_claude(home: &Path) -> bool {
     home.join(".claude").is_dir() || home.join(".claude/settings.json").is_file()
@@ -36,10 +39,11 @@ pub(super) fn detect_gemini(home: &Path) -> bool {
 }
 
 pub(super) fn detect_copilot(home: &Path) -> bool {
-    let dir = files::copilot_config_dir(home);
+    let dir = copilot::copilot_config_dir(home);
     dir.is_dir()
-        || dir.join("hooks").join(files::COPILOT_PLUGIN).is_file()
+        || dir.join("hooks").join(copilot::COPILOT_PLUGIN).is_file()
         || dir.join("settings.json").is_file()
+        || vscode::installed(home)
 }
 
 pub(super) fn detect_cursor(home: &Path) -> bool {
@@ -96,7 +100,8 @@ pub(super) fn install_claude(home: &Path, exe: &Path) -> Result<()> {
 }
 
 pub(super) fn install_codex(home: &Path, exe: &Path) -> Result<()> {
-    install_nested(&config::codex_spec(home), home, exe, Agent::Codex)
+    install_nested(&config::codex_spec(home), home, exe, Agent::Codex)?;
+    codex_config::disable_typing(home)
 }
 
 pub(super) fn install_gemini(home: &Path, exe: &Path) -> Result<()> {
@@ -105,7 +110,7 @@ pub(super) fn install_gemini(home: &Path, exe: &Path) -> Result<()> {
 
 pub(super) fn install_copilot(home: &Path, exe: &Path) -> Result<()> {
     let command = config::hook_command(exe, Agent::Copilot)?;
-    files::install_copilot(home, &command)
+    copilot::install_copilot(home, &command)
 }
 
 pub(super) fn install_cursor(home: &Path, exe: &Path) -> Result<()> {
@@ -119,7 +124,7 @@ pub(super) fn install_qwen(home: &Path, exe: &Path) -> Result<()> {
 
 pub(super) fn install_kiro(home: &Path, exe: &Path) -> Result<()> {
     let command = config::hook_command(exe, Agent::Kiro)?;
-    files::install_kiro(home, &command)
+    kiro_agents::install(home, &command)
 }
 
 pub(super) fn install_crush(home: &Path, exe: &Path) -> Result<()> {
@@ -147,8 +152,7 @@ pub(super) fn install_grok(home: &Path, exe: &Path) -> Result<()> {
 }
 
 pub(super) fn install_hermes(home: &Path, exe: &Path) -> Result<()> {
-    let command = config::hook_command(exe, Agent::Hermes)?;
-    hermes::install(home, &command)
+    hermes::install(home, exe)
 }
 
 pub(super) fn install_opencode(home: &Path, exe: &Path) -> Result<()> {
@@ -170,7 +174,9 @@ pub(super) fn remove_claude(home: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn remove_codex(home: &Path) -> Result<Option<PathBuf>> {
-    config::remove_nested(&config::codex_spec(home))
+    let hooks = config::remove_nested(&config::codex_spec(home))?;
+    let settings = codex_config::restore_typing(home)?;
+    Ok(hooks.or(settings))
 }
 
 pub(super) fn remove_gemini(home: &Path) -> Result<Option<PathBuf>> {
@@ -178,7 +184,7 @@ pub(super) fn remove_gemini(home: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn remove_copilot(home: &Path) -> Result<Option<PathBuf>> {
-    files::remove_copilot(home)
+    copilot::remove_copilot(home)
 }
 
 pub(super) fn remove_cursor(home: &Path) -> Result<Option<PathBuf>> {
@@ -190,7 +196,7 @@ pub(super) fn remove_qwen(home: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn remove_kiro(home: &Path) -> Result<Option<PathBuf>> {
-    files::remove_kiro(home)
+    kiro_agents::remove(home)
 }
 
 pub(super) fn remove_crush(home: &Path) -> Result<Option<PathBuf>> {
@@ -222,7 +228,12 @@ pub(super) fn remove_opencode(home: &Path) -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn health_claude(home: &Path, exe: &Path) -> Health {
-    config::health_nested(&config::claude_spec(home), &exe.to_string_lossy())
+    match config::health_nested(&config::claude_spec(home), &exe.to_string_lossy()) {
+        health @ (Health::Ok | Health::Outdated(_)) => {
+            claude_settings::blocking(home).unwrap_or(health)
+        }
+        health => health,
+    }
 }
 
 pub(super) fn health_codex(home: &Path, exe: &Path) -> Health {
@@ -230,7 +241,10 @@ pub(super) fn health_codex(home: &Path, exe: &Path) -> Health {
     match health {
         Health::Ok => match config::codex_config_disabled(home) {
             Some(reason) => Health::Disabled(reason),
-            None => Health::Ok,
+            None => match codex_config::typing_allowed(home) {
+                Some(reason) => Health::Gap(reason),
+                None => Health::Ok,
+            },
         },
         other => other,
     }
@@ -241,7 +255,7 @@ pub(super) fn health_gemini(home: &Path, exe: &Path) -> Health {
 }
 
 pub(super) fn health_copilot(home: &Path, exe: &Path) -> Health {
-    files::health_copilot(home, &exe.to_string_lossy())
+    copilot::health_copilot(home, &exe.to_string_lossy())
 }
 
 pub(super) fn health_cursor(home: &Path, exe: &Path) -> Health {
@@ -253,7 +267,7 @@ pub(super) fn health_qwen(home: &Path, exe: &Path) -> Health {
 }
 
 pub(super) fn health_kiro(home: &Path, exe: &Path) -> Health {
-    files::health_kiro(home, &exe.to_string_lossy())
+    kiro_agents::health(home, &exe.to_string_lossy())
 }
 
 pub(super) fn health_crush(home: &Path, exe: &Path) -> Health {
@@ -275,11 +289,7 @@ pub(super) fn health_amp(home: &Path, exe: &Path) -> Health {
     if !path.exists() {
         return Health::Missing;
     }
-    if plugins::amp_plugin_is_current(&path, &exe.to_string_lossy()) {
-        Health::Ok
-    } else {
-        Health::Stale
-    }
+    plugins::amp_health(&path, &exe.to_string_lossy())
 }
 
 pub(super) fn health_grok(home: &Path, exe: &Path) -> Health {
@@ -297,11 +307,7 @@ pub(super) fn health_opencode(home: &Path, exe: &Path) -> Health {
     if !path.exists() {
         return Health::Missing;
     }
-    if plugins::plugin_is_current(&path, &exe.to_string_lossy()) {
-        Health::Ok
-    } else {
-        Health::Stale
-    }
+    plugins::opencode_health(&path, &exe.to_string_lossy())
 }
 
 pub(super) fn preflight_claude(home: &Path) -> Result<()> {
@@ -317,7 +323,7 @@ pub(super) fn preflight_gemini(home: &Path) -> Result<()> {
 }
 
 pub(super) fn preflight_copilot(home: &Path) -> Result<()> {
-    files::preflight_copilot(home)
+    copilot::preflight_copilot(home)
 }
 
 pub(super) fn preflight_cursor(home: &Path) -> Result<()> {
@@ -329,7 +335,7 @@ pub(super) fn preflight_qwen(home: &Path) -> Result<()> {
 }
 
 pub(super) fn preflight_kiro(home: &Path) -> Result<()> {
-    files::preflight_kiro(home)
+    files::preflight_kiro_v3(home)
 }
 
 pub(super) fn preflight_crush(home: &Path) -> Result<()> {

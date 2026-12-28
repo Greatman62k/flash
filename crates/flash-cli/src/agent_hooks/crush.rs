@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use super::adapters::Health;
+use super::config::TIMEOUT_SECS;
 
 pub(super) const CRUSH_MARKER: &str = "# flash-agent-hook crush";
 
@@ -36,9 +37,14 @@ fn shell_quote_word(value: &str) -> String {
     out
 }
 
-fn crush_block(command: &str) -> String {
+/// Crush before 1.1.0 has no `--on-error`: it rejects the flag and then does
+/// not start, and a `||` fallback cannot catch that. So the flag is left out
+/// for those versions. No matcher: the hook sees every tool, and
+/// `payload::crush` picks out the read-only ones.
+fn crush_block(command: &str, old: bool) -> String {
+    let on_error = if old { "" } else { " --on-error deny" };
     format!(
-        "{CRUSH_MARKER}\nhook add PreToolUse --matcher '^bash$' --command {} --name flash-guard --timeout 30 --on-error deny\n",
+        "{CRUSH_MARKER}\nhook add PreToolUse --command {} --name flash-guard --timeout {TIMEOUT_SECS}{on_error}\n",
         shell_quote_word(command)
     )
 }
@@ -81,7 +87,7 @@ pub(super) fn install_crush(home: &Path, command: &str) -> Result<()> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&crush_block(command));
+    text.push_str(&crush_block(command, old_crush().is_some()));
     super::config::write_config_atomic(&path, text.as_bytes())
 }
 
@@ -117,10 +123,17 @@ pub(super) fn health_crush(home: &Path, exe: &str) -> Health {
     if !line.contains("hook add PreToolUse") || !line.contains("flash-guard") {
         return Health::Missing;
     }
-    if !line.contains(exe) {
+    // An older Flash wrote a matcher, which missed edits and sub-agents.
+    if !line.contains(exe) || line.contains("--matcher") {
         return Health::Stale;
     }
-    if !line.contains("--on-error deny") {
+    let fail_closed = line.contains("--on-error deny");
+    let old = old_crush();
+    // An old Crush does not start with the flag in its file.
+    if fail_closed && old.is_some() {
+        return Health::Stale;
+    }
+    if !fail_closed && old.is_none() {
         return Health::Disabled(
             "the Flash hook is not fail-closed (missing --on-error deny)".to_string(),
         );
@@ -131,7 +144,25 @@ pub(super) fn health_crush(home: &Path, exe: &str) -> Health {
     if later_remove {
         return Health::Disabled("a later crushrc line removes the flash-guard hook".to_string());
     }
+    if let Some(version) = old {
+        return Health::Disabled(format!(
+            "Crush {version} runs the command when a hook times out; upgrade Crush to 1.1.0 or later, then run `flash setup`"
+        ));
+    }
     Health::Ok
+}
+
+/// The installed Crush's version, if it is one without `--on-error`.
+fn old_crush() -> Option<String> {
+    let output = std::process::Command::new("crush")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.split_whitespace().last()?.trim_start_matches('v');
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    let (major, minor) = (parts.next()?.ok()?, parts.next()?.ok()?);
+    (major == 0 || (major == 1 && minor == 0)).then(|| version.to_string())
 }
 
 pub(super) fn preflight_crush(home: &Path) -> Result<()> {

@@ -3,12 +3,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use flash_engine::backfill::{checkpoint_source_locked, needs_deferral};
 use flash_engine::watch::WatcherStatus;
 use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use super::status_headline::Headline;
 use crate::output::{Tone, Ui};
-use crate::{confirm, enrolled, events, external_git, project, setup, trust};
+use crate::progress_line;
+use crate::{backfill, confirm, enrolled, events, external_git, project, setup, trust};
 
 /// Label of the Baseline snapshot saved when protection comes back on after
 /// `flash off`. `flash undo` reads it as the end of an unprotected period.
@@ -51,6 +53,12 @@ fn run_on() -> Result<Outcome> {
         return Ok(Outcome::NotReady);
     }
     let started = start_protection(&mut ui, &home, &workspace)?;
+    // After the baseline, so that the files can be restored as they were.
+    hook_project_agents(&mut ui, &workspace)?;
+    // After the headline, so that "protecting" is not read as "everything".
+    if project::vault_path(&home, &workspace).is_ok_and(|root| backfill::is_pending(&root)) {
+        let _ = ui.styled_line(Tone::Warn, format_args!("{}", backfill::COPYING_NOTE))?;
+    }
     // Linked worktrees, submodules and separate Git directories get a vault, but
     // their guarded Git commands stay blocked. Say so after whatever was said
     // above, so "protecting" is never the last word. The exit status is not
@@ -59,6 +67,37 @@ fn run_on() -> Result<Outcome> {
         let _ = ui.styled_line(Tone::Warn, format_args!("flash: {warning}"))?;
     }
     Ok(started)
+}
+
+/// Kiro's V2 engine reads hooks only from the agent in use, and a project's
+/// agents are known only once the project is.
+fn hook_project_agents(ui: &mut Ui, workspace: &Path) -> Result<()> {
+    let changed = project::home_dir().and_then(|home| {
+        let exe = std::env::current_exe().context("find the flash binary")?;
+        crate::agent_hooks::hook_project(&home, workspace, &exe)
+    });
+    match changed {
+        Ok(files) => {
+            for file in files {
+                let shown = file.strip_prefix(workspace).unwrap_or(&file);
+                let _ = ui.styled_line(
+                    Tone::Warn,
+                    format_args!(
+                        "flash: added the Kiro hook to {} (it does nothing where Flash is not installed)",
+                        shown.display()
+                    ),
+                )?;
+            }
+        }
+        // The project is protected; only these agents are not.
+        Err(error) => {
+            let _ = ui.styled_line(
+                Tone::Warn,
+                format_args!("flash: could not hook this project's Kiro agents: {error:#}"),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// If setup has not run, ask an interactive caller whether to run it now.
@@ -112,6 +151,47 @@ fn outcome_without_daemon(home: &Path, workspace: &Path) -> Outcome {
     }
 }
 
+/// Save the baseline for `flash on`. With a service to finish the job, only
+/// what the timeline saves is copied now and the rest is left to it.
+fn save_baseline(
+    ui: &mut Ui,
+    home: &Path,
+    workspace: &Path,
+    vault: &Vault,
+    vault_root: &Path,
+) -> Result<()> {
+    let deferred = project::daemon_is_fresh(home, current_ms(), DAEMON_FRESH_MS)
+        && project::daemon_backfills(home)
+        && needs_deferral(workspace);
+    // Without Git's list, tracked files in build folders cannot be told apart
+    // from output, so everything is saved now.
+    if deferred && let Ok(tracked) = project::timeline_keep_files(home, workspace) {
+        ui.long_step("Saving your source", || {
+            let _lock = vault.lock()?;
+            // First, so that a crash cannot leave the snapshot without it.
+            backfill::mark(vault_root)?;
+            Ok(progress_line::watch("saving your source", || {
+                checkpoint_source_locked(vault, workspace, tracked)
+            })?)
+        })?;
+        return Ok(());
+    }
+    ui.long_step("Saving baseline snapshot", || {
+        Ok(progress_line::watch(
+            "saving the baseline snapshot",
+            || {
+                checkpoint(
+                    vault,
+                    workspace,
+                    SnapshotKind::Baseline,
+                    Some("on".to_string()),
+                )
+            },
+        )?)
+    })?;
+    backfill::clear(vault_root)
+}
+
 fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<Outcome> {
     let _ = ui.running("Loading your project, please wait")?;
     let vault_root = project::vault_path(home, workspace)?;
@@ -122,39 +202,31 @@ fn start_protection(ui: &mut Ui, home: &Path, workspace: &Path) -> Result<Outcom
         // Do not let the daemon discover a half-enrolled vault before its
         // baseline exists; remove any stale marker first.
         project::clear_workspace(&vault_root)?;
-        ui.long_step("Saving baseline snapshot", || {
-            Ok(checkpoint(
-                &vault,
-                workspace,
-                SnapshotKind::Baseline,
-                Some("on".to_string()),
-            )?)
-        })?;
+        save_baseline(ui, home, workspace, &vault, &vault_root)?;
     } else if !project::is_disabled(&vault_root) {
         // The project may have been enrolled by its first guarded command.
         // `flash on` is the explicit request to protect the current workspace,
         // so capture everything now, including files the timeline skips.
-        ui.long_step("Saving baseline snapshot", || {
-            Ok(checkpoint(
-                &vault,
-                workspace,
-                SnapshotKind::Baseline,
-                Some("on".to_string()),
-            )?)
-        })?;
+        save_baseline(ui, home, workspace, &vault, &vault_root)?;
     }
     if project::is_disabled(&vault_root) {
         // Mark where the unprotected period ended before the marker goes, so a
         // failure here leaves protection visibly off. `undo` uses this to tell
         // a snapshot from before the gap from one after it.
         ui.long_step("Saving snapshot after protection was off", || {
-            Ok(checkpoint(
-                &vault,
-                workspace,
-                SnapshotKind::Baseline,
-                Some(AFTER_OFF_LABEL.to_string()),
+            Ok(progress_line::watch(
+                "saving the baseline snapshot",
+                || {
+                    checkpoint(
+                        &vault,
+                        workspace,
+                        SnapshotKind::Baseline,
+                        Some(AFTER_OFF_LABEL.to_string()),
+                    )
+                },
             )?)
         })?;
+        backfill::clear(&vault_root)?;
     }
     // Enroll only after the baseline exists so the daemon cannot race us with
     // a second first snapshot.

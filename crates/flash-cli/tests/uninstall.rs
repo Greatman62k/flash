@@ -382,6 +382,8 @@ fn uninstall_purge_removes_the_home_when_nothing_else_is_in_it() {
     let f = Fixture::new();
     f.setup_no_service();
     f.enroll();
+    fs::create_dir_all(f.flash_home.join("terminals")).expect("terminals dir");
+    fs::write(f.flash_home.join("terminals/session"), "/tmp\n").expect("terminal folders");
     assert_success(&f.flash_tty("y\n", &["uninstall", "--purge", "--yes"]));
     assert!(!f.flash_home.exists());
 }
@@ -774,4 +776,80 @@ fn uninstall_purge_yes_still_requires_a_terminal() {
         "{done_text}"
     );
     assert!(!f.flash_home.exists());
+}
+
+const LINKS: [&str; 3] = ["bin/git", "run-bin/rm", "run-bin/mv"];
+
+fn point_links(f: &Fixture, target: &str) {
+    for link in LINKS {
+        let link = f.flash_home.join(link);
+        fs::remove_file(&link).expect("remove link");
+        symlink(target, &link).expect("link");
+    }
+}
+
+#[test]
+fn uninstall_after_a_move_needs_no_cleanup() {
+    let f = Fixture::new();
+    f.setup_no_service();
+    point_links(&f, "/old place/flash");
+
+    assert_success(&f.flash_tty("y\n", &["uninstall"]));
+
+    for link in LINKS {
+        assert!(!f.flash_home.join(link).is_symlink(), "{link} was left");
+    }
+}
+
+#[test]
+fn uninstall_names_every_foreign_link_at_once_and_one_cleanup_is_enough() {
+    let f = Fixture::new();
+    f.setup_no_service();
+    let target = "/opt/flash-renamed";
+    point_links(&f, target);
+
+    let out = f.flash_tty("y\n", &["uninstall"]);
+
+    assert!(!out.status.success());
+    let message = stderr(&out);
+    for link in LINKS {
+        let path = f.flash_home.join(link);
+        assert!(
+            message.contains(&format!("{} -> {target}", path.display())),
+            "{link} is not listed: {message}"
+        );
+    }
+    assert!(
+        f.flash_home.join("env.sh").is_file(),
+        "something was removed"
+    );
+    let cleanup = message
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rm -- "))
+        .expect("a cleanup command");
+    let status = Command::new("/bin/sh").args(["-c", cleanup]).status();
+    assert!(status.expect("run cleanup").success(), "{cleanup}");
+    assert_success(&f.flash_tty("y\n", &["uninstall"]));
+}
+
+#[test]
+fn uninstall_keeps_files_that_are_not_links_out_of_the_removal_command() {
+    let f = Fixture::new();
+    f.setup_no_service();
+    let own = f.flash_home.join("run-bin/mv");
+    point_links(&f, "/opt/flash-renamed");
+    fs::remove_file(&own).expect("remove link");
+    fs::write(&own, "my own script\n").expect("write file");
+
+    let message = stderr(&f.flash_tty("y\n", &["uninstall"]));
+
+    let cleanup = message
+        .lines()
+        .find(|line| line.trim().starts_with("rm -- "))
+        .expect("a cleanup command");
+    assert!(!cleanup.contains("run-bin/mv"), "{message}");
+    assert!(message.contains("move it aside"), "{message}");
+    assert!(message.contains(&own.display().to_string()), "{message}");
+    assert!(own.is_file());
 }

@@ -191,6 +191,7 @@ impl CommandSet {
 
     /// Ask the running Git which commands it knows, including external helpers.
     pub fn load(real_git: &Path) -> Self {
+        flash_engine::perf::add("subprocess.git", 1);
         let mut command = Command::new(real_git);
         sanitize_git_probe(&mut command);
         let output = command.args(["--list-cmds=builtins,main,others"]).output();

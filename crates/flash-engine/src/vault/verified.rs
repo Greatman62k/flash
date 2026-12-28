@@ -21,8 +21,11 @@ use super::shared_cache::FLUSH_INTERVAL;
 use crate::error::{Error, Result};
 use crate::types::ObjectId;
 
-/// Entries kept per vault before the oldest-by-hash-order tenth is dropped.
-const MAX_VERIFIED_OBJECTS: usize = 100_000;
+/// Entries kept per vault before a tenth is dropped. An object outside the record
+/// is read and hashed again by every checkpoint, so this is above the number of
+/// files in any project meant to be protected. An entry takes about 100 bytes,
+/// and only objects in use get one.
+const MAX_VERIFIED_OBJECTS: usize = 1_000_000;
 const VERIFIED_MAGIC: &[u8] = b"flash-verified 2\0";
 const VERIFIED_CHECKSUM_LEN: usize = 32;
 const MIN_VERIFIED_ENTRY_BYTES: usize = 1 + 32 + 8 + 16 + 16 + 8;

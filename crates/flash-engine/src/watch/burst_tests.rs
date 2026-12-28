@@ -402,7 +402,7 @@ fn enqueue_filter_skips_only_ignored_paths() {
 fn tracked_files_react_even_inside_skipped_directories() {
     let fx = fixture();
     let config = WatchConfig {
-        tracked_files: vec![PathBuf::from("target/keep.txt")],
+        tracked_files: vec![PathBuf::from("target/keep.txt")].into(),
         ..fast_config()
     };
     assert!(reacts(&fx, "target/keep.txt", &config));
@@ -534,7 +534,7 @@ fn only_the_newest_tracked_file_list_is_applied() {
     state.take_control();
 
     assert_eq!(
-        state.config.tracked_files,
+        state.config.tracked_files.to_vec(),
         vec![PathBuf::from("target/keep.txt")]
     );
     assert!(state.control.tracked_files.lock().expect("lock").is_none());
@@ -567,6 +567,7 @@ fn requests_to_a_stopped_watcher_are_reported() {
         rescan_tx: tx,
         control: Arc::default(),
         join: None,
+        progress: Default::default(),
         last_error: Arc::new(Mutex::new(None)),
         watch_error: Arc::new(Mutex::new(None)),
     };

@@ -107,6 +107,7 @@ impl GitConfig {
 
     /// Load the effective configuration seen by a real Git invocation.
     pub fn load(real_git: &Path, globals: &[OsString]) -> Result<Self> {
+        flash_engine::perf::add("subprocess.git", 1);
         let mut command = Command::new(real_git);
         sanitize_git_probe(&mut command);
         let output = command
@@ -132,6 +133,7 @@ impl GitConfig {
         // Resolve the current branch with Git itself. Push remote selection has
         // branch-specific precedence and cannot safely be inferred from
         // remote.pushDefault alone.
+        flash_engine::perf::add("subprocess.git", 1);
         let mut command = Command::new(real_git);
         sanitize_git_probe(&mut command);
         let branch = command
@@ -149,6 +151,7 @@ impl GitConfig {
         // objects with its main repository. Record the common Git directory so
         // pushes to the main checkout or another linked worktree are not
         // mistaken for pushes to an unrelated remote.
+        flash_engine::perf::add("subprocess.git", 1);
         let mut command = Command::new(real_git);
         sanitize_git_probe(&mut command);
         let common_dir = command
