@@ -76,7 +76,9 @@ fn watcher_writes_a_fresh_status() {
     };
     let watcher = WatcherHandle::start(&vault, &workspace, config).expect("start watcher");
     let mut status = None;
-    for _ in 0..100 {
+    // The first capture can be slow: on Linux it flushes the filesystem first.
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(60) {
         status = WatcherStatus::read(vault.root()).expect("read status");
         if status
             .as_ref()

@@ -337,7 +337,10 @@ fn stands_for_entries(risk: &AtRisk, path: &str, name: &str, places: &[PathBuf])
         .any(|start| path.starts_with(start))
         || !path.starts_with('$') && path.split('$').next().is_some_and(|s| s.contains('/'));
     let bare = parse::wildcard(name) == "*";
-    variable && spelled && !(bare && places.iter().any(|place| risk.broad(place)))
+    // Both as spelled and as resolved: the home folder is known by where it
+    // leads, and a shared folder such as `/bin` may be a link elsewhere.
+    let broad = |place: &PathBuf| risk.broad(place) || risk.broad(&real_path(place));
+    variable && spelled && !(bare && places.iter().any(broad))
 }
 
 fn there(path: &Path, whole: bool) -> Option<(PathBuf, bool)> {

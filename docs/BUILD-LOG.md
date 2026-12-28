@@ -488,3 +488,15 @@ locally. CI for this follow-up is pending. The Ubuntu and macOS installer jobs t
 52305277639 passed. At the last inspection, both macOS full checks and the macOS-latest installer job were queued.
 Not verified: macOS full checks, a successful CI run for v40, live agent sessions, or the patch's embedded
 performance measurements.
+
+## 2026-12-28 — Combined owner CI-fixes patch
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It treats a broad folder reached through a symlink as broad when deciding whether a bare shell variable can
+name files there. It updates asynchronous watcher and setup tests to wait for first-check progress, allowing up to 60
+seconds for Linux's initial filesystem flush, and replaces a fixed sleep in the stalled-watcher test with a progress
+wait. The patch also adds coverage for a linked home-folder path. Local verification is recorded below; CI behavior
+and macOS timing are not marked verified unless observed.
+
+Local verification: `make check` and `git diff --check` passed on Linux. Not verified: macOS, a CI run containing this
+patch, live agent sessions, or filesystem-flush timing on macOS.

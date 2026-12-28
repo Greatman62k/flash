@@ -269,11 +269,15 @@ mod tests {
         );
 
         drop(lock);
-        thread::sleep(Duration::from_millis(2500));
-        assert!(
-            watcher.progress().steps() > before,
-            "a freed watcher stayed still"
-        );
+        // Its first check can be slow, so wait for the step instead of a set time.
+        let freed = Instant::now();
+        while watcher.progress().steps() <= before {
+            assert!(
+                freed.elapsed() < Duration::from_secs(60),
+                "a freed watcher stayed still"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
         watcher.stop();
     }
 }

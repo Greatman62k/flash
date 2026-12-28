@@ -100,18 +100,32 @@ fn a_variable_outside_the_home_folder_is_copied_too() {
 #[test]
 fn a_bare_variable_in_a_broad_folder_copies_no_subfolders() {
     for line in ["rm ~/$name", "rm -rf /tmp/$name"] {
-        let machine = documents();
-        let said = hook(&machine, "project", line);
-        assert!(
-            said.contains("cannot be undone") || said.contains("flash home"),
-            "{said}"
-        );
-        fs::remove_file(machine.home.join("Music/song")).expect("command");
-        let listed = home_copies::flash(&machine, &["home"]);
-        for id in listed.split_whitespace().filter(|word| word.len() == 64) {
-            let shown = home_copies::flash(&machine, &["home", "show", id]);
-            assert!(!shown.contains("song"), "{line}: {shown}");
-        }
+        copies_no_subfolders(documents(), line);
+    }
+}
+
+/// The shell may spell the home folder through a link, as with the temporary
+/// folder on macOS. It is just as broad then.
+#[test]
+fn a_home_folder_behind_a_link_is_still_broad() {
+    let mut machine = documents();
+    let link = machine.home.with_file_name("home-link");
+    std::os::unix::fs::symlink(&machine.home, &link).expect("link");
+    machine.home = link;
+    copies_no_subfolders(machine, "rm ~/$name");
+}
+
+fn copies_no_subfolders(machine: Machine, line: &str) {
+    let said = hook(&machine, "project", line);
+    assert!(
+        said.contains("cannot be undone") || said.contains("flash home"),
+        "{said}"
+    );
+    fs::remove_file(machine.home.join("Music/song")).expect("command");
+    let listed = home_copies::flash(&machine, &["home"]);
+    for id in listed.split_whitespace().filter(|word| word.len() == 64) {
+        let shown = home_copies::flash(&machine, &["home", "show", id]);
+        assert!(!shown.contains("song"), "{line}: {shown}");
     }
 }
 

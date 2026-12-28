@@ -20,6 +20,10 @@ fn fast_config() -> WatchConfig {
     }
 }
 
+/// A watcher's first check flushes the whole filesystem on Linux, which can
+/// take many seconds right after a build. Only a hung watcher should reach this.
+const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn wait_for_snapshots(vault: &Vault, minimum: usize) -> Vec<HistoryEntry> {
     let start = Instant::now();
     loop {
@@ -27,7 +31,7 @@ fn wait_for_snapshots(vault: &Vault, minimum: usize) -> Vec<HistoryEntry> {
         if entries.len() >= minimum {
             return entries;
         }
-        if start.elapsed() > Duration::from_secs(5) {
+        if start.elapsed() > FIRST_CHECK_TIMEOUT {
             panic!(
                 "timed out waiting for {minimum} snapshots; got {}",
                 entries.len()
@@ -159,7 +163,7 @@ fn wait_for_status(vault: &Vault) -> WatcherStatus {
         {
             return status;
         }
-        if start.elapsed() > Duration::from_secs(5) {
+        if start.elapsed() > FIRST_CHECK_TIMEOUT {
             panic!("timed out waiting for watcher status with skipped files");
         }
         thread::sleep(Duration::from_millis(20));

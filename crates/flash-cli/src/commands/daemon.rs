@@ -476,6 +476,11 @@ mod tests {
 
     use super::*;
 
+    /// For waits that depend on a watcher's first check. On Linux that check
+    /// flushes the whole filesystem first, which can take many seconds right
+    /// after a build. Only a hung watcher should reach this.
+    const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
     #[test]
     fn daemon_lock_prevents_a_second_instance() {
         let temp = tempdir().expect("temp dir");
@@ -652,7 +657,7 @@ mod tests {
         sync_watchers(&home, &mut state, Instant::now()).expect("sync");
         let started = Instant::now();
         while vault.read_snapshot(old_id).is_ok() {
-            if started.elapsed() > Duration::from_secs(5) {
+            if started.elapsed() > FIRST_CHECK_TIMEOUT {
                 panic!("daemon did not collect the expired snapshot");
             }
             sync_watchers(&home, &mut state, Instant::now()).expect("sync while collection is due");
@@ -690,7 +695,7 @@ mod tests {
         let started = Instant::now();
         while history(&vault).expect("history").is_empty() {
             assert!(
-                started.elapsed() <= Duration::from_secs(5),
+                started.elapsed() <= FIRST_CHECK_TIMEOUT,
                 "healthy watcher did not produce its first snapshot"
             );
             thread::sleep(Duration::from_millis(20));
@@ -746,7 +751,7 @@ mod tests {
             if !history(&healthy_vault).expect("history").is_empty() {
                 break;
             }
-            if started.elapsed() > Duration::from_secs(5) {
+            if started.elapsed() > FIRST_CHECK_TIMEOUT {
                 let status = flash_engine::watch::WatcherStatus::read(&healthy_vault_root);
                 panic!("healthy watcher did not produce a snapshot; status: {status:?}");
             }

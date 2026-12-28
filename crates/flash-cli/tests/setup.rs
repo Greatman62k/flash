@@ -743,7 +743,7 @@ fn on_reports_protecting_only_after_daemon_reconciliation() {
         .expect("spawn daemon");
     let _daemon_guard = DaemonGuard(daemon);
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !project::daemon_is_fresh(&flash_home, current_ms(), 2_000) {
         if Instant::now() >= deadline {
             panic!("daemon heartbeat did not become fresh");
@@ -754,7 +754,7 @@ fn on_reports_protecting_only_after_daemon_reconciliation() {
     let on = Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(&workspace)
         .env("FLASH_HOME", &flash_home)
-        .env("FLASH_ON_WAIT_MS", "5000")
+        .env("FLASH_ON_WAIT_MS", "60000")
         .arg("on")
         .output()
         .expect("run flash on");
@@ -770,7 +770,7 @@ fn on_reports_protecting_only_after_daemon_reconciliation() {
     let again = Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(&workspace)
         .env("FLASH_HOME", &flash_home)
-        .env("FLASH_ON_WAIT_MS", "5000")
+        .env("FLASH_ON_WAIT_MS", "60000")
         .arg("on")
         .output()
         .expect("run flash on again");
@@ -795,6 +795,16 @@ fn on_reports_scan_only_mode_instead_of_protected() {
     Vault::create(&vault_root).expect("create vault");
     project::write_workspace(&vault_root, &workspace).expect("write workspace");
     project::write_daemon_heartbeat(&flash_home).expect("write daemon heartbeat");
+    // No daemon renews it, and the first save can outlast its freshness.
+    fs::write(
+        flash_home.join("DAEMON"),
+        format!(
+            "pid={}\nupdated_ms={}\nbackfill=1\n",
+            std::process::id(),
+            u64::MAX
+        ),
+    )
+    .expect("keep daemon heartbeat fresh");
     let status = WatcherStatus {
         pid: 999_999,
         updated_ms: u64::MAX,
