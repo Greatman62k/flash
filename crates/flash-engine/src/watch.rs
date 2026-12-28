@@ -70,6 +70,7 @@ pub struct WatcherHandle {
     control: Arc<Control>,
     join: Option<JoinHandle<()>>,
     progress: Progress,
+    initial_check_complete: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     watch_error: Arc<Mutex<Option<String>>>,
 }
@@ -141,9 +142,11 @@ impl WatcherHandle {
         let thread_stop = Arc::clone(&stop);
         let progress = Progress::default();
         let thread_progress = progress.clone();
+        let initial_check_complete = Arc::new(AtomicBool::new(false));
+        let thread_initial_check_complete = Arc::clone(&initial_check_complete);
         let join = thread::spawn(move || {
             let _counting = thread_progress.install();
-            run_watcher(context, rx, thread_stop);
+            run_watcher(context, rx, thread_stop, thread_initial_check_complete);
         });
 
         Ok(Self {
@@ -152,6 +155,7 @@ impl WatcherHandle {
             control,
             join: Some(join),
             progress,
+            initial_check_complete,
             last_error,
             watch_error: watch_error_shared,
         })
@@ -202,6 +206,11 @@ impl WatcherHandle {
     /// thread is stuck, although it is still running.
     pub fn progress(&self) -> Progress {
         self.progress.clone()
+    }
+
+    /// Whether the first full reconciliation attempt has finished.
+    pub fn initial_check_complete(&self) -> bool {
+        self.initial_check_complete.load(Ordering::Acquire)
     }
 
     /// Stop the watcher and wait for its thread.
@@ -826,7 +835,12 @@ impl LoopState {
     }
 }
 
-fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicBool>) {
+fn run_watcher(
+    context: WatcherContext,
+    rx: Receiver<Message>,
+    stop: Arc<AtomicBool>,
+    initial_check_complete: Arc<AtomicBool>,
+) {
     let mut state = LoopState::new(context);
     let _ = state.write_status(crate::vault::cache::now_ms());
     let started = Instant::now();
@@ -836,6 +850,7 @@ fn run_watcher(context: WatcherContext, rx: Receiver<Message>, stop: Arc<AtomicB
     if initial_success {
         state.finish_covering_save();
     }
+    initial_check_complete.store(true, Ordering::Release);
     crate::perf::flush("daemon-watcher-initial");
     let _ = state.write_status(crate::vault::cache::now_ms());
     while !stop.load(Ordering::Relaxed) {
@@ -1546,6 +1561,7 @@ mod tests {
             control: Arc::default(),
             join: None,
             progress: Default::default(),
+            initial_check_complete: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
             watch_error: Arc::clone(&shared),
         };

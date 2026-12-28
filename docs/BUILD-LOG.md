@@ -480,8 +480,11 @@ embedded performance measurements.
 GitHub Actions run [52305277639](https://github.com/Greatman62k/flash/actions/runs/52305277639): `ubuntu-latest` and
 `rust-1.91` both failed in `commands::daemon::tests::broken_vault_does_not_stop_healthy_project_watcher`. In each,
 the healthy watcher did not produce its first snapshot within the test's 5-second window; 335 other CLI unit tests
-passed. The focused test and full `make check` pass locally, so this has not been reproduced here. The test's timeout
-message now includes its saved watcher status to expose the cause if the failure recurs; its assertion and timeout
-are unchanged. The Ubuntu and macOS installer jobs that completed passed. At the last inspection, both macOS full
-checks and the macOS-latest installer job were queued. Not verified: macOS full checks, a successful CI run for v40,
-live agent sessions, or the patch's embedded performance measurements.
+passed. A regression test that holds the vault lock during the first watcher check reproduced the startup race:
+daemon GC started before the watcher could save its initial snapshot. GC now waits until that watcher's first full
+check attempt completes, and then remains due at startup. The existing GC test keeps syncing until the check is
+complete; the timeout diagnostic includes saved watcher status. All 11 daemon tests and full `make check` pass
+locally. CI for this follow-up is pending. The Ubuntu and macOS installer jobs that completed in run
+52305277639 passed. At the last inspection, both macOS full checks and the macOS-latest installer job were queued.
+Not verified: macOS full checks, a successful CI run for v40, live agent sessions, or the patch's embedded
+performance measurements.

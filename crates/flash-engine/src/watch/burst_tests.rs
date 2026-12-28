@@ -568,6 +568,7 @@ fn requests_to_a_stopped_watcher_are_reported() {
         control: Arc::default(),
         join: None,
         progress: Default::default(),
+        initial_check_complete: Arc::new(AtomicBool::new(false)),
         last_error: Arc::new(Mutex::new(None)),
         watch_error: Arc::new(Mutex::new(None)),
     };

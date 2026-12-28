@@ -247,7 +247,8 @@ fn stopping_the_loop_writes_the_verified_record_it_was_holding() {
     while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
-    let worker = thread::spawn(move || run_watcher(context, rx, flag));
+    let initial_check_complete = Arc::new(AtomicBool::new(false));
+    let worker = thread::spawn(move || run_watcher(context, rx, flag, initial_check_complete));
     wait_for_snapshots(&fx.vault, 1);
 
     // One edit event takes the incremental path; far less than the flush

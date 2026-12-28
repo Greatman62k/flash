@@ -204,7 +204,12 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         }
         // Cleanup waits: what has been copied so far is in no snapshot yet.
         let copying = state.backfills.tick(&vault_root, &enrolled.workspace, now);
-        if !copying
+        let initial_check_complete = state
+            .watchers
+            .get(&vault_root)
+            .is_some_and(WatcherHandle::initial_check_complete);
+        if initial_check_complete
+            && !copying
             && gc_due(state.last_gc.get(&vault_root).copied(), now)
             && !state.gc_runs.contains_key(&vault_root)
         {
@@ -650,9 +655,48 @@ mod tests {
             if started.elapsed() > Duration::from_secs(5) {
                 panic!("daemon did not collect the expired snapshot");
             }
+            sync_watchers(&home, &mut state, Instant::now()).expect("sync while collection is due");
             thread::sleep(Duration::from_millis(20));
         }
         assert!(vault.read_snapshot(latest).is_ok());
+        drop(state);
+    }
+
+    #[test]
+    fn daemon_waits_for_the_watchers_first_check_before_garbage_collection() {
+        let temp = tempdir().expect("temp dir");
+        let home = temp.path().join("flash-home");
+        fs::create_dir_all(&home).expect("create flash home");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::write(workspace.join("file.txt"), b"first snapshot").expect("write workspace");
+        let vault_root = project::vault_path(&home, &workspace).expect("vault path");
+        let vault = Vault::create(&vault_root).expect("create vault");
+        project::write_workspace(&vault_root, &workspace).expect("write workspace marker");
+
+        let lock = vault
+            .lock()
+            .expect("hold vault lock during first watcher check");
+        let mut state = DaemonState::default();
+        sync_watchers(&home, &mut state, Instant::now()).expect("start watcher");
+        assert!(state.watchers.contains_key(&vault_root));
+        let collection_started_early = state.gc_runs.contains_key(&vault_root);
+
+        drop(lock);
+        assert!(
+            !collection_started_early,
+            "garbage collection must wait for the watcher's first check"
+        );
+        let started = Instant::now();
+        while history(&vault).expect("history").is_empty() {
+            assert!(
+                started.elapsed() <= Duration::from_secs(5),
+                "healthy watcher did not produce its first snapshot"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        sync_watchers(&home, &mut state, Instant::now()).expect("schedule collection after check");
+        assert!(state.gc_runs.contains_key(&vault_root));
         drop(state);
     }
 
