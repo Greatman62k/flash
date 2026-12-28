@@ -703,7 +703,8 @@ mod tests {
                 break;
             }
             if started.elapsed() > Duration::from_secs(5) {
-                panic!("healthy watcher did not produce a snapshot");
+                let status = flash_engine::watch::WatcherStatus::read(&healthy_vault_root);
+                panic!("healthy watcher did not produce a snapshot; status: {status:?}");
             }
             thread::sleep(Duration::from_millis(20));
         }

@@ -474,3 +474,14 @@ tests. The first full run exposed two new backfill test assumptions about truste
 the tests now check persisted cache retention and account for trusted versus untrusted entries. The targeted backfill
 suite and the final full check passed. Not verified: macOS, CI for this patch, live agent sessions, or the patch's
 embedded performance measurements.
+
+## 2026-12-28 — CI follow-up for v40
+
+GitHub Actions run [52305277639](https://github.com/Greatman62k/flash/actions/runs/52305277639): `ubuntu-latest` and
+`rust-1.91` both failed in `commands::daemon::tests::broken_vault_does_not_stop_healthy_project_watcher`. In each,
+the healthy watcher did not produce its first snapshot within the test's 5-second window; 335 other CLI unit tests
+passed. The focused test and full `make check` pass locally, so this has not been reproduced here. The test's timeout
+message now includes its saved watcher status to expose the cause if the failure recurs; its assertion and timeout
+are unchanged. The Ubuntu and macOS installer jobs that completed passed. At the last inspection, both macOS full
+checks and the macOS-latest installer job were queued. Not verified: macOS full checks, a successful CI run for v40,
+live agent sessions, or the patch's embedded performance measurements.
