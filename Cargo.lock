@@ -246,7 +246,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flash-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "flash-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "notify",

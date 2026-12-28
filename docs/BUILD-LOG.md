@@ -500,3 +500,11 @@ and macOS timing are not marked verified unless observed.
 
 Local verification: `make check` and `git diff --check` passed on Linux. Not verified: macOS, a CI run containing this
 patch, live agent sessions, or filesystem-flush timing on macOS.
+
+## 2026-12-28 — Release v0.1.1 preparation
+
+The workspace version and lockfile are set to `0.1.1`; the release workflow requires the tag version to match
+`flash --version`. `cargo check --offline`, a locked offline build, and `make check` passed locally on Linux;
+the built binary reports `flash 0.1.1`. CI run [52340561633](https://github.com/Greatman62k/flash/actions/runs/52340561633)
+passed on Ubuntu, Rust 1.91, both macOS runners, and all three installer checks for the preceding commit. Not yet
+verified: CI for this version bump, the tagged release build, or published release assets.
