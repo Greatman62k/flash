@@ -1,0 +1,21 @@
+{
+  "control-id": "restore-saves-state-first",
+  "name": "Restore saves the current state first",
+  "description": "An in-place restore commits a pre-restore snapshot, and verifies the objects it will write before changing anything.",
+  "pre-restore-snapshot": "committed-before-writing",
+  "object-verification": "before-writing",
+  "tests": [
+    {
+      "file": "crates/flash-engine/tests/restore.rs",
+      "name": "s5_pre_restore_state_can_be_restored"
+    },
+    {
+      "file": "crates/flash-engine/tests/restore.rs",
+      "name": "s4_corrupted_object_stops_restore_before_writing"
+    },
+    {
+      "file": "crates/flash-engine/tests/restore.rs",
+      "name": "restore_verifies_the_blobs_it_will_write_before_changing_anything"
+    }
+  ]
+}

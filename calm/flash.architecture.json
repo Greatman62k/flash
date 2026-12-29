@@ -57,6 +57,15 @@
               "config-url": "calm/controls/checkpoint-before-risky-git.config.json"
             }
           ]
+        },
+        "guard-uses-registered-home": {
+          "description": "FLASH_HOME cannot redirect or disable the guard.",
+          "requirements": [
+            {
+              "requirement-url": "calm/controls/guard-uses-registered-home.requirement.json",
+              "config-url": "calm/controls/guard-uses-registered-home.config.json"
+            }
+          ]
         }
       }
     },
@@ -119,7 +128,18 @@
             "crates/flash-cli/src/setup.rs"
           ]
         }
-      ]
+      ],
+      "controls": {
+        "weakening-protection-needs-a-person": {
+          "description": "Off and allow-once need a person.",
+          "requirements": [
+            {
+              "requirement-url": "calm/controls/weakening-protection-needs-a-person.requirement.json",
+              "config-url": "calm/controls/weakening-protection-needs-a-person.config.json"
+            }
+          ]
+        }
+      }
     },
     {
       "unique-id": "daemon",
@@ -151,7 +171,18 @@
             "crates/flash-engine/src/vault/gc.rs"
           ]
         }
-      ]
+      ],
+      "controls": {
+        "restore-saves-state-first": {
+          "description": "In-place restore is recoverable.",
+          "requirements": [
+            {
+              "requirement-url": "calm/controls/restore-saves-state-first.requirement.json",
+              "config-url": "calm/controls/restore-saves-state-first.config.json"
+            }
+          ]
+        }
+      }
     },
     {
       "unique-id": "vault",

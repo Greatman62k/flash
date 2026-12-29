@@ -1,4 +1,10 @@
 {
   "calm/controls/checkpoint-before-risky-git.requirement.json": "controls/checkpoint-before-risky-git.requirement.json",
-  "calm/controls/checkpoint-before-risky-git.config.json": "controls/checkpoint-before-risky-git.config.json"
+  "calm/controls/checkpoint-before-risky-git.config.json": "controls/checkpoint-before-risky-git.config.json",
+  "calm/controls/guard-uses-registered-home.requirement.json": "controls/guard-uses-registered-home.requirement.json",
+  "calm/controls/guard-uses-registered-home.config.json": "controls/guard-uses-registered-home.config.json",
+  "calm/controls/weakening-protection-needs-a-person.requirement.json": "controls/weakening-protection-needs-a-person.requirement.json",
+  "calm/controls/weakening-protection-needs-a-person.config.json": "controls/weakening-protection-needs-a-person.config.json",
+  "calm/controls/restore-saves-state-first.requirement.json": "controls/restore-saves-state-first.requirement.json",
+  "calm/controls/restore-saves-state-first.config.json": "controls/restore-saves-state-first.config.json"
 }

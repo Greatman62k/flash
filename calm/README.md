@@ -13,3 +13,11 @@ CALM CLI 1.78.1 otherwise treats them as absolute URLs. Generate the Docusaurus 
 ```sh
 npx @finos/calm-cli@1.78.1 docify -a calm/flash.architecture.json -o calm/site
 ```
+
+Each control's config names the tests that back it. CALM validation checks the config against its requirement schema,
+but not that those tests exist or pass. Check that with:
+
+```sh
+python3 calm/check_control_tests.py        # the named tests exist
+python3 calm/check_control_tests.py --run  # and pass
+```

@@ -8,6 +8,16 @@ permissions:
   contents: read
 
 jobs:
+  calm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 calm/check_control_tests.py
+      - run: >
+          npx -y @finos/calm-cli@1.78.1 validate
+          -a calm/flash.architecture.json --strict
+          --url-to-local-file-mapping calm/url-to-local-file-mapping.json
+
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

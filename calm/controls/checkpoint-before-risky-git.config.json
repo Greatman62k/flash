@@ -1,24 +1,56 @@
 {
   "control-id": "checkpoint-before-risky-git",
   "name": "Checkpoint before risky Git commands",
-  "description": "Protected Git commands are checkpointed before Flash invokes the system Git binary. If checkpointing fails, the command is blocked unless a person explicitly approved flash allow-once.",
+  "description": "With protection on, a risky Git command reaching the Flash guard runs only after its guard snapshot is committed. If the guard would block it, a person at a terminal can allow one blocked command to run with no checkpoint.",
   "protected-state": "on",
-  "precondition": "A risky Git command reaches the Flash guard while protection is on.",
-  "requirement": "A guard snapshot is committed before the real Git command starts.",
   "failure-behavior": "block-unless-one-time-allow",
   "one-time-allow": {
     "requires-person-at-terminal": true,
-    "applies-to": "next-git-command-whose-checkpoint-fails",
+    "applies-to": "next-blocked-guarded-command",
     "checkpoint": "none",
     "consumed-on-use": true,
+    "expires": true,
+    "expires-in-ms": 300000,
     "approval-logged-before-effect": true,
-    "use-event": "best-effort",
-    "only-after-checkpoint-failure": true
+    "use-event": "best-effort"
   },
-  "evidence": [
-    "crates/flash-cli/src/guard/run.rs",
-    "crates/flash-cli/src/commands/allow_once.rs",
-    "crates/flash-engine/src/checkpoint.rs",
-    "crates/flash-cli/tests/guard.rs"
+  "outside-scope": [
+    "protection-off",
+    "git-init-outside-any-repository",
+    "git-not-reaching-the-guard"
+  ],
+  "tests": [
+    {
+      "file": "crates/flash-cli/tests/guard.rs",
+      "name": "s6_vault_write_failure_blocks_guarded_command"
+    },
+    {
+      "file": "crates/flash-cli/tests/guard.rs",
+      "name": "s6_unstable_file_blocks_guarded_command"
+    },
+    {
+      "file": "crates/flash-cli/tests/guard.rs",
+      "name": "s6_unreadable_file_blocks_guarded_command"
+    },
+    {
+      "file": "crates/flash-cli/tests/guard.rs",
+      "name": "s6_git_lock_blocks_after_timeout"
+    },
+    {
+      "file": "crates/flash-cli/tests/allow_once.rs",
+      "name": "allow_once_is_consumed_by_one_blocked_guarded_command"
+    },
+    {
+      "file": "crates/flash-cli/tests/allow_once.rs",
+      "name": "allow_once_marker_is_one_time_and_expires"
+    },
+    {
+      "file": "crates/flash-cli/tests/allow_once.rs",
+      "name": "allow_once_bypasses_linked_worktree_block"
+    },
+    {
+      "file": "crates/flash-cli/tests/status_bypass.rs",
+      "name": "unguarded_reset_hard_warns_after_the_protected_line"
+    }
   ]
 }

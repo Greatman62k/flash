@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flash: Environment cannot redirect the guard",
+  "type": "object",
+  "properties": {
+    "control-id": {
+      "const": "guard-uses-registered-home"
+    },
+    "name": {
+      "const": "Environment cannot redirect the guard"
+    },
+    "description": {
+      "type": "string"
+    },
+    "after-setup": {
+      "const": "registered-home-is-authoritative"
+    },
+    "malformed-registration": {
+      "const": "block"
+    },
+    "tests": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "control-id",
+    "name",
+    "description",
+    "after-setup",
+    "malformed-registration",
+    "tests"
+  ],
+  "additionalProperties": false
+}

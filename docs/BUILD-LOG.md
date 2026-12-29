@@ -532,3 +532,12 @@ and the generated documentation site. The control includes `flash allow-once`: a
 lets only the next blocked Git command run without a checkpoint. Local `make check` passed on Linux. CALM CLI 1.78.1 strict validation passed
 with `calm/url-to-local-file-mapping.json`; without the mapping, the CLI rejects the repo-relative control URLs.
 `docify` completed. Not verified: macOS or CI for this commit.
+
+## 2026-12-29 — CALM controls and CI validation
+
+Agent: Codex. Model: GPT-6. Added CALM controls for the registered Flash home, terminal approval before weakening
+protection, and restore preflight, alongside the risky-Git control. Each config names its supporting Rust tests;
+`calm/check_control_tests.py` checks that they exist and can run them individually. Added an Ubuntu CI job for the
+test-name checker and strict CALM validation. Local checker run passed all 21 named tests; strict CALM CLI 1.78.1
+validation passed with the checked-in URL map, and `docify` regenerated the site. Not verified: GitHub Actions for
+this change or non-Ubuntu CALM CLI behavior.

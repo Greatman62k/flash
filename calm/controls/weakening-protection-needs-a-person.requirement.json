@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flash: Turning protection off needs a person",
+  "type": "object",
+  "properties": {
+    "control-id": {
+      "const": "weakening-protection-needs-a-person"
+    },
+    "name": {
+      "const": "Turning protection off needs a person"
+    },
+    "description": {
+      "type": "string"
+    },
+    "commands": {
+      "const": [
+        "off",
+        "allow-once"
+      ]
+    },
+    "requires-person-at-terminal": {
+      "const": true
+    },
+    "refused-in-detected-agent-session": {
+      "const": true
+    },
+    "logged-before-effect": {
+      "const": true
+    },
+    "same-user-security-boundary": {
+      "const": false
+    },
+    "tests": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "control-id",
+    "name",
+    "description",
+    "commands",
+    "requires-person-at-terminal",
+    "refused-in-detected-agent-session",
+    "logged-before-effect",
+    "same-user-security-boundary",
+    "tests"
+  ],
+  "additionalProperties": false
+}

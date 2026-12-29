@@ -1,0 +1,29 @@
+{
+  "control-id": "guard-uses-registered-home",
+  "name": "Environment cannot redirect the guard",
+  "description": "Once setup has registered a Flash home, FLASH_HOME cannot redirect checkpoints or switch protection off.",
+  "after-setup": "registered-home-is-authoritative",
+  "malformed-registration": "block",
+  "tests": [
+    {
+      "file": "crates/flash-cli/tests/home_trust.rs",
+      "name": "fake_home_with_only_real_git_still_checkpoints_into_the_registered_home"
+    },
+    {
+      "file": "crates/flash-cli/tests/home_trust.rs",
+      "name": "disabled_marker_in_a_fake_home_cannot_switch_protection_off"
+    },
+    {
+      "file": "crates/flash-cli/tests/home_trust.rs",
+      "name": "a_malformed_pointer_file_blocks_the_command"
+    },
+    {
+      "file": "crates/flash-cli/tests/home_trust.rs",
+      "name": "the_rm_shim_checkpoints_into_the_registered_home_under_a_fake_home"
+    },
+    {
+      "file": "crates/flash-cli/tests/protection_events.rs",
+      "name": "a_removed_registration_blocks_instead_of_following_flash_home"
+    }
+  ]
+}

@@ -90,25 +90,13 @@ A risky Git command that reaches the guard with protection on runs only after a 
                         <tr>
                             <td><b>Description</b></td>
                             <td>
-                                Protected Git commands are checkpointed before Flash invokes the system Git binary. If checkpointing fails, the command is blocked unless a person explicitly approved flash allow-once.
+                                With protection on, a risky Git command reaching the Flash guard runs only after its guard snapshot is committed. If the guard would block it, a person at a terminal can allow one blocked command to run with no checkpoint.
                                     </td>
                         </tr>
                         <tr>
                             <td><b>Protected State</b></td>
                             <td>
                                 on
-                                    </td>
-                        </tr>
-                        <tr>
-                            <td><b>Precondition</b></td>
-                            <td>
-                                A risky Git command reaches the Flash guard while protection is on.
-                                    </td>
-                        </tr>
-                        <tr>
-                            <td><b>Requirement</b></td>
-                            <td>
-                                A guard snapshot is committed before the real Git command starts.
                                     </td>
                         </tr>
                         <tr>
@@ -131,7 +119,7 @@ A risky Git command that reaches the guard with protection on runs only after a 
                                         <tr>
                                             <td><b>Applies To</b></td>
                                             <td>
-                                                next-git-command-whose-checkpoint-fails
+                                                next-blocked-guarded-command
                                                     </td>
                                         </tr>
                                         <tr>
@@ -147,6 +135,18 @@ A risky Git command that reaches the guard with protection on runs only after a 
                                                     </td>
                                         </tr>
                                         <tr>
+                                            <td><b>Expires</b></td>
+                                            <td>
+                                                true
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Expires In Ms</b></td>
+                                            <td>
+                                                300000
+                                                    </td>
+                                        </tr>
+                                        <tr>
                                             <td><b>Approval Logged Before Effect</b></td>
                                             <td>
                                                 true
@@ -158,23 +158,296 @@ A risky Git command that reaches the guard with protection on runs only after a 
                                                 best-effort
                                                     </td>
                                         </tr>
+                                        </tbody>
+                                    </table>
+                            </td>
+                        </tr>
+                        <tr>
+                            <td><b>Outside Scope</b></td>
+                            <td>
+                                protection-off,
+                                git-init-outside-any-repository,
+                                git-not-reaching-the-guard
+                            </td>
+                        </tr>
+                        <tr>
+                            <td><b>Tests</b></td>
+                            <td>
+                                <table class="nested-table">
+                                        <tbody>
                                         <tr>
-                                            <td><b>Only After Checkpoint Failure</b></td>
+                                            <td><b>File</b></td>
                                             <td>
-                                                true
+                                                crates/flash-cli/tests/guard.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                s6_vault_write_failure_blocks_guarded_command
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/guard.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                s6_unstable_file_blocks_guarded_command
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/guard.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                s6_unreadable_file_blocks_guarded_command
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/guard.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                s6_git_lock_blocks_after_timeout
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/allow_once.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                allow_once_is_consumed_by_one_blocked_guarded_command
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/allow_once.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                allow_once_marker_is_one_time_and_expires
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/allow_once.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                allow_once_bypasses_linked_worktree_block
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/status_bypass.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                unguarded_reset_hard_warns_after_the_protected_line
                                                     </td>
                                         </tr>
                                         </tbody>
                                     </table>
                             </td>
                         </tr>
+                        </tbody>
+                    </table>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+</div>
+
+### Guard Uses Registered Home
+
+FLASH_HOME cannot redirect or disable the guard.
+
+<div class="table-container">
+    <table>
+        <thead>
+        <tr>
+            <th>Key</th>
+            <th>Value</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+            <td><b>Guard Uses Registered Home</b></td>
+            <td>
+                <table class="nested-table">
+                        <tbody>
                         <tr>
-                            <td><b>Evidence</b></td>
+                            <td><b>Requirement Url</b></td>
                             <td>
-                                crates/flash-cli/src/guard/run.rs,
-                                crates/flash-cli/src/commands/allow_once.rs,
-                                crates/flash-engine/src/checkpoint.rs,
-                                crates/flash-cli/tests/guard.rs
+                                calm/controls/guard-uses-registered-home.requirement.json
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>Control Id</b></td>
+                            <td>
+                                guard-uses-registered-home
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>Name</b></td>
+                            <td>
+                                Environment cannot redirect the guard
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>Description</b></td>
+                            <td>
+                                Once setup has registered a Flash home, FLASH_HOME cannot redirect checkpoints or switch protection off.
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>After Setup</b></td>
+                            <td>
+                                registered-home-is-authoritative
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>Malformed Registration</b></td>
+                            <td>
+                                block
+                                    </td>
+                        </tr>
+                        <tr>
+                            <td><b>Tests</b></td>
+                            <td>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/home_trust.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                fake_home_with_only_real_git_still_checkpoints_into_the_registered_home
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/home_trust.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                disabled_marker_in_a_fake_home_cannot_switch_protection_off
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/home_trust.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                a_malformed_pointer_file_blocks_the_command
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/home_trust.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                the_rm_shim_checkpoints_into_the_registered_home_under_a_fake_home
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>File</b></td>
+                                            <td>
+                                                crates/flash-cli/tests/protection_events.rs
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Name</b></td>
+                                            <td>
+                                                a_removed_registration_blocks_instead_of_following_flash_home
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
                             </td>
                         </tr>
                         </tbody>

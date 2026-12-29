@@ -1,0 +1,35 @@
+{
+  "control-id": "weakening-protection-needs-a-person",
+  "name": "Turning protection off needs a person",
+  "description": "flash off and flash allow-once ask a person at a terminal, are refused inside a detected agent session, and record the approval first. This is not a boundary against a process running as the same user.",
+  "commands": [
+    "off",
+    "allow-once"
+  ],
+  "requires-person-at-terminal": true,
+  "refused-in-detected-agent-session": true,
+  "logged-before-effect": true,
+  "same-user-security-boundary": false,
+  "tests": [
+    {
+      "file": "crates/flash-cli/tests/protection_events.rs",
+      "name": "off_without_a_terminal_is_refused_and_changes_nothing"
+    },
+    {
+      "file": "crates/flash-cli/tests/protection_events.rs",
+      "name": "off_refuses_when_the_event_cannot_be_recorded"
+    },
+    {
+      "file": "crates/flash-cli/tests/protection_events.rs",
+      "name": "allow_once_needs_a_person_and_its_use_is_logged"
+    },
+    {
+      "file": "crates/flash-cli/tests/agent_terminal.rs",
+      "name": "off_is_refused_inside_an_agent_session_even_with_a_terminal"
+    },
+    {
+      "file": "crates/flash-cli/tests/agent_terminal.rs",
+      "name": "allow_once_is_refused_inside_an_agent_session"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flash: Restore saves the current state first",
+  "type": "object",
+  "properties": {
+    "control-id": {
+      "const": "restore-saves-state-first"
+    },
+    "name": {
+      "const": "Restore saves the current state first"
+    },
+    "description": {
+      "type": "string"
+    },
+    "pre-restore-snapshot": {
+      "const": "committed-before-writing"
+    },
+    "object-verification": {
+      "const": "before-writing"
+    },
+    "tests": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "control-id",
+    "name",
+    "description",
+    "pre-restore-snapshot",
+    "object-verification",
+    "tests"
+  ],
+  "additionalProperties": false
+}

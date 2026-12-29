@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Flash checkpoint before risky Git commands",
-  "description": "Normally, a risky Git command reaching the Flash guard while protection is on runs only after its guard snapshot is committed. If checkpointing fails, the command is blocked unless a person approved flash allow-once at a terminal. That approval lets the next Git command whose checkpoint fails run without a checkpoint, and is consumed once.",
+  "title": "Flash: Checkpoint before risky Git commands",
   "type": "object",
   "properties": {
     "control-id": {
@@ -16,60 +15,47 @@
     "protected-state": {
       "const": "on"
     },
-    "precondition": {
-      "type": "string"
-    },
-    "requirement": {
-      "type": "string"
-    },
     "failure-behavior": {
-      "enum": [
-        "block-command",
-        "block-unless-one-time-allow"
-      ]
+      "const": "block-unless-one-time-allow"
     },
     "one-time-allow": {
-      "type": "object",
-      "properties": {
-        "requires-person-at-terminal": {
-          "const": true
-        },
-        "applies-to": {
-          "const": "next-git-command-whose-checkpoint-fails"
-        },
-        "checkpoint": {
-          "const": "none"
-        },
-        "consumed-on-use": {
-          "const": true
-        },
-        "approval-logged-before-effect": {
-          "const": true
-        },
-        "use-event": {
-          "const": "best-effort"
-        },
-        "only-after-checkpoint-failure": {
-          "const": true
-        }
-      },
-      "required": [
-        "requires-person-at-terminal",
-        "applies-to",
-        "checkpoint",
-        "consumed-on-use",
-        "approval-logged-before-effect",
-        "use-event",
-        "only-after-checkpoint-failure"
-      ],
-      "additionalProperties": false
+      "const": {
+        "requires-person-at-terminal": true,
+        "applies-to": "next-blocked-guarded-command",
+        "checkpoint": "none",
+        "consumed-on-use": true,
+        "expires": true,
+        "expires-in-ms": 300000,
+        "approval-logged-before-effect": true,
+        "use-event": "best-effort"
+      }
     },
-    "evidence": {
+    "outside-scope": {
+      "const": [
+        "protection-off",
+        "git-init-outside-any-repository",
+        "git-not-reaching-the-guard"
+      ]
+    },
+    "tests": {
       "type": "array",
+      "minItems": 1,
       "items": {
-        "type": "string"
-      },
-      "minItems": 1
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "name"
+        ],
+        "additionalProperties": false
+      }
     }
   },
   "required": [
@@ -77,11 +63,10 @@
     "name",
     "description",
     "protected-state",
-    "precondition",
-    "requirement",
     "failure-behavior",
     "one-time-allow",
-    "evidence"
+    "outside-scope",
+    "tests"
   ],
   "additionalProperties": false
 }
