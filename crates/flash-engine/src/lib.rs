@@ -38,7 +38,7 @@ pub use types::{ObjectId, Snapshot, SnapshotKind};
 pub use vault::{
     DEFAULT_RETENTION_MS, EntryKind, Floor, GcReport, MIN_KEPT_ACTIVE_DAYS, MIN_KEPT_SNAPSHOTS,
     ObjectKind, SnapshotPin, StatCache, Tree, TreeEntry, Vault, VaultLock, collect_garbage,
-    collect_garbage_keeping, collect_garbage_with_floor,
+    collect_garbage_keeping, collect_garbage_with_floor, has_refused_holes,
 };
 pub use watch::{WatchConfig, WatcherHandle};
 pub use workspace::{

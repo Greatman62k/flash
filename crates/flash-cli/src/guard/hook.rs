@@ -146,6 +146,8 @@ mod remote;
 mod save;
 mod scripts;
 mod settings;
+mod special;
+mod stuck;
 mod switch_off;
 mod terminal;
 mod uncovered;
@@ -156,8 +158,9 @@ pub(crate) use live_shells::Live;
 pub(crate) use patch::{edit_refusal, patch_targets, resolve_targets};
 pub(crate) use save::{AGENT_PREFIX, label as home_label};
 pub(crate) use scripts::{Script, scripts_run};
+pub(crate) use special::{clears_the_way, only_clears_the_way};
 pub(crate) use terminal::Terminal;
-pub(crate) use uncovered::{AtRisk, at_risk_by_edit, at_risk_by_lines};
+pub(crate) use uncovered::{AtRisk, at_risk_by_edit, at_risk_by_lines, at_risk_by_targets};
 
 /// Find every Git invocation in a shell command string.
 pub(crate) fn git_invocations(command: &str, cwd: &Path) -> Vec<GitInvocation> {

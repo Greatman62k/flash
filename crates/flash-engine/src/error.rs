@@ -117,6 +117,15 @@ pub enum Error {
         used: u64,
         limit: u64,
     },
+    #[error(
+        "vault at {path} uses {used} bytes with this save, which is at or over its size limit of {limit} bytes (set by MAX_BYTES in the vault directory), so the command was not run; the save is kept and listed by `flash log`. Raise or remove the limit with `flash limit` and retry"
+    )]
+    SaveCrossedLimit {
+        path: PathBuf,
+        used: u64,
+        limit: u64,
+        snapshot: ObjectId,
+    },
 
     #[error(
         "cannot use the size limit in {path}: {reason}; set a valid one with `flash limit SIZE`, or remove it with `flash limit --remove`"
@@ -160,4 +169,11 @@ pub enum Error {
 }
 
 /// Engine result type.
+impl Error {
+    /// Whether a file or folder could not be used for want of permission.
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

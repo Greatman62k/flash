@@ -81,6 +81,12 @@ pub(crate) fn elsewhere(command: &str, cwd: &Path, bodies: &[(&str, &Path)]) -> 
             take(inner, dir, &home, &mut out);
         }
         add_programs(line, dir, &home, &mut out);
+        if parse::scan(line, dir).lost_removal {
+            out.say(
+                "this line runs `cd` to a folder Flash could not work out, then removes or overwrites something, so those files may have no snapshot. Use full paths."
+                    .into(),
+            );
+        }
     }
     // What another shell is handed may start a program too.
     let handed: Vec<(String, PathBuf)> = out

@@ -59,6 +59,21 @@ This page was moved out of the main README without changes to its content, so th
 - Flash is not a security boundary against its own user. A process running as you can get a terminal for `flash off`,
   create the `DISABLED` marker, delete a vault and its record, stop the daemon or remove agent hooks. The hooks refuse
   the plain commands by reading their text, which a script or another tool gets round.
+  `off`, `allow-once`, `uninstall` and setting or removing a size limit are also refused while `CLAUDECODE` is set,
+  terminal or not; a process can unset it. They are refused too for anything started by a process that has run a Flash
+  hook, however the command was built. A process that detaches from its parents (`setsid -f`, or a background job that
+  outlives its script) gets away, and so does a script or program that writes or deletes Flash's files (`agents`,
+  `DISABLED`, `MAX_BYTES`) or the agent's settings directly. If an editor runs its agent's hooks from the process that
+  also starts your terminal, use a terminal outside the editor.
+- The agent hooks fill in variables set on the same line before looking for a `flash` call, refuse a subcommand they
+  cannot read, and do not let an agent set a size limit. A renamed copy of the binary, program code and text piped into
+  a shell are not seen.
+- A single `rm` or `unlink` naming only FIFOs and sockets runs with no checkpoint, since they hold no data and no save
+  can succeed while one is there.
+- An unreadable or sparse file blocks saves. With no checkpoint, `mv -n FILE NEW_NAME` may move it out of every
+  project on the same disk. A locked folder also blocks saves, and only a person can unlock it.
+- Under `flash run`, `rm` also copies files that are in no project, as the hooks do, within the same limits. `mv` does
+  not.
 - A change made and destroyed before it is saved is lost.
 - Chained commands get one checkpoint per guarded command. `git reset --hard && git clean -fdx` is
   two commands, so `flash undo` reverses only the last one (`git clean -fdx`); the earlier checkpoint
@@ -94,7 +109,12 @@ This page was moved out of the main README without changes to its content, so th
   timeline stores them like any other file. On filesystems without cloning, each new version of a
   large file is a full copy, so a file that changes often can use disk quickly; `flash limit SIZE`
   caps the vault and the 2 GiB free-space floor stops checkpoints before the disk fills.
-- A restore or undo needs 256 MiB free for its safety copy, less than the 2 GiB other checkpoints need. It then writes the files back with no size check in advance: if the disk fills part-way, the restore stops and names the pre-restore snapshot; free space and restore again. A vault size limit (`flash limit`) still blocks restores. An undo in a linked worktree can stop half done if space is very tight (see HOW-IT-WORKS).
+- With a `flash limit`, the save in front of a command that takes the vault to the limit is kept (`flash log` lists it
+  as `not run:`) and the command does not run, so the vault can end up over the limit by the size of that save. This
+  covers the Git wrapper, the agent hooks and `rm`/`mv` under `flash run`. It does not cover the copies of files
+  outside every project, which are checked only before they are written, or a command run with `flash allow-once`.
+- A file that is created and removed within a fraction of a second, outside a guarded command, may never be saved: the background watcher waits briefly for writes to settle before it saves.
+- A restore or undo needs 256 MiB free for its safety copy, less than the 2 GiB other checkpoints need. It then writes the files back with no size check in advance: if the disk fills part-way, the restore stops and names the pre-restore snapshot; free space and restore again. A vault size limit (`flash limit`) does not block restores or undo, so their safety copy can take the vault further past it. An undo in a linked worktree can stop half done if space is very tight (see HOW-IT-WORKS).
 - `flash on` exits non-zero and prints `baseline saved; watcher not active` when the daemon has not
   reconciled the project yet. When no daemon is running but the Git wrapper is installed and guarded
   commands are not blocked in this checkout, the status is 4, the same as `flash status` for guard only
@@ -179,7 +199,10 @@ This page was moved out of the main README without changes to its content, so th
     and `fasd`, and functions and aliases in shell start-up files, are followed. Not seen: a `cd` in a `make` or npm
     script; a function defined and called on one line, one over 30 lines, or a zsh autoload function (none of these
     is warned about); a path held whole in a variable set elsewhere (`$dir/file`; set on the same line it is read),
-    or built from pieces. A folder outside any project,
+    or built from pieces. `cd` and `pushd` fill in values set on the same line, also after `then` or `do`. When the
+    folder still cannot be told (a variable set elsewhere, a command's output) and the line then removes or overwrites
+    something named from that folder, the line gets a warning and is not blocked. The line is read, not run, so the last
+    value written counts even if the shell would skip it (`false && D=/tmp`). A folder outside any project,
     and projects Flash does not know under a folder named as a whole, get no project snapshot (for the home folder,
     see below).
   - A path named by a changing line counts even if the line only reads from it (`cp ../other/file .`), so that

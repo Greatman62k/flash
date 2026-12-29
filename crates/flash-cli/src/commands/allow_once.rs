@@ -34,7 +34,7 @@ fn run_allow_once() -> Result<()> {
         "Allow the next blocked Git command in {} to run with no checkpoint? [y/N] ",
         workspace.display()
     );
-    let allowed = confirm::ask(&prompt).context("`flash allow-once`")?;
+    let allowed = confirm::ask_person(&prompt).context("`flash allow-once`")?;
     let mut ui = Ui::detect();
     if !allowed {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: not allowed"))?;

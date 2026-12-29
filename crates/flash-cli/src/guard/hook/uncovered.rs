@@ -168,6 +168,27 @@ fn elevates(line: &str) -> bool {
         .any(|word| matches!(word, "sudo" | "doas" | "su" | "pkexec"))
 }
 
+/// What `rm` under `flash run` takes that no project snapshot holds.
+pub(crate) fn at_risk_by_targets(targets: &[&Path], flash_home: &Path) -> Option<AtRisk> {
+    let mut risk = AtRisk::load(flash_home)?;
+    for target in targets {
+        // A link is taken as itself, not as what it points to.
+        let Some((parent, name)) = target.parent().zip(target.file_name()) else {
+            continue;
+        };
+        let real = real_path(parent).join(name);
+        if real.symlink_metadata().is_err() {
+            continue;
+        }
+        if risk.misses(&real) {
+            risk.name(real);
+        } else {
+            risk.note_outside(&real, true);
+        }
+    }
+    risk.found_any()
+}
+
 /// What `lines` put at risk, each run from its folder. Call it after the save,
 /// so that a project a line reaches counts as saved.
 pub(crate) fn at_risk_by_lines(lines: &[(&str, &Path)], flash_home: &Path) -> Option<AtRisk> {

@@ -136,7 +136,7 @@ fn confirm_uninstall(ui: &mut Ui, home: &Path, purge: bool, yes: bool) -> Result
             "`flash uninstall`",
         )
     };
-    if confirm::ask(&prompt).context(context)? {
+    if confirm::ask_person(&prompt).context(context)? {
         Ok(true)
     } else {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: uninstall cancelled"))?;

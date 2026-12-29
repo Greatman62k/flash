@@ -4,8 +4,10 @@
 //! largest size in bytes as one decimal number. A checkpoint is refused while
 //! the vault is at or over that size, before anything is written: the guarded
 //! command is blocked, history is never deleted to make room, and the limit is
-//! lifted by raising the number or removing the file. The check happens before
-//! a checkpoint, so one checkpoint can take the vault past the limit.
+//! lifted by raising the number or removing the file. One checkpoint can take
+//! the vault past the limit; the save in front of a command is checked again
+//! once stored, so that command does not run. Restores and undo are never
+//! refused for the limit, although their safety copy can add to the vault.
 //!
 //! A file that cannot be read as a size is an error, not "no limit": a limit
 //! that quietly stopped applying because of a typo would be worse than a block.

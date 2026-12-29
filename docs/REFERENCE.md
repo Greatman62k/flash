@@ -22,7 +22,7 @@ This page was moved out of the main README without changes to its content, so th
 | `flash home show <id>` | List the files in one copy |
 | `flash home restore <id> [path]...` | Put copied files back; asks first (`--yes` skips). Removes nothing, and copies what it overwrites |
 | `flash allow-once` | Let one blocked command run without a checkpoint (a person must confirm at the terminal) |
-| `flash limit [SIZE]` | Show, set (`flash limit 20GiB`) or remove (`--remove`) the vault size limit; raising or removing one needs a person at the terminal |
+| `flash limit [SIZE]` | Show, set (`flash limit 20GiB`) or remove (`--remove`) the vault size limit; raising or removing one needs a person at the terminal, and an agent may not set one |
 | `flash doctor` | Diagnose wrapper, shell probes, agent hooks, service, home registration, disk and project protection (`--json` available) |
 | `flash agent-instructions` | Print Markdown instructions to paste into `AGENTS.md` or `CLAUDE.md` |
 | `flash hook` | Pre-command hook entry point installed for supported coding agents; checkpoints guarded Git commands before the agent runs them |

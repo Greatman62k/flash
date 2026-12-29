@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::agent_hooks::{Adapter, Agent, Payload};
 use crate::guard::hook::{
     HookGuard, Terminal, at_risk_by_edit, code_refusal, edit_refusal, git_invocations,
-    patch_targets, refusal, resolve_targets,
+    only_clears_the_way, patch_targets, refusal, resolve_targets,
 };
 use crate::trust;
 use warnings::{Warning, off_warning, pending_copy, protect_here, unwatched_here, vault_here};
@@ -40,6 +40,10 @@ pub fn run(agent: Option<String>, command: Option<String>, cwd: Option<PathBuf>)
         .and_then(Agent::from_id)
         .unwrap_or(Agent::Claude)
         .adapter();
+    // Only an agent sends the call on stdin. Noted before any worker starts.
+    if command.is_none() {
+        remember_agent();
+    }
     if let Some(code) = worker::hand_over(adapter) {
         return code;
     }
@@ -55,6 +59,14 @@ pub fn run(agent: Option<String>, command: Option<String>, cwd: Option<PathBuf>)
             0
         }
         Err(Blocked { command, error }) => answer::deny(adapter, &command, &error, vscode),
+    }
+}
+
+/// A failure here must not block the agent's command.
+fn remember_agent() {
+    let noted = trust::trusted_home().and_then(|home| crate::agent_process::remember(&home.path));
+    if let Err(error) = noted {
+        eprintln!("flash: warning: {error:#}");
     }
 }
 
@@ -280,6 +292,10 @@ fn guard_command(
             command,
             error: anyhow::anyhow!(reason),
         });
+    }
+    // Loses nothing, and no save can succeed until it has run.
+    if only_clears_the_way(&command, &cwd) {
+        return Ok(Vec::new());
     }
     let mut warnings = Vec::new();
     protect_here(&mut warnings);

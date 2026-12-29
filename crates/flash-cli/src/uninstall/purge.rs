@@ -15,6 +15,7 @@ const PURGE_FILES: &[&str] = &[
     "SHELL_HOOKS",
     "events.log",
     "events.seen",
+    "agents",
     "DAEMON",
     "DAEMON_LOCK",
 ];

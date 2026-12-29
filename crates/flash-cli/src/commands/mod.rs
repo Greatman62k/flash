@@ -15,6 +15,7 @@ pub mod hook;
 pub mod limit;
 pub mod log;
 mod lost_repository;
+mod not_protected;
 pub mod off;
 pub mod on;
 mod prompt;

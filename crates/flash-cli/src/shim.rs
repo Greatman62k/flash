@@ -10,6 +10,7 @@ use flash_engine::{SnapshotKind, Vault, checkpoint};
 
 use crate::events;
 use crate::guard::hint;
+use crate::guard::hook::clears_the_way;
 use crate::identity;
 use crate::progress_line;
 use crate::project::{self, EnrolledProject};
@@ -17,6 +18,7 @@ use crate::trust;
 
 mod mv_args;
 mod option_order;
+mod outside;
 mod targets;
 use option_order::OptionOrder;
 use targets::{target_paths, targets_affect_workspace};
@@ -52,11 +54,25 @@ pub fn run(args: Vec<OsString>) -> u8 {
 
 fn checkpoint_if_needed(tool: &str, args: &[OsString]) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
+    // No save can succeed until what stops it is out of the way.
+    let words: Option<Vec<&str>> = args.iter().map(|arg| arg.to_str()).collect();
+    if words.is_some_and(|words| clears_the_way(tool, &words, &current)) {
+        return Ok(());
+    }
     // The registered home, not whatever `FLASH_HOME` says: see `trust`.
     let trusted = trust::trusted_home()?;
     trusted.announce_ignored();
     let orders = OptionOrder::possible_from_environment();
-    checkpoint_for_home(tool, args, &current, &trusted.path, orders)
+    checkpoint_for_home(tool, args, &current, &trusted.path, orders)?;
+    if tool != "rm" {
+        return Ok(());
+    }
+    let taken: Vec<_> = orders
+        .iter()
+        .flat_map(|order| target_paths(tool, &current, args, *order))
+        .collect();
+    let taken: Vec<&Path> = taken.iter().map(|target| target.path.as_path()).collect();
+    outside::keep(&trusted.path, &taken, args)
 }
 
 fn checkpoint_for_home(

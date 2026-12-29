@@ -508,3 +508,18 @@ The workspace version and lockfile are set to `0.1.1`; the release workflow requ
 the built binary reports `flash 0.1.1`. CI run [52340561633](https://github.com/Greatman62k/flash/actions/runs/52340561633)
 passed on Ubuntu, Rust 1.91, both macOS runners, and all three installer checks for the preceding commit. Not yet
 verified: CI for this version bump, the tagged release build, or published release assets.
+
+## 2026-12-29 — A size limit stops the command whose save fills the vault
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It checks the vault limit again after a guarded command's checkpoint is stored and refuses to run that
+command if the checkpoint reaches the limit. It also prevents agent hooks from changing the vault limit. The patch
+includes related tests. Tests were not run when this patch was applied; the test results included with the patch were
+not independently verified here.
+
+## 2026-12-29 — `cd` through a variable is followed
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It follows shell folder changes through variables assigned on the same command line and warns when a
+destructive command's destination cannot be determined. The patch includes related tests. Tests were not run when this
+patch was applied; the test results included with the patch were not independently verified here.

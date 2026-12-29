@@ -5,7 +5,8 @@
 //! hand. Making Flash stricter (a first limit, or a lower one) needs no
 //! confirmation. Raising or removing a limit, or replacing one that cannot be
 //! read, lifts a block, so it is asked of a person at a terminal like
-//! `flash allow-once`, and is written to the event log first.
+//! `flash allow-once`, and is written to the event log first. An agent may not
+//! set any limit: a small one blocks every guarded command.
 
 use anyhow::{Context, Result, bail};
 use flash_engine::Vault;
@@ -87,6 +88,8 @@ fn set(
         )?;
         return Ok(());
     }
+    // A small limit blocks every guarded command, so this is not an agent's call.
+    confirm::refuse_an_agent().context("`flash limit`")?;
     let lifts_a_block = match existing {
         Ok(None) => false,
         Ok(Some(old)) => bytes > old,
@@ -152,7 +155,7 @@ fn approved(
     workspace: &std::path::Path,
     detail: &str,
 ) -> Result<bool> {
-    if !confirm::ask(prompt).context("`flash limit`")? {
+    if !confirm::ask_person(prompt).context("`flash limit`")? {
         return Ok(false);
     }
     events::record(home, "limit", Some(workspace), detail)

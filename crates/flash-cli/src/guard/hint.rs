@@ -129,11 +129,13 @@ pub(crate) fn reason_text(error: &Error) -> String {
 /// holding a terminal as stdin and stderr but with no controlling terminal would
 /// be refused by `allow-once`, so it is not offered.
 pub(crate) fn caller_is_interactive() -> bool {
-    is_interactive(
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-        crate::confirm::terminal_available,
-    )
+    // `allow-once` would refuse an agent, terminal or not.
+    !crate::confirm::agent_session()
+        && is_interactive(
+            std::io::stdin().is_terminal(),
+            std::io::stderr().is_terminal(),
+            crate::confirm::terminal_available,
+        )
 }
 
 fn is_interactive(stdin_tty: bool, stderr_tty: bool, can_confirm: impl FnOnce() -> bool) -> bool {
@@ -153,11 +155,11 @@ pub(crate) fn block_hint(error: &Error, interactive: bool) -> &'static str {
         (Kind::VaultLimit, false) => {
             "tell the user this project's Flash vault is at its size limit (MAX_BYTES in the vault directory); they can raise or remove it with `flash limit`, which is their decision. Do not work around Flash"
         }
-        (Kind::SparseFile, true) => {
-            "move the sparse file out of the project or shrink it, or run `flash allow-once` to run this command once without a checkpoint"
+        (Kind::Unsaveable, true) => {
+            "move the file out of the project, or fix its size or permissions, or run `flash allow-once` to run this command once without a checkpoint"
         }
-        (Kind::SparseFile, false) => {
-            "tell the user a sparse file in the project would be saved as gigabytes of zeros, so it was blocked; moving the file out of the project is their decision. Do not work around Flash"
+        (Kind::Unsaveable, false) => {
+            "tell the user which project file cannot be saved; if they agree, `mv -n FILE NEW_NAME` out of the project on the same disk may run; a locked folder is theirs to unlock. Do not work around Flash"
         }
         (Kind::ExternalMetadata, true) => {
             "Flash cannot checkpoint this command in linked worktrees or submodules; run it from the main repository, or run `flash allow-once` to run it once without a checkpoint"
@@ -208,7 +210,7 @@ pub(crate) fn shim_hint(interactive: bool) -> &'static str {
 enum Kind {
     LowDisk,
     VaultLimit,
-    SparseFile,
+    Unsaveable,
     ExternalMetadata,
     PartnerUnavailable,
     VaultMissing,
@@ -223,9 +225,11 @@ fn kind_of(error: &Error) -> Kind {
             match engine {
                 flash_engine::Error::LowDiskSpace { .. } => return Kind::LowDisk,
                 flash_engine::Error::VaultOverLimit { .. }
+                | flash_engine::Error::SaveCrossedLimit { .. }
                 | flash_engine::Error::InvalidVaultLimit { .. } => return Kind::VaultLimit,
-                flash_engine::Error::SparseFile { .. } => return Kind::SparseFile,
+                flash_engine::Error::SparseFile { .. } => return Kind::Unsaveable,
                 flash_engine::Error::WorkspaceChanged { .. } => return Kind::WorkspaceChanging,
+                error if error.is_denied() => return Kind::Unsaveable,
                 _ => {}
             }
         }

@@ -62,10 +62,42 @@ pub(super) fn guard_is_read_only(label: Option<&str>) -> bool {
     let Some(command) = label.and_then(|label| label.strip_prefix("guard: ")) else {
         return false;
     };
-    let Some(subcommand) = crate::bypass::guard_subcommand(command) else {
+    let command = without_ref_helper(command);
+    let Some(subcommand) = crate::bypass::guard_subcommand(&command) else {
         return false;
     };
-    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand) || is_report_only_apply(subcommand, command)
+    READ_ONLY_GUARD_SUBCOMMANDS.contains(&subcommand)
+        || is_report_only_apply(subcommand, &command)
+        || is_config_read(subcommand, &command)
+}
+
+/// Claude Code runs Git with `core.alternateRefsCommand` set to a shell
+/// function. The value has spaces, so it has to come out before the label can
+/// be split into words. This only affects which empty entry `undo` steps over.
+fn without_ref_helper(command: &str) -> String {
+    const START: &str = "-c core.alternateRefsCommand=f() {";
+    const END: &str = "}; f ";
+    if let Some(start) = command.find(START)
+        && let Some(end) = command[start..].find(END)
+    {
+        return format!(
+            "{}{}",
+            &command[..start],
+            &command[start + end + END.len()..]
+        );
+    }
+    command.to_string()
+}
+
+/// `git config` asked only to print values.
+fn is_config_read(subcommand: &str, command: &str) -> bool {
+    subcommand == "config"
+        && command.split_whitespace().any(|word| {
+            matches!(
+                word,
+                "--list" | "-l" | "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch"
+            )
+        })
 }
 
 /// `git apply` that only reports on a patch. It is still checkpointed, so it

@@ -46,6 +46,9 @@ pub struct TreeBuildReport {
 }
 
 /// Take the project lock, build a snapshot, and make it HEAD.
+///
+/// A [`SnapshotKind::Guard`] save is the one in front of a command: it fails,
+/// and the command must not run, if it takes the vault to its size limit.
 pub fn checkpoint(
     vault: &Vault,
     workspace: &Path,
@@ -54,6 +57,9 @@ pub fn checkpoint(
 ) -> Result<ObjectId> {
     let _lock = vault.lock()?;
     let _perf = crate::perf::span("checkpoint.total");
+    if kind == SnapshotKind::Guard {
+        return gate::save_before_command(vault, workspace, label);
+    }
     checkpoint_locked(vault, workspace, kind, label)
 }
 
@@ -148,9 +154,14 @@ fn build_snapshot_report_with_modes(
     crate::perf::time("checkpoint.free_space", || {
         disk::ensure_free_space(vault.root(), kind)
     })?;
-    crate::perf::time("checkpoint.quota", || {
-        crate::vault::quota::ensure_under_limit(vault)
-    })?;
+    // The limit stops history from growing through new saves. It must not stop
+    // anyone from using the history already saved, so a restore's safety copy
+    // is not refused: the save that crossed the limit is the one to restore.
+    if kind != SnapshotKind::PreRestore {
+        crate::perf::time("checkpoint.quota", || {
+            crate::vault::quota::ensure_under_limit(vault)
+        })?;
+    }
     let cache_path = vault.root().join("cache");
     let mut cache = crate::perf::time("checkpoint.statcache_load", || {
         StatCache::load_or_new(&cache_path)
@@ -707,6 +718,7 @@ fn component_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
 }
 
 pub(crate) mod disk;
+mod gate;
 pub use disk::ensure_restore_possible;
 #[cfg(test)]
 mod consistency_tests;

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use flash_engine::checkpoint::checkpoint;
 use flash_engine::vault::{Vault, quota};
-use flash_engine::{SnapshotKind, project_status};
+use flash_engine::{Error, SnapshotKind, latest_guard_snapshot, project_status};
 use tempfile::{TempDir, tempdir};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -219,4 +219,79 @@ fn the_limit_file_is_private_and_leaves_no_temporary_files() {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
         .collect();
     assert!(stray.is_empty(), "{stray:?}");
+}
+
+#[test]
+fn a_restore_still_works_after_a_save_took_the_vault_past_its_limit() {
+    let f = fixture();
+    let first = take(&f).expect("first");
+    set_limit(&f, "1");
+    fs::write(f.workspace.join("a.txt"), b"second").expect("edit");
+
+    flash_engine::restore::restore_in_place(&f.vault, first, &f.workspace, false).expect("restore");
+
+    assert_eq!(fs::read(f.workspace.join("a.txt")).expect("read"), b"first");
+    take(&f).expect_err("new saves are still refused");
+}
+
+/// Set the limit `room` bytes above what the vault holds now.
+fn leave_room(f: &Fixture, room: u64) {
+    set_limit(f, "1");
+    let Err(Error::VaultOverLimit { used, .. }) = take(f) else {
+        panic!("a one byte limit refuses every save");
+    };
+    set_limit(f, &(used + room).to_string());
+}
+
+/// Bytes that no compression shrinks.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+#[test]
+fn a_save_that_takes_the_vault_past_its_limit_refuses_the_command() {
+    let f = fixture();
+    let before = take(&f).expect("first");
+    leave_room(&f, 200_000);
+    fs::write(f.workspace.join("big"), noise(1_000_000)).expect("write");
+
+    let error = take(&f).expect_err("this save fills the vault");
+
+    let Error::SaveCrossedLimit { snapshot, .. } = error else {
+        panic!("{error}");
+    };
+    // It is not the save of a command that ran, so undo must not pick it.
+    assert_eq!(
+        latest_guard_snapshot(&f.vault).expect("guard"),
+        Some(before)
+    );
+    // It is still history.
+    assert_eq!(f.vault.read_head().expect("head"), Some(snapshot));
+    let kept = f.vault.read_snapshot(snapshot).expect("snapshot");
+    assert_eq!(kept.kind, SnapshotKind::Manual);
+    assert_eq!(kept.label.as_deref(), Some("not run"));
+    fs::remove_file(f.workspace.join("big")).expect("remove");
+    flash_engine::restore::restore_in_place(&f.vault, snapshot, &f.workspace, false)
+        .expect("restore");
+    assert!(f.workspace.join("big").exists());
+}
+
+#[test]
+fn a_manual_save_that_takes_the_vault_past_its_limit_succeeds() {
+    let f = fixture();
+    take(&f).expect("first");
+    leave_room(&f, 200_000);
+    fs::write(f.workspace.join("big"), noise(1_000_000)).expect("write");
+
+    let id = checkpoint(&f.vault, &f.workspace, SnapshotKind::Manual, None).expect("save");
+
+    assert_eq!(f.vault.read_head().expect("head"), Some(id));
 }

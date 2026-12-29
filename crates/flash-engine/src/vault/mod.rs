@@ -25,4 +25,5 @@ pub use gc::{
     collect_garbage, collect_garbage_keeping, collect_garbage_with_floor,
 };
 pub use objects::{ObjectKind, SnapshotPin, Vault, VaultLock};
+pub use sparse::has_refused_holes;
 pub use tree::{EntryKind, Tree, TreeEntry};

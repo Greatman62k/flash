@@ -394,6 +394,55 @@ fn undo_skips_a_no_op_read_only_guard_and_reverses_the_previous_command() {
 }
 
 #[test]
+fn undo_reverses_a_reset_after_an_agents_background_reads() {
+    let temp = tempdir().expect("temp dir");
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("create repo");
+    git(&workspace, &["init", "-b", "main"]);
+    git(&workspace, &["config", "user.email", "flash@example.com"]);
+    git(&workspace, &["config", "user.name", "Flash Test"]);
+    fs::write(workspace.join("file.txt"), b"committed").expect("write committed");
+    git(&workspace, &["add", "-A"]);
+    git(&workspace, &["commit", "-m", "initial"]);
+    fs::write(workspace.join("file.txt"), b"uncommitted work").expect("write uncommitted");
+
+    let home = temp.path().join("flash-home");
+    fs::create_dir_all(&home).expect("create home");
+    let vault = Vault::create(&vault_path(&home, &workspace).expect("vault path")).expect("vault");
+    let save = |label: &str| {
+        checkpoint(
+            &vault,
+            &workspace,
+            SnapshotKind::Guard,
+            Some(label.to_string()),
+        )
+        .expect("guard");
+    };
+    save("guard: git reset --hard HEAD");
+    git(&workspace, &["reset", "--hard", "HEAD"]);
+    // The shapes Claude Code 2.1 runs in the background.
+    save(
+        "guard: git -c core.askPass= -c core.alternateRefsCommand=f() {\n git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f -c core.fsmonitor= config --includes -z --show-scope --list",
+    );
+    save("guard: git -c core.fsmonitor= -c core.hooksPath=/dev/null log -n 1000 --name-only -z");
+    save("guard: git -c core.fsmonitor= -c core.hooksPath=/dev/null config --includes -z --list");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_flash"))
+        .current_dir(&workspace)
+        .env("FLASH_HOME", &home)
+        .args(["undo", "--yes"])
+        .output()
+        .expect("run flash undo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert_eq!(
+        fs::read(workspace.join("file.txt")).expect("read file"),
+        b"uncommitted work",
+        "{stdout}"
+    );
+}
+
+#[test]
 fn undo_does_not_skip_a_read_only_guard_that_has_changes_to_restore() {
     let temp = tempdir().expect("temp dir");
     let workspace = temp.path().join("repo");

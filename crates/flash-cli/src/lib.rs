@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 pub mod agent_hooks;
+mod agent_process;
 mod alerts;
 mod backfill;
 mod bypass;

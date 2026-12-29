@@ -49,12 +49,8 @@ fn run_restore(
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
-    let vault = Vault::open(&project::vault_path(&home, &workspace)?).with_context(|| {
-        format!(
-            "project {} is not protected; run `flash on` there",
-            workspace.display()
-        )
-    })?;
+    let vault = Vault::open(&project::vault_path(&home, &workspace)?)
+        .with_context(|| super::not_protected::message(&home, &workspace))?;
 
     let (id, paths) = resolve_snapshot(&vault, targets, at)?;
     let note = paired_note(&vault, id);

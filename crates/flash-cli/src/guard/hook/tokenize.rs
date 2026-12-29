@@ -27,6 +27,17 @@ pub(super) struct Tokens {
     pub(super) opaque: bool,
 }
 
+/// The words of `line` if it is one command, with nothing substituted and no
+/// output sent to a file.
+pub(in crate::guard::hook) fn plain_command(line: &str) -> Option<Vec<String>> {
+    let mut tokens = tokenize(line);
+    if tokens.opaque || tokens.commands.len() != 1 {
+        return None;
+    }
+    let command = tokens.commands.pop()?;
+    (command.subs.is_empty() && !command.writes).then_some(command.words)
+}
+
 pub(super) fn tokenize(input: &str) -> Tokens {
     let mut tokenizer = Tokenizer {
         chars: input.chars().collect(),

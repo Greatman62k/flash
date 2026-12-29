@@ -50,6 +50,19 @@ impl Sparse {
     }
 }
 
+/// Whether saving `path` could be refused for its holes. `path` must be a
+/// regular file: opening a FIFO would wait for a writer.
+pub fn has_refused_holes(path: &Path) -> Result<bool> {
+    let failed = |source| Error::Io {
+        action: "inspect",
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(failed)?;
+    let len = file.metadata().map_err(failed)?.len();
+    Ok(inspect(&mut file, len, path)?.is_some())
+}
+
 /// One answer from a hole map, in the terms of `lseek`'s `SEEK_DATA` and
 /// `SEEK_HOLE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

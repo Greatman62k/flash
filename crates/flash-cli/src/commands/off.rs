@@ -41,7 +41,7 @@ fn run_off() -> Result<()> {
         "Turn protection OFF for {}? Git commands there will run with no checkpoint. [y/N] ",
         workspace.display()
     );
-    if !confirm::ask(&prompt).context("`flash off`")? {
+    if !confirm::ask_person(&prompt).context("`flash off`")? {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: protection stays on"))?;
         return Ok(());
     }

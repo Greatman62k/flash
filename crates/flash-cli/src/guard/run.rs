@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use flash_engine::vault::quota;
 use flash_engine::{ObjectId, SnapshotKind, Vault, checkpoint};
 
 use crate::enrolled;
@@ -343,6 +344,9 @@ pub(crate) fn guarded_steps(
             )
         })
         .context("checkpoint of the main repository failed; Git was not run")?;
+        // Not a guard save, so ask here whether it filled that vault.
+        quota::ensure_under_limit(&linked.main_vault)
+            .context("the save of the main repository filled its vault; Git was not run")?;
         let snapshot = progress_line::watch(&what, || {
             checkpoint(
                 &vault,

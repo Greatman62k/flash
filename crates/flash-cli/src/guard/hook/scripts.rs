@@ -58,17 +58,10 @@ fn follow(line: &str, cwd: &Path, depth: usize, found: &mut Vec<Script>) {
             end: scan.end,
             // Only a warning worth giving: many scripts `cd` to a variable
             // and delete nothing.
-            lost: scan.lost && scan.runs.iter().any(|run| removes(&run.program)),
+            lost: scan.lost && scan.runs.iter().any(|run| parse::removes(&run.program)),
         });
         follow(&body, &named.cwd, depth + 1, found);
     }
-}
-
-fn removes(program: &str) -> bool {
-    matches!(
-        program,
-        "rm" | "rmdir" | "mv" | "truncate" | "shred" | "rsync" | "dd"
-    )
 }
 
 fn read(named: &ScriptRef) -> Option<(PathBuf, String)> {

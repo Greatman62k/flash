@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 use super::GitInvocation;
 
+#[path = "flash_call.rs"]
+mod flash_call;
+#[path = "folders.rs"]
+mod folders;
 #[path = "named.rs"]
 mod named;
 #[path = "read_only.rs"]
@@ -14,13 +18,16 @@ mod tokenize;
 #[path = "wrappers.rs"]
 mod wrappers;
 
+use folders::Folders;
+pub(super) use folders::removes;
 use named::Mentions;
 pub(super) use named::{Reach, matches, paths_in, reached, wildcard};
 pub(super) use read_only::is_read_only;
 use read_only::program_only_reads;
+pub(super) use tokenize::plain_command;
 use tokenize::tokenize;
 pub(super) use wrappers::expand;
-use wrappers::{Unwrapped, basename, is_assignment, resolve_dir, unwrap_wrappers};
+use wrappers::{Unwrapped, basename, is_assignment, unwrap_wrappers};
 
 const MAX_SHELL_DEPTH: usize = 8;
 
@@ -35,12 +42,16 @@ pub(super) struct Found {
     pub(super) git: Vec<GitInvocation>,
     /// It runs a `flash` command that weakens protection.
     pub(super) switches_off: bool,
+    /// What the line has set so far.
+    values: flash_call::Values,
     /// Every directory a command of the line runs in.
     pub(super) dirs: Vec<PathBuf>,
     /// The directory the shell is left in.
     pub(super) end: PathBuf,
     /// A `cd` or `pushd` goes somewhere the line does not spell out.
     pub(super) lost: bool,
+    /// Something is removed or overwritten after such a `cd`.
+    pub(super) lost_removal: bool,
     /// The paths the line names, which may be in another project.
     pub(super) mentions: Mentions,
     /// Each program the line runs, with what it is given.
@@ -136,10 +147,7 @@ impl Found {
 
 pub(super) fn scan(command: &str, cwd: &Path) -> Found {
     let mut out = Found::default();
-    let mut state = ShellState {
-        cwd: normalize_cwd(cwd),
-        dir_stack: Vec::new(),
-    };
+    let mut state = Folders::new(normalize_cwd(cwd));
     out.runs_in(&state.cwd);
     parse_into(command, &mut state, &mut out, 0);
     out.end = state.cwd;
@@ -204,11 +212,6 @@ const GIT_READERS: &[&str] = &[
     "version",
 ];
 
-struct ShellState {
-    cwd: PathBuf,
-    dir_stack: Vec<PathBuf>,
-}
-
 pub(super) struct SimpleCommand {
     pub(super) words: Vec<String>,
     pub(super) subs: Vec<String>,
@@ -230,7 +233,7 @@ fn normalize_cwd(cwd: &Path) -> PathBuf {
         .unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-fn parse_into(input: &str, state: &mut ShellState, out: &mut Found, depth: usize) {
+fn parse_into(input: &str, state: &mut Folders, out: &mut Found, depth: usize) {
     if depth > MAX_SHELL_DEPTH {
         return;
     }
@@ -241,12 +244,9 @@ fn parse_into(input: &str, state: &mut ShellState, out: &mut Found, depth: usize
     }
 }
 
-fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Found, depth: usize) {
+fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found, depth: usize) {
     for inner in &command.subs {
-        let mut child = ShellState {
-            cwd: state.cwd.clone(),
-            dir_stack: Vec::new(),
-        };
+        let mut child = state.clone();
         parse_into(inner, &mut child, out, depth + 1);
     }
     out.runs_in(&state.cwd);
@@ -254,6 +254,7 @@ fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Fou
     while start < command.words.len() && is_assignment(&command.words[start]) {
         start += 1;
     }
+    flash_call::remember(&mut out.values, &command.words);
     let words = &command.words[start..];
     let reads = program_only_reads(command, depth);
     out.mentions.note_around(command, start, reads, &state.cwd);
@@ -264,55 +265,21 @@ fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Fou
     {
         out.ran("?", std::slice::from_ref(program), &state.cwd, reads);
     }
+    match state.follow(command, start) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(()) => {
+            out.lost = true;
+            return;
+        }
+    }
     let Some(first) = words.first() else {
+        out.lost_removal |= state.unknown && !command.outputs.is_empty();
         return;
     };
-    match basename(first) {
-        "cd" => {
-            match cd_target(words) {
-                Some("-") => {}
-                Some(target) => {
-                    if let Some(path) = resolve_dir(&state.cwd, target) {
-                        state.cwd = path;
-                    } else {
-                        out.lost |= unspelt(command, target);
-                    }
-                }
-                None => {
-                    if let Some(home) = std::env::var_os("HOME")
-                        && let Ok(path) = PathBuf::from(home).canonicalize()
-                    {
-                        state.cwd = path;
-                    }
-                }
-            }
-            return;
-        }
-        "pushd" => {
-            state.dir_stack.push(state.cwd.clone());
-            if let Some(target) = cd_target(words)
-                && target != "-"
-            {
-                if let Some(path) = resolve_dir(&state.cwd, target) {
-                    state.cwd = path;
-                } else {
-                    out.lost |= unspelt(command, target);
-                }
-            }
-            return;
-        }
-        "popd" => {
-            if let Some(path) = state.dir_stack.pop() {
-                state.cwd = path;
-            }
-            return;
-        }
-        _ => {}
-    }
-    out.mentions.fed |= words
-        .iter()
-        .any(|word| matches!(basename(word), "xargs" | "parallel"));
-    match unwrap_wrappers(words, &state.cwd) {
+    out.mentions.fed |= words.iter().any(|word| is_feeder(word));
+    let named = flash_call::program_words(&out.values, words);
+    match unwrap_wrappers(&named, &state.cwd) {
         Some(Unwrapped::Exec { name, args, cwd }) => {
             out.runs_in(&cwd);
             let mut line = vec![name.clone()];
@@ -327,12 +294,13 @@ fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Fou
             out.mentions.note(&args, reads || git, &cwd);
             if !HOLDERS.contains(&words[0].as_str()) {
                 out.ran(&name, &args, &cwd, reads || git);
+                out.lost_removal |= state.unknown
+                    && (folders::removes_here(basename(&name), &args)
+                        || !command.outputs.is_empty());
             }
             if base == "flash" {
-                let subcommand = args.iter().find(|arg| !arg.starts_with('-'));
-                out.switches_off |= subcommand.is_some_and(|word| {
-                    matches!(word.as_str(), "off" | "allow-once" | "uninstall")
-                });
+                let fed = !command.subs.is_empty() || words.iter().any(|word| is_feeder(word));
+                out.switches_off |= flash_call::weakens(&out.values, &args, fed);
             } else if base == "git" {
                 out.git.push(GitInvocation {
                     args: args.into_iter().map(OsString::from).collect(),
@@ -347,15 +315,16 @@ fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Fou
                 });
             }
         }
-        Some(Unwrapped::Shell { command, cwd }) => {
+        Some(Unwrapped::Shell {
+            command: inner,
+            cwd,
+        }) => {
             // `sh -c 'rm "$1"' _ /path` names its target outside the script.
             out.mentions.note(&words[1..], reads, &cwd);
             out.runs_in(&cwd);
-            let mut child = ShellState {
-                cwd,
-                dir_stack: Vec::new(),
-            };
-            parse_into(&command, &mut child, out, depth + 1);
+            let before = &command.words[..start];
+            let mut child = state.child(cwd, before);
+            parse_into(&inner, &mut child, out, depth + 1);
         }
         Some(Unwrapped::Eval { command }) => {
             parse_into(&command, state, out, depth + 1);
@@ -369,16 +338,7 @@ fn handle_command(command: &SimpleCommand, state: &mut ShellState, out: &mut Fou
     }
 }
 
-/// Whether the shell fills in `target`, so its folder cannot be told from here.
-/// A folder that is merely not there yet is not one of these.
-fn unspelt(command: &SimpleCommand, target: &str) -> bool {
-    target.is_empty() || !command.subs.is_empty() || target.contains(['$', '`', '*', '?'])
-}
-
-fn cd_target(words: &[String]) -> Option<&str> {
-    let mut index = 1;
-    if words.get(index).is_some_and(|word| word == "--") {
-        index += 1;
-    }
-    words.get(index).map(String::as_str)
+/// A program that hands what it reads to another as arguments.
+fn is_feeder(word: &str) -> bool {
+    matches!(basename(word), "xargs" | "parallel")
 }

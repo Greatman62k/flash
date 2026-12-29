@@ -494,3 +494,22 @@ common V2 setups, a fresh install and a project with its own agents, with no hoo
   what it changed, and `flash uninstall` undoes it.
 - Project agents are hooked by `flash on`, an explicit request to protect that project, after the baseline is saved.
   The committed command does nothing where the Flash binary is absent.
+
+- Restores are no longer refused for the vault size limit (proposed after a break test on v0.1.1). The save before a guarded command can itself take the vault past the limit; the command then ran and `flash undo` was refused until a person raised the limit. The limit still refuses new saves, so later guarded commands stay blocked. A restore's safety copy may take the vault further past the limit; the disk free-space floor still applies.
+
+- A project stuck on an unreadable or sparse file may be unstuck by an agent, without deleting anything: `mv -n` to a free name outside every project on the same disk (a rename). `rm` stays blocked for both, since no snapshot holds their content. Locked folders stay for a person to unlock: an agent doing it would gain read access that someone had removed.
+
+- Commands that weaken protection are refused below a process that has run a Flash hook (`agents` in the Flash home). The hook's text check cannot see into scripts, pipes or program code, and `CLAUDECODE` can be unset. Reading the processes above needs no list of agent names. It does not stop direct file writes; only a boundary the agent's user cannot cross would.
+
+- The save that fills a vault no longer lets its command run (`checkpoint/gate.rs`). A save in front of a command is
+  measured again once stored; at or over the limit it is kept as a `manual` snapshot labelled `not run:`, so `flash log`
+  and `flash restore` have it and `flash undo` still reverses the command before. Discarding it was the other choice and
+  was rejected: it is a good copy of the work, and restores are allowed over the limit. Refusing before writing would need
+  the size of a save before making it. An agent may also no longer set a first or lower limit from a script: the hook
+  already refused the plain command, and `flash limit` now refuses it by the same test as raising one. A script that
+  writes `MAX_BYTES` itself is not stopped.
+
+- `cd "$D"` is followed in the agent hooks using the values the line itself sets (`guard/hook/folders.rs`). The process
+  environment is not used: it may differ from the shell the command runs in, and a wrong folder is worse than a known
+  unknown. An unknown folder followed by a removal warns and does not block, as for jumps and `chdir` in programs,
+  because `cd "$(git rev-parse --show-toplevel)" && rm -rf target` is ordinary.

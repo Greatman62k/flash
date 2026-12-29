@@ -20,9 +20,46 @@ pub fn ask(prompt: &str) -> Result<bool> {
     ask_terminal(prompt)
 }
 
+/// Like [`ask`], for a change that weakens protection: an agent session may not
+/// answer, even through a terminal.
+pub fn ask_person(prompt: &str) -> Result<bool> {
+    refuse_an_agent()?;
+    ask(prompt)
+}
+
+pub(crate) fn agent_session() -> bool {
+    agent_sign().is_some()
+}
+
+pub(crate) fn refuse_an_agent() -> Result<()> {
+    if let Some(sign) = agent_sign() {
+        bail!("{NEEDS_PERSON} ({sign})");
+    }
+    Ok(())
+}
+
+/// How we know an agent started this. A caller can unset the variable or detach
+/// from its parents, so both signs are friction.
+fn agent_sign() -> Option<&'static str> {
+    // A test's stand-in terminal stands in for the person too, so the suite
+    // runs the same when an agent runs it.
+    #[cfg(feature = "test-seams")]
+    if std::env::var_os("FLASH_TEST_TTY").is_some_and(|path| !path.is_empty()) {
+        return None;
+    }
+    // Claude Code sets this in every command it runs.
+    if std::env::var_os("CLAUDECODE").is_some_and(|value| !value.is_empty()) {
+        return Some("CLAUDECODE is set, so an agent started this");
+    }
+    crate::trust::trusted_home()
+        .is_ok_and(|home| crate::agent_process::started_by_agent(&home.path))
+        .then_some("an agent started this; run it from a terminal the agent did not start")
+}
+
 /// Refuse unless a controlling terminal is available, without prompting.
 /// Used by flags that skip a prompt but still require a person at a terminal.
 pub fn require_terminal() -> Result<()> {
+    refuse_an_agent()?;
     if terminal_available() {
         Ok(())
     } else {

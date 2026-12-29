@@ -56,12 +56,11 @@ pub(crate) fn ensure_free_space(path: &Path, kind: SnapshotKind) -> Result<()> {
     Ok(())
 }
 
-/// Whether `vault` can take the safety copy a restore needs: the disk floor and
-/// the vault's size limit. For a caller that changes something else before the
+/// Whether `vault` can take the safety copy a restore needs: the disk floor. The
+/// vault's size limit does not apply to a restore. For a caller that changes something else before the
 /// restore and must not start if the restore would be refused.
 pub fn ensure_restore_possible(vault: &Vault) -> Result<()> {
-    ensure_free_space(vault.root(), SnapshotKind::PreRestore)?;
-    crate::vault::quota::ensure_under_limit(vault)
+    ensure_free_space(vault.root(), SnapshotKind::PreRestore)
 }
 
 #[cfg(test)]
