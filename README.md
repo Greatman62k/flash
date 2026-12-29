@@ -13,7 +13,7 @@ so you can get it back with one command.
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-lightgrey)
 ![Local only](https://img.shields.io/badge/runs-100%25%20local-brightgreen)
 
-<img src="docs/media/undo.gif" alt="An agent runs git reset --hard and loses uncommitted work; flash undo brings it back" width="820">
+<img src="docs/media/undo.gif" alt="An agent runs git checkout . and loses uncommitted work; flash undo brings it back" width="820">
 
 <sub>Real output from a real Flash session. See <a href="docs/media/README.md">how these GIFs are made</a>.</sub>
 
@@ -170,7 +170,7 @@ flash doctor
 
 `flash on` saves a first copy of your project. `flash doctor` checks your setup.
 
-### If an AI agent or Git deletes your work
+### If a guarded Git command deletes your work
 
 In the same project folder, type:
 
@@ -180,8 +180,21 @@ flash undo
 
 Flash shows what will change and asks first. Type `y` and press **Enter**.
 
-`flash undo` only reverses the **last** command Flash saved before. For an older one, use `flash log` and
-`flash restore` (below).
+`flash undo` reverses only the **last guarded Git command** and returns the whole workspace to its state before
+that command. Use it only when that is the command you want to reverse: it can remove commits and edits made
+after the checkpoint.
+
+### If plain `rm` or a script deletes a file
+
+Use the file history to find a saved version from before the deletion, then restore only that path:
+
+```sh
+flash log app.py
+flash restore ID app.py
+```
+
+Replace `app.py` with the deleted path and `ID` with the snapshot ID from before it was deleted. This keeps
+later work in other files. `flash restore` shows what will change and asks first.
 
 ### To choose exactly what comes back
 
@@ -261,14 +274,12 @@ More detail, including pinning versions and containers: [docs/INSTALL.md](docs/I
 
 ```mermaid
 flowchart TD
-    A["Lost work"] --> B{"Was it the last risky Git command?"}
+    A["Lost work"] --> B{"Was it the last guarded Git command?"}
     B -- "Yes" --> C["flash undo"]
-    B -- "No" --> D{"Do you know roughly when it was fine?"}
-    D -- "Yes" --> E["flash restore --at TIME path"]
-    D -- "No" --> F["flash log, pick a snapshot, flash restore ID"]
+    B -- "No" --> D["flash log PATH, pick a version before the loss"]
+    D --> E["flash restore ID PATH"]
     C --> G["The state before the restore is saved first, so a restore can be undone too"]
     E --> G
-    F --> G
 ```
 
 ```sh

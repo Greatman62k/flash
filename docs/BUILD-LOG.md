@@ -541,3 +541,13 @@ protection, and restore preflight, alongside the risky-Git control. Each config 
 test-name checker and strict CALM validation. Local checker run passed all 21 named tests; strict CALM CLI 1.78.1
 validation passed with the checked-in URL map, and `docify` regenerated the site. Not verified: GitHub Actions for
 this change or non-Ubuntu CALM CLI behavior.
+
+## 2026-12-29 — Distinguish undo from recovery after a plain delete
+
+Agent: Codex. Model: GPT-6. Updated the README, install guide, recovery guide, and generated agent instructions so
+`flash undo` is recommended for reversing the last guarded Git command, while a plain `rm` or script deletion is
+recovered with `flash log <path>` and `flash restore <id> <path>`. The documentation warns that undo restores the
+whole workspace to the pre-command state and can remove later commits or edits. Updated the README alt text for
+`undo.gif` to describe `git checkout .`; included the refreshed GIFs in `docs/media/`. The focused instruction test
+failed before the wording change and passed afterwards. `make check` passed locally on Linux. Not verified: macOS,
+CI for this change, or a fresh real-user recording of the media.

@@ -65,7 +65,8 @@ Paste the block printed by `flash agent-instructions` into your `AGENTS.md` or `
 ## Flash
 
 This machine uses Flash to protect the workspace.
-- If you delete or overwrite work by mistake, run `flash undo --yes`.
+- Use `flash undo --yes` only to reverse the last guarded Git command; it restores the whole workspace to its pre-command state and may remove later commits or edits.
+- For a plain `rm` or script deletion, use `flash log <path>` to find the version from before it, then `flash restore <id> <path>` to restore only that path.
 - If `flash undo` says `nothing to undo` after a read-only Git command, run the `flash restore <id> --yes` command it prints.
 - For older state or chained destructive commands, run `flash log` and `flash restore <id> --yes` (or `--to <dir>`). Restoring an earlier checkpoint restores the whole workspace to that point.
 - Before risky operations outside Git (for example `rm`), run `flash checkpoint`.
@@ -85,4 +86,4 @@ non-zero exit code.
 
 ## Agent incident response
 
-If an agent deletes or overwrites work by mistake, it may run `flash undo --yes` as the agent instructions above say; `flash undo` always saves a pre-restore snapshot first. For anything else — damage it did not cause, a checkpoint it cannot identify, or changes already accepted by a remote Git host — it should stop making changes and show the user `flash status` and `flash log`, leaving recovery to the user. Agents must not call `flash off`, create `DISABLED`/`ALLOW_ONCE` markers, or use `flash allow-once` or `flash limit` to get past a block. A local checkpoint cannot recover remote Git-host changes or writes that never reached the timeline.
+If an agent's last guarded Git command caused the loss, it may run `flash undo --yes`; `flash undo` saves a pre-restore snapshot first but restores the whole workspace to the state before that Git command. For a plain `rm` or script deletion, it should use `flash log <path>` and `flash restore <id> <path>` so later work elsewhere stays intact. For anything else — damage it did not cause, a checkpoint it cannot identify, or changes already accepted by a remote Git host — it should stop making changes and show the user `flash status` and `flash log`, leaving recovery to the user. Agents must not call `flash off`, create `DISABLED`/`ALLOW_ONCE` markers, or use `flash allow-once` or `flash limit` to get past a block. A local checkpoint cannot recover remote Git-host changes or writes that never reached the timeline.

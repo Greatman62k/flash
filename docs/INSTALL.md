@@ -45,7 +45,7 @@ flash doctor
 
 `flash on` saves a first copy of your project. `flash doctor` checks your setup.
 
-### If an AI agent or Git deletes your work
+### If a guarded Git command deletes your work
 
 In the same project folder, type:
 
@@ -55,7 +55,21 @@ flash undo
 
 Flash shows what will change and asks first. Type `y` and press **Enter**.
 
-`flash undo` only reverses the **last** risky Git command.
+`flash undo` reverses only the **last guarded Git command** and returns the whole workspace to its state before
+that command. Use it only when that is the command you want to reverse: it can remove commits and edits made
+after the checkpoint.
+
+### If plain `rm` or a script deletes a file
+
+Use the file history to find a saved version from before the deletion, then restore only that path:
+
+```sh
+flash log app.py
+flash restore ID app.py
+```
+
+Replace `app.py` with the deleted path and `ID` with the snapshot ID from before it was deleted. This keeps
+later work in other files. `flash restore` shows what will change and asks first.
 
 ### To choose exactly what comes back
 

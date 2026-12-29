@@ -94,7 +94,9 @@ fn agent_instructions_print_markdown_without_ansi() {
         .expect("run flash agent-instructions");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("flash undo --yes"), "{stdout}");
+    assert!(stdout.contains("last guarded Git command"), "{stdout}");
+    assert!(stdout.contains("flash log <path>"), "{stdout}");
+    assert!(stdout.contains("flash restore <id> <path>"), "{stdout}");
     assert!(stdout.contains("flash restore <id> --yes"), "{stdout}");
     assert!(stdout.contains("flash run -- <command>"), "{stdout}");
     assert!(stdout.contains("/usr/bin/git"), "{stdout}");

@@ -22,6 +22,18 @@ been reversed, running `undo` again says nothing to undo and points at earlier c
 earlier checkpoint with `flash restore` restores the whole workspace to that point, so it can recover
 several chained destructive commands at once.
 
+## A plain delete or script change
+
+For a plain `rm` or a script that deletes a file, use the file history and restore only that path:
+
+```sh
+flash log path/to/file
+flash restore <id> path/to/file
+```
+
+Choose a snapshot from before the deletion. `flash undo` reverses the last guarded Git command, so using it
+for a plain deletion can roll back later commits and edits along with that command's checkpoint.
+
 
 If protection was switched off after that snapshot and back on (`flash off`, then `flash on`), guarded
 commands run in between took no snapshot, so restoring it would also throw away that work. `undo` then
