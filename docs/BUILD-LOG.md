@@ -528,6 +528,7 @@ patch was applied; the test results included with the patch were not independent
 
 Agent: Codex. Model: GPT-6. Simplified the equivalent known-value expression in the agent shell-folder parser to one
 outer negation. Added the CALM 1.4 architecture model, its risky-Git checkpoint control documents, a local URL map,
-and the generated documentation site. Local `make check` passed on Linux. CALM CLI 1.78.1 strict validation passed
+and the generated documentation site. The control includes `flash allow-once`: a terminal-approved, logged approval
+lets only the next blocked Git command run without a checkpoint. Local `make check` passed on Linux. CALM CLI 1.78.1 strict validation passed
 with `calm/url-to-local-file-mapping.json`; without the mapping, the CLI rejects the repo-relative control URLs.
 `docify` completed. Not verified: macOS or CI for this commit.

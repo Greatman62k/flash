@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Flash checkpoint before risky Git commands",
-  "description": "A risky Git command reaching the Flash guard while protection is on runs only after its guard snapshot is committed.",
+  "description": "Normally, a risky Git command reaching the Flash guard while protection is on runs only after its guard snapshot is committed. If checkpointing fails, the command is blocked unless a person approved flash allow-once at a terminal. That approval lets the next Git command whose checkpoint fails run without a checkpoint, and is consumed once.",
   "type": "object",
   "properties": {
     "control-id": {
@@ -23,7 +23,46 @@
       "type": "string"
     },
     "failure-behavior": {
-      "const": "block-command"
+      "enum": [
+        "block-command",
+        "block-unless-one-time-allow"
+      ]
+    },
+    "one-time-allow": {
+      "type": "object",
+      "properties": {
+        "requires-person-at-terminal": {
+          "const": true
+        },
+        "applies-to": {
+          "const": "next-git-command-whose-checkpoint-fails"
+        },
+        "checkpoint": {
+          "const": "none"
+        },
+        "consumed-on-use": {
+          "const": true
+        },
+        "approval-logged-before-effect": {
+          "const": true
+        },
+        "use-event": {
+          "const": "best-effort"
+        },
+        "only-after-checkpoint-failure": {
+          "const": true
+        }
+      },
+      "required": [
+        "requires-person-at-terminal",
+        "applies-to",
+        "checkpoint",
+        "consumed-on-use",
+        "approval-logged-before-effect",
+        "use-event",
+        "only-after-checkpoint-failure"
+      ],
+      "additionalProperties": false
     },
     "evidence": {
       "type": "array",
@@ -41,6 +80,7 @@
     "precondition",
     "requirement",
     "failure-behavior",
+    "one-time-allow",
     "evidence"
   ],
   "additionalProperties": false

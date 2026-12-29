@@ -50,7 +50,7 @@
       ],
       "controls": {
         "checkpoint-before-risky-git": {
-          "description": "A risky Git command that reaches the guard with protection on runs only after a guard snapshot is committed.",
+          "description": "A risky Git command that reaches the guard with protection on runs only after a guard snapshot is committed. If checkpointing fails, the command is blocked unless a person approved flash allow-once; that approval lets the next Git command whose checkpoint fails run without a checkpoint, once.",
           "requirements": [
             {
               "requirement-url": "calm/controls/checkpoint-before-risky-git.requirement.json",

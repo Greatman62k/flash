@@ -53,7 +53,7 @@ classDef highlight fill:#f2bbae;
 ## Controls
 ### Checkpoint Before Risky Git
 
-A risky Git command that reaches the guard with protection on runs only after a guard snapshot is committed.
+A risky Git command that reaches the guard with protection on runs only after a guard snapshot is committed. If checkpointing fails, the command is blocked unless a person approved flash allow-once; that approval lets the next Git command whose checkpoint fails run without a checkpoint, once.
 
 <div class="table-container">
     <table>
@@ -90,7 +90,7 @@ A risky Git command that reaches the guard with protection on runs only after a 
                         <tr>
                             <td><b>Description</b></td>
                             <td>
-                                Protected Git commands are checkpointed before Flash invokes the system Git binary.
+                                Protected Git commands are checkpointed before Flash invokes the system Git binary. If checkpointing fails, the command is blocked unless a person explicitly approved flash allow-once.
                                     </td>
                         </tr>
                         <tr>
@@ -114,13 +114,65 @@ A risky Git command that reaches the guard with protection on runs only after a 
                         <tr>
                             <td><b>Failure Behavior</b></td>
                             <td>
-                                block-command
+                                block-unless-one-time-allow
                                     </td>
+                        </tr>
+                        <tr>
+                            <td><b>One Time Allow</b></td>
+                            <td>
+                                <table class="nested-table">
+                                        <tbody>
+                                        <tr>
+                                            <td><b>Requires Person At Terminal</b></td>
+                                            <td>
+                                                true
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Applies To</b></td>
+                                            <td>
+                                                next-git-command-whose-checkpoint-fails
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Checkpoint</b></td>
+                                            <td>
+                                                none
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Consumed On Use</b></td>
+                                            <td>
+                                                true
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Approval Logged Before Effect</b></td>
+                                            <td>
+                                                true
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Use Event</b></td>
+                                            <td>
+                                                best-effort
+                                                    </td>
+                                        </tr>
+                                        <tr>
+                                            <td><b>Only After Checkpoint Failure</b></td>
+                                            <td>
+                                                true
+                                                    </td>
+                                        </tr>
+                                        </tbody>
+                                    </table>
+                            </td>
                         </tr>
                         <tr>
                             <td><b>Evidence</b></td>
                             <td>
                                 crates/flash-cli/src/guard/run.rs,
+                                crates/flash-cli/src/commands/allow_once.rs,
                                 crates/flash-engine/src/checkpoint.rs,
                                 crates/flash-cli/tests/guard.rs
                             </td>
