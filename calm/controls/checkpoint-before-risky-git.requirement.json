@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Flash checkpoint before risky Git commands",
+  "description": "A risky Git command reaching the Flash guard while protection is on runs only after its guard snapshot is committed.",
+  "type": "object",
+  "properties": {
+    "control-id": {
+      "const": "checkpoint-before-risky-git"
+    },
+    "name": {
+      "const": "Checkpoint before risky Git commands"
+    },
+    "description": {
+      "type": "string"
+    },
+    "protected-state": {
+      "const": "on"
+    },
+    "precondition": {
+      "type": "string"
+    },
+    "requirement": {
+      "type": "string"
+    },
+    "failure-behavior": {
+      "const": "block-command"
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "control-id",
+    "name",
+    "description",
+    "protected-state",
+    "precondition",
+    "requirement",
+    "failure-behavior",
+    "evidence"
+  ],
+  "additionalProperties": false
+}

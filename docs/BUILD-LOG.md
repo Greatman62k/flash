@@ -523,3 +523,11 @@ Patch supplied by the owner; per-task agent/model attribution and test-first chr
 recorded. It follows shell folder changes through variables assigned on the same command line and warns when a
 destructive command's destination cannot be determined. The patch includes related tests. Tests were not run when this
 patch was applied; the test results included with the patch were not independently verified here.
+
+## 2026-12-29 — CALM model and boolean simplification
+
+Agent: Codex. Model: GPT-6. Simplified the equivalent known-value expression in the agent shell-folder parser to one
+outer negation. Added the CALM 1.4 architecture model, its risky-Git checkpoint control documents, a local URL map,
+and the generated documentation site. Local `make check` passed on Linux. CALM CLI 1.78.1 strict validation passed
+with `calm/url-to-local-file-mapping.json`; without the mapping, the CLI rejects the repo-relative control URLs.
+`docify` completed. Not verified: macOS or CI for this commit.

@@ -1,0 +1,929 @@
+{
+  "$schema": "https://calm.finos.org/release/1.4/meta/calm.json",
+  "unique-id": "flash",
+  "name": "Flash",
+  "description": "Safety net for coding agents on Linux and macOS.",
+  "metadata": [
+    {
+      "traced-at-commit": "9eadaef"
+    }
+  ],
+  "nodes": [
+    {
+      "unique-id": "developer",
+      "node-type": "actor",
+      "name": "Developer",
+      "description": "Runs Git, Flash commands and recovers work."
+    },
+    {
+      "unique-id": "coding-agent",
+      "node-type": "actor",
+      "name": "Coding agent",
+      "description": "Runs shell commands and edits files; calls hooks or plugins that setup installed."
+    },
+    {
+      "unique-id": "flash",
+      "node-type": "system",
+      "name": "Flash",
+      "description": "One binary. argv[0] picks the role: git = guard, rm or mv = shim, otherwise CLI (which includes hook and daemon).",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/lib.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "git-guard",
+      "node-type": "service",
+      "name": "Git guard",
+      "description": "Resolves aliases, classifies the command and checks for Git hooks. Safe commands pass through. Risky ones are checkpointed; on failure the command is blocked unless a one-time allow is set. With protection off, it records the run and proceeds. May auto-enroll a project.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/guard/run.rs",
+            "crates/flash-cli/src/guard/rules.rs",
+            "crates/flash-cli/src/guard/aliases.rs"
+          ]
+        }
+      ],
+      "controls": {
+        "checkpoint-before-risky-git": {
+          "description": "A risky Git command that reaches the guard with protection on runs only after a guard snapshot is committed.",
+          "requirements": [
+            {
+              "requirement-url": "calm/controls/checkpoint-before-risky-git.requirement.json",
+              "config-url": "calm/controls/checkpoint-before-risky-git.config.json"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler",
+      "node-type": "service",
+      "name": "flash hook",
+      "description": "Runs in a worker process so a crash becomes a refusal. Reads the agent payload, refuses plain attempts to disable Flash, and saves affected projects before non-read-only commands and edits, Git or not. Also copies at-risk files outside projects.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/commands/hook.rs",
+            "crates/flash-cli/src/commands/hook_worker.rs",
+            "crates/flash-cli/src/guard/hook/save.rs",
+            "crates/flash-cli/src/guard/hook/switch_off.rs",
+            "crates/flash-cli/src/commands/hook_home.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "agent-adapters",
+      "node-type": "service",
+      "name": "Agent adapters",
+      "description": "Per-agent config install and payload parsing for hooks and plugins.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/agent_hooks.rs",
+            "crates/flash-cli/src/agent_hooks/adapters.rs",
+            "crates/flash-cli/src/agent_hooks/plugins.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "shims",
+      "node-type": "service",
+      "name": "rm and mv shims",
+      "description": "Under flash run only. Checkpoint, then run the real tool; block if the save fails. With protection off, record the run and proceed. rm also copies files that are in no project.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/shim.rs",
+            "crates/flash-cli/src/commands/run.rs",
+            "crates/flash-cli/src/shim/outside.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "cli",
+      "node-type": "service",
+      "name": "CLI commands",
+      "description": "setup, on, off, checkpoint, log, restore, undo, status, doctor, uninstall.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/commands/mod.rs",
+            "crates/flash-cli/src/setup.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "daemon",
+      "node-type": "service",
+      "name": "Daemon",
+      "description": "One instance per Flash home. Watches enrolled projects, refreshes tracked files, runs hourly-scheduled cleanup, finishes first backups, writes a heartbeat and raises alerts.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/commands/daemon.rs",
+            "crates/flash-cli/src/alerts.rs",
+            "crates/flash-cli/src/backfill.rs",
+            "crates/flash-engine/src/watch.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "engine",
+      "node-type": "service",
+      "name": "flash-engine",
+      "description": "Library linked into the binary: scan, checkpoint, restore, watch, garbage collection. Writers take a per-vault lock.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-engine/src/lib.rs",
+            "crates/flash-engine/src/checkpoint.rs",
+            "crates/flash-engine/src/restore.rs",
+            "crates/flash-engine/src/vault/gc.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "vault",
+      "node-type": "database",
+      "name": "Project vaults",
+      "description": "Content-addressed snapshots, one vault per project. Snapshot kinds include guard, auto and manual.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-engine/src/vault/objects.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "home-copies",
+      "node-type": "database",
+      "name": "Outside-project copies",
+      "description": "Separate stores for files under the home folder and elsewhere; flash restore does not read them.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/home_files.rs",
+            "crates/flash-engine/src/kept.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "state",
+      "node-type": "data-asset",
+      "name": "Flash home state",
+      "description": "events.log, DISABLED and ALLOW_ONCE markers, real-git path, heartbeat, pair records, rescan and backfill marks. CLI and daemon coordinate through these files.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/events.rs",
+            "crates/flash-cli/src/project.rs",
+            "crates/flash-cli/src/pair.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "registry",
+      "node-type": "data-asset",
+      "name": "Home registration",
+      "description": "Kept outside the Flash home so FLASH_HOME cannot redirect the guard. Not a security boundary.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/trust.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "project",
+      "node-type": "data-asset",
+      "name": "Project files",
+      "description": "Working tree and .git, including uncommitted and ignored files."
+    },
+    {
+      "unique-id": "real-git",
+      "node-type": "service",
+      "name": "Real Git",
+      "description": "The system Git binary."
+    },
+    {
+      "unique-id": "service-manager",
+      "node-type": "service",
+      "name": "systemd or launchd",
+      "description": "Starts and restarts the daemon.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/service/systemd.rs",
+            "crates/flash-cli/src/service/launchd.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "unique-id": "os-alerts",
+      "node-type": "service",
+      "name": "Notifications and system log",
+      "description": "notify-send or osascript, and logger.",
+      "metadata": [
+        {
+          "source": [
+            "crates/flash-cli/src/notify.rs",
+            "crates/flash-cli/src/syslog.rs"
+          ]
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "flash-parts",
+      "relationship-type": {
+        "composed-of": {
+          "container": "flash",
+          "nodes": [
+            "git-guard",
+            "hook-handler",
+            "agent-adapters",
+            "shims",
+            "cli",
+            "daemon",
+            "engine",
+            "vault",
+            "home-copies",
+            "state"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "developer-uses",
+      "description": "Works in the project.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "developer",
+          "nodes": [
+            "git-guard",
+            "cli",
+            "shims",
+            "project"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "coding-agent-uses",
+      "description": "Runs tools and edits files.",
+      "relationship-type": {
+        "interacts": {
+          "actor": "coding-agent",
+          "nodes": [
+            "git-guard",
+            "hook-handler",
+            "shims",
+            "project"
+          ]
+        }
+      }
+    },
+    {
+      "unique-id": "git-guard--engine",
+      "description": "Checkpoint; two vaults for a linked worktree",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "git-guard"
+          },
+          "destination": {
+            "node": "engine"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "git-guard--real-git",
+      "description": "Probe config and run the command",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "git-guard"
+          },
+          "destination": {
+            "node": "real-git"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "git-guard--registry",
+      "description": "Find the trusted home",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "git-guard"
+          },
+          "destination": {
+            "node": "registry"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "git-guard--state",
+      "description": "Read real Git path, markers and heartbeat; record events",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "git-guard"
+          },
+          "destination": {
+            "node": "state"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--agent-adapters",
+      "description": "Parse payload, format allow or deny",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "agent-adapters"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--git-guard",
+      "description": "Apply Git rules to commands in a shell line",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "git-guard"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--engine",
+      "description": "Save before non-read-only calls; copy outside files",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "engine"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--registry",
+      "description": "Find the trusted home",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "registry"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--state",
+      "description": "Read markers; record events",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "state"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "shims--engine",
+      "description": "Checkpoint before rm or mv",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "shims"
+          },
+          "destination": {
+            "node": "engine"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "shims--registry",
+      "description": "Find the home",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "shims"
+          },
+          "destination": {
+            "node": "registry"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--engine",
+      "description": "Checkpoint, history, preview, restore",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "engine"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--agent-adapters",
+      "description": "Install and check hooks",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "agent-adapters"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--registry",
+      "description": "Register the home during setup",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "registry"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--state",
+      "description": "Write markers and events",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "state"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--service-manager",
+      "description": "Install and restart the service",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "service-manager"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "service-manager--daemon",
+      "description": "Run flash daemon",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "service-manager"
+          },
+          "destination": {
+            "node": "daemon"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "daemon--engine",
+      "description": "Watch, save, collect garbage",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "daemon"
+          },
+          "destination": {
+            "node": "engine"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "daemon--state",
+      "description": "Read projects, markers, events; write heartbeat",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "daemon"
+          },
+          "destination": {
+            "node": "state"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "daemon--real-git",
+      "description": "List tracked files",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "daemon"
+          },
+          "destination": {
+            "node": "real-git"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "daemon--os-alerts",
+      "description": "Raise alerts",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "daemon"
+          },
+          "destination": {
+            "node": "os-alerts"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "engine--project",
+      "description": "Read for snapshots; write on restore",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "engine"
+          },
+          "destination": {
+            "node": "project"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "engine--vault",
+      "description": "Store and verify snapshots",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "engine"
+          },
+          "destination": {
+            "node": "vault"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "engine--home-copies",
+      "description": "Store copies",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "engine"
+          },
+          "destination": {
+            "node": "home-copies"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "real-git--project",
+      "description": "Change files and refs",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "real-git"
+          },
+          "destination": {
+            "node": "project"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "git-guard--os-alerts",
+      "description": "Copy recorded events to the system log",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "git-guard"
+          },
+          "destination": {
+            "node": "os-alerts"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--os-alerts",
+      "description": "Copy recorded events to the system log",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "os-alerts"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "shims--os-alerts",
+      "description": "Copy recorded events to the system log",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "shims"
+          },
+          "destination": {
+            "node": "os-alerts"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--os-alerts",
+      "description": "Copy recorded events to the system log",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "os-alerts"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "shims--state",
+      "description": "Record unprotected runs",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "shims"
+          },
+          "destination": {
+            "node": "state"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "cli--real-git",
+      "description": "Diagnose Git setup; put branches back on a linked-worktree undo",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "cli"
+          },
+          "destination": {
+            "node": "real-git"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "hook-handler--real-git",
+      "description": "Resolve config and aliases, find the project",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "hook-handler"
+          },
+          "destination": {
+            "node": "real-git"
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "daemon--registry",
+      "description": "Find the trusted home",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "daemon"
+          },
+          "destination": {
+            "node": "registry"
+          }
+        }
+      }
+    }
+  ],
+  "flows": [
+    {
+      "unique-id": "risky-git",
+      "name": "Risky Git command",
+      "description": "Normal protected path through the wrapper. No daemon needed.",
+      "transitions": [
+        {
+          "relationship-unique-id": "git-guard--registry",
+          "sequence-number": 1,
+          "description": "Find home",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "git-guard--state",
+          "sequence-number": 2,
+          "description": "Read the real Git path",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "git-guard--real-git",
+          "sequence-number": 3,
+          "description": "Resolve config and aliases",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "git-guard--engine",
+          "sequence-number": 4,
+          "description": "Request checkpoint",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--project",
+          "sequence-number": 5,
+          "description": "Read files",
+          "direction": "destination-to-source"
+        },
+        {
+          "relationship-unique-id": "engine--vault",
+          "sequence-number": 6,
+          "description": "Save under the vault lock",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "git-guard--real-git",
+          "sequence-number": 7,
+          "description": "Run the command",
+          "direction": "source-to-destination"
+        }
+      ]
+    },
+    {
+      "unique-id": "agent-call",
+      "name": "Agent hook call",
+      "description": "Save before an agent's command or edit.",
+      "transitions": [
+        {
+          "relationship-unique-id": "hook-handler--agent-adapters",
+          "sequence-number": 1,
+          "description": "Parse payload",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "hook-handler--git-guard",
+          "sequence-number": 2,
+          "description": "Check Git invocations",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "hook-handler--engine",
+          "sequence-number": 3,
+          "description": "Save affected projects",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--vault",
+          "sequence-number": 4,
+          "description": "Commit guard snapshot",
+          "direction": "source-to-destination"
+        }
+      ]
+    },
+    {
+      "unique-id": "shim",
+      "name": "rm or mv under flash run",
+      "description": "Checkpoint before deleting or moving.",
+      "transitions": [
+        {
+          "relationship-unique-id": "shims--registry",
+          "sequence-number": 1,
+          "description": "Find home",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "shims--engine",
+          "sequence-number": 2,
+          "description": "Request checkpoint",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--vault",
+          "sequence-number": 3,
+          "description": "Commit guard snapshot",
+          "direction": "source-to-destination"
+        }
+      ]
+    },
+    {
+      "unique-id": "timeline",
+      "name": "Background save",
+      "description": "Runs after files change, so it cannot stop a change.",
+      "transitions": [
+        {
+          "relationship-unique-id": "daemon--engine",
+          "sequence-number": 1,
+          "description": "Watcher event",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--project",
+          "sequence-number": 2,
+          "description": "Read changed files",
+          "direction": "destination-to-source"
+        },
+        {
+          "relationship-unique-id": "engine--vault",
+          "sequence-number": 3,
+          "description": "Commit auto snapshot if the tree differs",
+          "direction": "source-to-destination"
+        }
+      ]
+    },
+    {
+      "unique-id": "restore",
+      "name": "In-place restore or undo",
+      "description": "The current state is saved first, so a restore can be undone.",
+      "transitions": [
+        {
+          "relationship-unique-id": "cli--engine",
+          "sequence-number": 1,
+          "description": "Choose and preview snapshot",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--project",
+          "sequence-number": 2,
+          "description": "Save the current state",
+          "direction": "destination-to-source"
+        },
+        {
+          "relationship-unique-id": "engine--vault",
+          "sequence-number": 3,
+          "description": "Commit and pin pre-restore snapshot",
+          "direction": "source-to-destination"
+        },
+        {
+          "relationship-unique-id": "engine--project",
+          "sequence-number": 4,
+          "description": "Write restored files",
+          "direction": "source-to-destination"
+        }
+      ]
+    }
+  ]
+}

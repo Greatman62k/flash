@@ -1,0 +1,14 @@
+{
+  "control-id": "checkpoint-before-risky-git",
+  "name": "Checkpoint before risky Git commands",
+  "description": "Protected Git commands are checkpointed before Flash invokes the system Git binary.",
+  "protected-state": "on",
+  "precondition": "A risky Git command reaches the Flash guard while protection is on.",
+  "requirement": "A guard snapshot is committed before the real Git command starts.",
+  "failure-behavior": "block-command",
+  "evidence": [
+    "crates/flash-cli/src/guard/run.rs",
+    "crates/flash-engine/src/checkpoint.rs",
+    "crates/flash-cli/tests/guard.rs"
+  ]
+}

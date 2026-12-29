@@ -149,7 +149,7 @@ impl Folders {
             text = path.to_string();
         }
         // A substitution is written `_`, so a value holding one is not known.
-        let known = !added && !(filled && value.contains('_'));
+        let known = !(added || (filled && value.contains('_')));
         let exported = export || self.values.get(name).is_some_and(|value| value.exported);
         let value = Value {
             text: known.then_some(text),
