@@ -76,9 +76,9 @@ impl std::error::Error for PartnerUnavailable {}
 /// Flash enrolled this project, but its vault is gone. Enrolling it again would
 /// run the command with the earlier checkpoints lost, so the command is blocked.
 #[derive(Debug)]
-pub(super) struct VaultMissing {
-    pub(super) root: PathBuf,
-    pub(super) vault: PathBuf,
+pub(crate) struct VaultMissing {
+    pub(crate) root: PathBuf,
+    pub(crate) vault: PathBuf,
 }
 
 impl fmt::Display for VaultMissing {

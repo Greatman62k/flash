@@ -73,8 +73,8 @@ of the following:
     skipped FIFO inside it) reports the pre-restore snapshot and recovery
     command; restoring that snapshot recovers the pre-restore state and the
     original snapshot remains restorable.
-14. `git branch -m`, a `git config` write, and a `git worktree add` destination
-    outside the project are guarded or blocked as expected.
+14. `git branch -m`, a `git config` write, and a `git worktree add` into a folder
+    in use outside the project are guarded or blocked as expected.
 15. A linked worktree of a protected repository is protected (`flash status
     --json` exits 0 with `guard_blocked: false`). `git clean -fd` there takes a
     paired checkpoint and `flash undo --yes` restores the file; `git gc

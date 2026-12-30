@@ -184,6 +184,12 @@ Flash shows what will change and asks first. Type `y` and press **Enter**.
 that command. Use it only when that is the command you want to reverse: it can remove commits and edits made
 after the checkpoint.
 
+Before it changes anything, `undo` warns what will change, naming branches, tags and worktrees it would move or
+remove. For a different approach, pick a snapshot from `flash log` and run `flash restore <id>`.
+
+If `undo` would remove a branch or unlink a worktree, it asks `y/N` at your terminal even with `--yes` or
+`--force`. Agents and scripts without a terminal are refused.
+
 ### If plain `rm` or a script deletes a file
 
 Use the file history to find a saved version from before the deletion, then restore only that path:

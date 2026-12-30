@@ -31,6 +31,12 @@ const AGENTS: &[&str] = &[
 ];
 
 fn spawn_hook(machine: &common::Machine, agent: &str, crash: Option<&str>) -> Child {
+    hook_command(machine, agent, crash)
+        .spawn()
+        .expect("spawn flash hook")
+}
+
+fn hook_command(machine: &common::Machine, agent: &str, crash: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_flash"));
     command
         .current_dir(&machine.workspace)
@@ -47,7 +53,7 @@ fn spawn_hook(machine: &common::Machine, agent: &str, crash: Option<&str>) -> Ch
     if let Some(crash) = crash {
         command.env("FLASH_TEST_HOOK_CRASH", crash);
     }
-    command.spawn().expect("spawn flash hook")
+    command
 }
 
 fn payload(machine: &common::Machine, line: &str) -> String {
@@ -77,12 +83,16 @@ fn hook(machine: &common::Machine, agent: &str, line: &str, crash: Option<&str>)
 
 /// The refusal, in whichever form the agent reads, and nothing but it.
 fn assert_refused(agent: &str, output: &Output) {
+    assert_refused_as(agent, output, "Flash crashed");
+}
+
+fn assert_refused_as(agent: &str, output: &Output, said: &str) {
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("Flash crashed"), "{agent}: {text}");
+    assert!(text.contains(said), "{agent}: {text}");
     let (code, pointer, expected) = match agent {
         "copilot" => (0, "/hookSpecificOutput/permissionDecision", "deny"),
         "cursor" => (0, "/permission", "deny"),
@@ -173,4 +183,36 @@ fn a_killed_hook_takes_its_worker_with_it() {
         let state = run("ps", &["-o", "stat=", "-p", &worker]);
         (state.is_empty() || state.starts_with('Z')).then_some(())
     });
+}
+
+/// A stopped or stuck worker never reaches its own deadline, so the process the
+/// agent waits on has to end it.
+#[test]
+fn a_frozen_worker_is_ended_and_refused_for_every_agent() {
+    let machine = common::machine();
+    let started = Instant::now();
+    let hooks: Vec<_> = AGENTS
+        .iter()
+        .map(|agent| {
+            let mut command = hook_command(&machine, agent, Some("freeze"));
+            command.env("FLASH_HOOK_DEADLINE_MS", "1000");
+            let mut child = command.spawn().expect("spawn flash hook");
+            send(&mut child, &payload(&machine, "rm tracked.txt"));
+            let parent = child.id().to_string();
+            let worker = wait_for("worker", || {
+                let found = run("pgrep", &["-P", &parent]);
+                found.lines().next().map(str::to_string)
+            });
+            (agent, child, worker)
+        })
+        .collect();
+    for (agent, child, worker) in hooks {
+        let output = child.wait_with_output().expect("wait for flash hook");
+        assert_refused_as(agent, &output, "Flash stopped answering");
+        wait_for("exit of the frozen worker", || {
+            let state = run("ps", &["-o", "stat=", "-p", &worker]);
+            (state.is_empty() || state.starts_with('Z')).then_some(())
+        });
+    }
+    assert!(started.elapsed() < Duration::from_secs(60));
 }

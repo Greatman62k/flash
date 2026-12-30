@@ -7,7 +7,7 @@ use super::warnings::Warning;
 use super::{Blocked, home};
 use crate::guard::hook::{
     HookGuard, Line, Live, Script, Terminal, at_risk_by_lines, elsewhere, of_terminals, refusal,
-    scripts_run,
+    scripts_run, written_lines,
 };
 use crate::trust;
 
@@ -65,6 +65,9 @@ pub(super) fn save_and_copy(
     }
     off.extend(save_elsewhere(guard, command, &other.lines)?);
     warnings.extend(other.unseen.iter().map(|why| said(why)));
+    // A script the line writes is not on disk yet, so its text is read here.
+    let written = written_lines(command, cwd);
+    off.extend(save_written(guard, command, &written, warnings));
 
     let lines: Vec<(&str, &Path)> = dirs
         .iter()
@@ -80,10 +83,40 @@ pub(super) fn save_and_copy(
                 .iter()
                 .map(|line| (line.text.as_str(), line.cwd.as_path())),
         )
+        .chain(
+            written
+                .iter()
+                .map(|(text, dir)| (text.as_str(), dir.as_path())),
+        )
         .collect();
     let copied = home::keep(|flash| at_risk_by_lines(&lines, flash), command);
     warnings.extend(copied.map_err(blocked)?);
     Ok(off)
+}
+
+/// Save the projects a script the line writes may change. The text is a guess
+/// at what will run, so a save that fails is said and refuses nothing.
+fn save_written(
+    guard: &mut HookGuard,
+    command: &str,
+    written: &[(String, PathBuf)],
+    warnings: &mut Vec<Warning>,
+) -> Vec<PathBuf> {
+    let mut off = Vec::new();
+    for (text, dir) in written {
+        match guard.save_elsewhere(command, text, dir) {
+            Ok(saved) => off.extend(saved),
+            Err(error) => {
+                let warning = said(&format!(
+                    "a script this line writes may change a project that could not be saved first: {error:#}."
+                ));
+                if !warnings.iter().any(|seen| seen.text == warning.text) {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+    off
 }
 
 /// Save what is run or changed somewhere else on the line's behalf.

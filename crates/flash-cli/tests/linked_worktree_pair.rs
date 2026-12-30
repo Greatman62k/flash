@@ -392,7 +392,7 @@ fn undoing_checkout_b_deletes_the_branch_the_command_created() {
         "created-by-command"
     );
 
-    assert_success(&undo(&m, &wt, &[]));
+    assert_success(&m.flash_in(&wt, "y\n", &["undo", "--yes"]));
     assert_eq!(git_out(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "feat");
     let listed = git_out(&m.workspace, &["branch", "--list", "created-by-command"]);
     assert_eq!(listed, "", "the branch must be gone");

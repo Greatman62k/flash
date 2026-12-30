@@ -73,3 +73,34 @@ pub(super) fn weakens(values: &Values, args: &[String], fed: bool) -> bool {
         _ => fed && (command.contains('_') || command.contains("{}")),
     }
 }
+
+/// Whether `words` hand a line to a shell through `flash run`. What follows the
+/// shell is its own arguments, so `flash run` there does not count.
+pub(super) fn starts_shell_by_flash_run(words: &[String]) -> bool {
+    words
+        .iter()
+        .take_while(|word| {
+            !matches!(
+                basename(word),
+                "bash" | "sh" | "zsh" | "dash" | "ksh" | "mksh" | "ash"
+            )
+        })
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| basename(pair[0]) == "flash" && pair[1] == "run")
+}
+
+/// Whether the command finds `git` on the path: no full path, and nothing such
+/// as `sudo`, `env` or `command -p` in front that could look elsewhere.
+pub(super) fn runs_plain_git(words: &[String]) -> bool {
+    words
+        .iter()
+        .find(|word| {
+            !is_assignment(word)
+                && !matches!(
+                    word.as_str(),
+                    "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{"
+                )
+        })
+        .is_some_and(|word| word == "git")
+}

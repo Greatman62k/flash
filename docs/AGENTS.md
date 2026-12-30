@@ -76,6 +76,8 @@ This machine uses Flash to protect the workspace.
 - Flash protects against accidents; it is not a security boundary.
 ```
 
+`flash undo --json` adds `warnings` (what the undo changes, and where to look for another snapshot); read them before reporting the undo to the user. A `--yes` undo does not wait for an answer, except when it would remove a branch or unlink a worktree: then it asks `y/N` at a terminal, even with `--force`, and refuses agent sessions, `--json` included. Do not work around the refusal; ask the user to run `flash undo` themselves.
+
 `flash undo --json` also reports `snapshot_label`, `snapshot_time_ms`, `snapshot_time` (UTC) and `snapshot_age_ms`; when it skips a no-op read-only guard entry it adds `skipped_snapshot_id` and `skipped_snapshot_label`.
 `flash restore --json` adds `paired` (true when the snapshot is half of a linked-worktree pair) and `note`
 (the text above, or null).

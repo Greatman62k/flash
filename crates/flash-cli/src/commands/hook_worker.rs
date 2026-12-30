@@ -1,19 +1,24 @@
-//! Run the hook's work in a second process, so a crash is still a refusal.
+//! Run the hook's work in a second process, so a crash or a freeze is still a
+//! refusal.
 //!
-//! Most agents run the call when their hook dies. A panic, a stack overflow,
-//! an abort or a kill then ends only the worker, and this process answers.
+//! Most agents run the call when their hook dies or never answers. A panic, a
+//! stack overflow, an abort, a kill or a stall then ends only the worker, and
+//! this process answers.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, parent_id};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::answer;
+use super::{answer, deadline};
 use crate::agent_hooks::{Adapter, Agent};
 
 /// Set in the worker, to the process id of the hook that started it.
 const WORKER: &str = "FLASH_HOOK_WORKER";
+/// Given to the worker past its own deadline before it counts as frozen.
+const GRACE: Duration = Duration::from_secs(5);
 
 /// Returns the exit code once a worker has done the work. `None` means do it in
 /// this process: this is the worker, or no worker could be started.
@@ -24,9 +29,9 @@ pub(super) fn hand_over(adapter: &'static Adapter) -> Option<u8> {
     }
     // Nothing has read the input yet, so this process can still do the work.
     let child = worker().ok()?.spawn().ok()?;
-    let output = match child.wait_with_output() {
+    let output = match wait_for(child, deadline::limit(adapter).saturating_add(GRACE)) {
         Ok(output) => output,
-        Err(error) => return Some(refuse(adapter, &format!("its answer was lost: {error}"))),
+        Err(what) => return Some(refuse(adapter, &what)),
     };
     let _ = std::io::stderr().write_all(&output.stderr);
     // The only codes `flash hook` answers with. Anything else is a crash, and
@@ -36,7 +41,8 @@ pub(super) fn hand_over(adapter: &'static Adapter) -> Option<u8> {
         .code()
         .and_then(|code| u8::try_from(code).ok())
     else {
-        return Some(refuse(adapter, &output.status.to_string()));
+        let what = format!("Flash crashed before it could answer ({})", output.status);
+        return Some(refuse(adapter, &what));
     };
     let mut stdout = std::io::stdout().lock();
     let sent = stdout
@@ -63,6 +69,52 @@ fn worker() -> std::io::Result<Command> {
     Ok(command)
 }
 
+/// The worker's answer, or what went wrong. One still running after `limit` is
+/// killed: stopped or stuck, it never reaches its own deadline.
+fn wait_for(mut child: Child, limit: Duration) -> Result<Output, String> {
+    let stdout = collect(child.stdout.take());
+    let stderr = collect(child.stderr.take());
+    let until = Instant::now() + limit;
+    let left = || until.saturating_duration_since(Instant::now());
+    // Both pipes close when the worker ends.
+    let stdout = stdout.recv_timeout(left());
+    let stderr = stderr.recv_timeout(left());
+    let (Ok(stdout), Ok(stderr)) = (stdout, stderr) else {
+        // SIGKILL ends a stopped process too. Not waited for: one stuck in a
+        // disk call dies only when that returns, and the refusal cannot wait.
+        let _ = child.kill();
+        return Err(format!(
+            "Flash stopped answering and was ended after {} s",
+            limit.as_secs()
+        ));
+    };
+    match child.wait() {
+        Ok(status) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        Err(error) => Err(format!(
+            "Flash crashed before it could answer (its answer was lost: {error})"
+        )),
+    }
+}
+
+/// Read a pipe to its end on a thread. If no thread can start, the receiver
+/// reports it at once and the call is refused.
+fn collect(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    let _ = thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe
+            && pipe.read_to_end(&mut bytes).is_ok()
+        {
+            let _ = send.send(bytes);
+        }
+    });
+    receive
+}
+
 /// End the worker when its parent is gone. The agent may then run the call, and
 /// a save that carried on meanwhile would not be a save from before it.
 fn stop_with(parent: Option<u32>) {
@@ -74,10 +126,8 @@ fn stop_with(parent: Option<u32>) {
     });
 }
 
-fn refuse(adapter: &Adapter, how: &str) -> u8 {
-    let error = anyhow::anyhow!(
-        "Flash crashed before it could answer ({how}), so nothing shows the files were saved"
-    );
+fn refuse(adapter: &Adapter, what: &str) -> u8 {
+    let error = anyhow::anyhow!("{what}, so nothing shows the files were saved");
     // Both forms for Copilot: the input, which tells them apart, is not read here.
     answer::deny(
         adapter,
@@ -101,6 +151,11 @@ pub(super) fn crash_if_asked() {
                 .status();
         }
         "answer-then-abort" => println!("{{\"permission\":\"allow\"}}"),
+        "freeze" => {
+            let _ = Command::new("kill")
+                .args(["-STOP", &std::process::id().to_string()])
+                .status();
+        }
         _ => {}
     }
     std::process::abort();

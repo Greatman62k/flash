@@ -13,8 +13,10 @@ use crate::trust;
 
 use super::prompt::{confirm, print_preview};
 use super::undo_pair::{PairedUndo, restore_both};
+use super::undo_removals;
 use super::undo_skip::{drop_unchanged, guard_is_read_only};
 use super::undo_snapshot::{GuardInfo, stale_message, unprotected_boundary};
+use super::undo_warn;
 
 /// Guarded commands this close together are treated as one burst worth pointing out.
 const EARLIER_GUARD_WINDOW_MS: u64 = 10 * 60 * 1000;
@@ -99,6 +101,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
+    super::not_protected::warn_if_removed(&home);
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?)
         .with_context(|| super::not_protected::message(&home, &workspace))?;
@@ -118,6 +121,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
                 "restored": [],
                 "removed": [],
                 "pre_restore_snapshot": null,
+                "warnings": [undo_warn::NOTHING],
             });
             info.add_to_json(&mut value);
             if let Some(paired) = &paired {
@@ -131,6 +135,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
                 format_args!("  last guarded command: {}", info.summary()),
             )?;
             print_earlier_guard_hint(&mut ui, &vault, guard);
+            let _ = ui.styled_line(Tone::Warn, format_args!("flash: {}", undo_warn::NOTHING))?;
         }
         return Ok(());
     }
@@ -145,9 +150,16 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             )
         );
     }
+    let git_elsewhere = paired.as_ref().map_or(0, PairedUndo::admin_change_count);
+    let warnings = undo_warn::warnings(&workspace, &preview, git_elsewhere);
+    // Found before anything changes. When there are any, `--yes` is not enough.
+    let removals = undo_removals::find(&vault, guard, &workspace, &preview, paired.as_ref())?;
     if json_output {
         if !yes {
             bail!("undo with --json requires --yes");
+        }
+        if !removals.is_empty() && !undo_removals::ask(&removals)? {
+            bail!("undo cancelled; nothing was changed");
         }
         let (report, shared) = restore_both(&vault, guard, &workspace, paired.as_ref())?;
         let mut value = json!({
@@ -158,6 +170,7 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
             "restored": json::paths_value(&report.restored),
             "removed": json::paths_value(&report.removed),
             "pre_restore_snapshot": report.pre_restore_snapshot.to_hex(),
+            "warnings": warnings,
         });
         info.add_to_json(&mut value);
         if let Some(skipped) = &target.skipped {
@@ -191,7 +204,16 @@ fn run_undo(yes: bool, json_output: bool, force: bool) -> Result<()> {
     if !print_preview(&preview)? {
         return Ok(());
     }
-    if !yes && !confirm()? {
+    // After the file list, so that it is next to the question.
+    for warning in &warnings {
+        let _ = ui.styled_line(Tone::Warn, format_args!("flash: warning: {warning}"))?;
+    }
+    let approved = if removals.is_empty() {
+        yes || confirm()?
+    } else {
+        undo_removals::ask(&removals)?
+    };
+    if !approved {
         let _ = ui.styled_line(Tone::Muted, format_args!("flash: undo cancelled"))?;
         return Ok(());
     }

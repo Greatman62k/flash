@@ -61,13 +61,19 @@ This page was moved out of the main README without changes to its content, so th
   the plain commands by reading their text, which a script or another tool gets round.
   `off`, `allow-once`, `uninstall` and setting or removing a size limit are also refused while `CLAUDECODE` is set,
   terminal or not; a process can unset it. They are refused too for anything started by a process that has run a Flash
-  hook, however the command was built. A process that detaches from its parents (`setsid -f`, or a background job that
-  outlives its script) gets away, and so does a script or program that writes or deletes Flash's files (`agents`,
-  `DISABLED`, `MAX_BYTES`) or the agent's settings directly. If an editor runs its agent's hooks from the process that
-  also starts your terminal, use a terminal outside the editor.
+  hook, however the command was built. A script or program that writes or deletes Flash's files (`agents`, `DISABLED`,
+  `MAX_BYTES`) or the agent's settings directly is not stopped. If an editor runs its agent's hooks from the process
+  that also starts your terminal, use a terminal outside the editor.
+- On Linux that refusal follows a process that detaches (`setsid -f`, a background job that outlives its script). The
+  hook lowers the agent's "file locks" resource limit (`ulimit -x` in bash), which the kernel does not use, and
+  everything the agent starts from then on inherits it. A process that lowers the limit further is still refused, and
+  so are you in a shell where you set it that low yourself. It gets past if the command is handed to something the agent
+  did not start (cron, `at`, `systemd-run`, a tmux server already running, `ssh localhost`), if the process was started
+  before the agent's first hooked call, or if root raises the limit again. A terminal, tmux server or editor that the
+  agent started keeps the mark until it is closed, so `flash off` is refused in it even for you. On macOS there is no
+  such limit, and a process that detaches from its parents gets away.
 - The agent hooks fill in variables set on the same line before looking for a `flash` call, refuse a subcommand they
-  cannot read, and do not let an agent set a size limit. A renamed copy of the binary, program code and text piped into
-  a shell are not seen.
+  cannot read, and do not let an agent set a size limit. A renamed copy of the binary and program code are not seen.
 - A single `rm` or `unlink` naming only FIFOs and sockets runs with no checkpoint, since they hold no data and no save
   can succeed while one is there.
 - An unreadable or sparse file blocks saves. With no checkpoint, `mv -n FILE NEW_NAME` may move it out of every
@@ -189,27 +195,61 @@ This page was moved out of the main README without changes to its content, so th
 - Flash is not a backup against disk failure, or a security boundary against a hostile agent.
 - An agent hook that times out or crashes does not stop the command in every agent; see the table in [AGENT-COMPATIBILITY.md](AGENT-COMPATIBILITY.md). A crash in Flash's own work is refused anyway; the table matters when the whole hook fails. Claude Code blocks it from 2.1.295 on. That also means that if the Flash binary is removed by hand, not with `flash uninstall`, Claude Code blocks every shell command until the hook is taken out of `~/.claude/settings.json`.
 - `flash doctor` sees only Claude Code settings in files. It cannot see `--settings`, `--safe-mode`, settings from a server or device management, or a moved `CLAUDE_CONFIG_DIR`.
+- A script can delete a project's vault. Nothing stops it and the history does not come back. Flash keeps three notes
+  of each project it protects: a record in its data folder, one beside it in `<data folder>-enrolled`, and one inside
+  it in `noted`. While any survives, the agent hooks, `flash status`, `log`, `undo` and `restore` say the history is
+  lost, and guarded commands are blocked until `flash on`. A script that removes the vaults and all three notes leaves
+  no sign: the next command starts a new vault. Deleting the whole data folder and the notes beside it is still seen
+  from the bash or zsh start-up line (next point). A project protected before these notes existed gets them at its
+  next guarded command.
+- While the whole data folder is deleted, the agent hooks allow only reading. `flash setup` sets Flash up again and
+  `flash uninstall` removes the hooks. This is seen from the bash or zsh start-up line, so it is not seen with fish.
+- An agent line that writes a shell script and runs it gets a warning when Flash cannot inspect the script text before
+  it runs. Text spelled out by `echo`, `printf`, `<<<` or a heredoc is read, including when `xargs`, `find -exec` or
+  `make` runs the script; the files named by that text are saved first. A script made by a program (`python3 -c ...`),
+  or by `cp`, `curl`, `sed -i` and similar tools, is not read on that same line, but Flash warns when it can tell that
+  the new script is about to run. The warning does not block the line. Running the script in a later command lets Flash
+  read it. Scripts already on disk are read when the line names them to a shell, up to 64 KiB and three levels deep.
+  This is a best-effort read: variables are not filled in, and a failed save while reading script contents is a warning.
+  A program that changes an existing script without naming it on the line can still leave Flash reading the old text.
+- What a shell gets on its input, or through `<(...)`, is read where the line spells it out: `echo`, a plain `printf`,
+  `<<<`, a heredoc, and `cat` or `<` of a file. Decoded text (`base64 -d`, `xxd -r`, `uudecode`, `openssl -d`) handed to
+  a shell, or decoded into a file that the same line runs, is refused. Anything else, `curl ... | sh` among them, runs
+  with a warning: the project is saved first, but what those commands change outside the saved projects may be lost. To
+  have them read, save the script to a file, then run it with `sh FILE` in a separate command. A script file is read as
+  `sh FILE` is: up to 64 KiB. Claude Code, Codex and VS Code show the warning to the model; other agents get it on
+  stderr, which their model may not see. Not covered: other ways to hide text (`gunzip`, `rev`, `tr`, decoding into a
+  variable), decoding by a program in another language, `eval "$(...)"` of anything that is not a decoder,
+  `source <(command)`, which tools use to set a shell up, and input fed to a shell inside a script file.
+- The background service notifies you once when an agent's hook is removed or turned off, by whatever program. It sees
+  this only for an agent it has seen with a working hook, and for Claude Code also `disableAllHooks` in a saved
+  project's settings. It does not put the hook back, it only tells you afterwards, and it says nothing while it is not
+  running (it checks again when it starts).
 - While a hook is still saving, the agent's model gets no progress: it reads a hook's answer only when the hook ends.
 - Agent hooks save before any shell command that is not on a short list of read-only ones. The limits:
-  - Saved: the project the command runs in, one it `cd`s into, and one it names in a path (full, `../`, `~`,
-    `$HOME`, a redirect target, a quoted path in `python -c` code). Naming a folder that holds projects Flash already
-    knows saves those too. A shell script the line runs by name (`./x.sh`, `bash x.sh`, `. x.sh`) is read the same
-    way, up to 64 KiB and three deep. A `chdir` in a Python, Node, Ruby, Perl or PHP program the line runs is
-    followed too; when its folder cannot be worked out, the line gets a warning. Jumps by `zoxide`, `z`, `autojump`
-    and `fasd`, and functions and aliases in shell start-up files, are followed. Not seen: a `cd` in a `make` or npm
-    script; a function defined and called on one line, one over 30 lines, or a zsh autoload function (none of these
-    is warned about); a path held whole in a variable set elsewhere (`$dir/file`; set on the same line it is read),
-    or built from pieces. `cd` and `pushd` fill in values set on the same line, also after `then` or `do`. When the
-    folder still cannot be told (a variable set elsewhere, a command's output) and the line then removes or overwrites
-    something named from that folder, the line gets a warning and is not blocked. The line is read, not run, so the last
-    value written counts even if the shell would skip it (`false && D=/tmp`). A folder outside any project,
-    and projects Flash does not know under a folder named as a whole, get no project snapshot (for the home folder,
-    see below).
+  - Saved: the project the command runs in, one it `cd`s into, and one it names in a path (full, `../`, `~`, `$HOME`,
+    a redirect target, a quoted path in `python -c` code). Naming a folder that holds projects Flash already knows
+    saves those too. A shell script the line runs by name (`./x.sh`, `bash x.sh`, `. x.sh`) is read the same way, up
+    to 64 KiB and three deep. So are the recipes `make` runs (for the targets asked for and what they need, with `-C`,
+    `-f` and `include`) and the `package.json` scripts that npm, pnpm, yarn and bun run (with their `pre` and `post`
+    scripts). A `chdir` in a Python, Node, Ruby, Perl or PHP program the line runs is followed too; when its folder
+    cannot be worked out, the line gets a warning. Jumps by `zoxide`, `z`, `autojump` and `fasd`, and functions and
+    aliases in shell start-up files, are followed. Not seen: a `cd` in another task runner (`just`, `task`, `rake`,
+    Gradle and the like); in the script of a workspace member (`npm run x -w web`, `pnpm -r`, `yarn workspace`); in a
+    `make` `define` block or a suffix rule such as `.c.o`; a function defined and called on one line, one over 30
+    lines, or a zsh autoload function (none of these is warned about); a `cd` to a variable set elsewhere (the folder
+    is saved if the hook inherits the variable, but what follows is not read from there), or built from pieces. `cd`
+    and `pushd` fill in values set on the same line, also after `then` or `do`. When the folder still cannot be told
+    (a variable set elsewhere, a command's output) and the line then removes or overwrites something named from that
+    folder, the line gets a warning and is not blocked. The line is read, not run, so the last value written counts
+    even if the shell would skip it (`false && D=/tmp`). A folder outside any project, and projects Flash does not
+    know under a folder named as a whole, get no project snapshot (for the home folder, see below).
   - A path named by a changing line counts even if the line only reads from it (`cp ../other/file .`), so that
     project is saved too, is enrolled if new, and a failed save of it blocks the line. In a large repository named
     this way (Homebrew's, say) the first save can be slow.
   - If the save fails (an unreadable file, a FIFO, a full disk, the vault size limit), every command that is not
-    clearly read-only is blocked until it is fixed or the user runs `flash off`.
+    clearly read-only is blocked until it is fixed or the user runs `flash off`. For an unreadable file or a huge sparse
+    file that includes the agent's `rm` of it, so the user has to fix it. A FIFO or socket can be removed with `rm`.
   - Each save includes dependencies and build output, so a build that rewrites them makes the vault grow.
   - `flash undo` reverses the last saved command. It steps over ones that changed nothing, within 10 minutes; a
     later command that changed any file, even a cache, is undone first.
@@ -234,7 +274,7 @@ This page was moved out of the main README without changes to its content, so th
     program that may write runs in the home folder itself, also the files lying directly in it (not its subfolders).
   - A name the shell fills in (`~/Documents/$name`, `$(cmd)`) counts as any name in the folder spelled before it, so
     every entry it could match is copied, folders whole. The spelled parts narrow it: `$name.txt` copies only the
-    `.txt` entries. Not covered this way: a path that starts with a variable set elsewhere (`$dir/x`), and a value holding `/`,
+    `.txt` entries. Not covered this way: a path in a variable the hook does not inherit (one exported in an earlier call, say), and a value holding `/`,
     `..` or spaces that reaches somewhere other than the matched entries. A bare variable directly in your home folder
     or a system folder (`~/$name`, `/tmp/$name`) copies no subfolder.
   - Not copied: a file over 50 MiB; more than 200 MiB or 2,000 files in one call, home and outside together; `.cache`,
@@ -260,15 +300,18 @@ This page was moved out of the main README without changes to its content, so th
     system where each of your VS Code terminal shells is (`/proc` on Linux, `ps` and `lsof` on macOS), so a `cd` you
     type, or one from a sourced script or a jump tool, is seen. It cannot tell the agent's terminal from your others,
     so it saves the project of each. It also keeps every folder the session's lines `cd` to.
-  - Not seen: a shell inside `tmux`, `screen`, SSH or a container. A jump tool or start-up file function used within
-    the line itself is read as described above. On Linux a terminal is known by `TERM_PROGRAM=vscode`, so one whose shell
-    startup replaces that value is missed. This lookup was not run against VS Code itself or on a Mac.
+  - Also followed: `tmux` and `screen` sessions attached in such a terminal, SSH from it to this machine, and folders
+    it mounts into a container. SSH to another machine gets a warning and nothing is saved there. A `tmux` session no
+    VS Code terminal is attached to is read only when a line types into it with `send-keys`. A jump tool or start-up
+    file function used within the line itself is read as described above. On Linux a terminal is known by
+    `TERM_PROGRAM=vscode`, or by VS Code being among its parents where a start-up file replaced that value.
+    This lookup was not run against VS Code itself or on a Mac.
   - After a `cd` it cannot work out (`cd "$DIR"`), it warns on later lines that may change files.
   - With no folder open the shell starts in your home folder, which is never a project. Files a line may change
     there are copied as described above.
-  - A hook that crashes or exits with anything but 0 or 2 lets the call run. Flash refuses when its own work crashes,
-    and refuses a slow call at 570 s; only a hook process that is itself frozen, killed or unable to start gets past
-    that.
+  - A hook that crashes or exits with anything but 0 or 2 lets the call run. Flash refuses when its own work crashes
+    or freezes, and refuses a slow call at 570 s; only the process VS Code itself started being frozen, killed or unable
+    to start gets past that.
   - VS Code has deprecated the Local harness and says it will remove it in February 2027.
   - With `COPILOT_HOME` set, Local does not find the hook (`flash doctor` says so).
   - Tools not known to be read-only, MCP tools included, save the folder the call runs in, not other folders their
@@ -362,6 +405,20 @@ This page was moved out of the main README without changes to its content, so th
     `.vscode` or a VS Code user folder, whatever the value. The same rule applies to every other hooked agent.
   - On Hermes 0.19.0 a hook that itself fails lets the call run.
 - A shell here-document whose text contains `flash off`, `flash uninstall` or a guarded Git command is read as that command, so writing such documentation from a shell can be blocked.
+
+## New worktrees outside the project
+
+`git worktree add` may create a worktree outside the project only at a path that does not exist yet (its parent must
+exist) or in an empty folder. A file, a symlink, a folder with anything in it, or a path in Flash's own data folder
+stays blocked.
+
+- The checkpoint before it covers the main project. The new worktree has no snapshot until `flash on` is run there or
+  a guarded command runs in it, and Flash says so.
+- `flash undo` of the `worktree add`, run in the main project, also removes the new branch and Git's record of the
+  worktree, including a branch that has since gained commits. It stays the latest guarded command until another one
+  runs in the main project. The undo warns about both before it runs. The worktree's files stay. To bring the branch and record back, run
+  `flash restore <id> --in-place` with the "pre-restore snapshot" id that the undo printed.
+- `git worktree remove` of it needs `flash on` there first, as for any worktree.
 
 ## Linked-worktree coverage boundary
 

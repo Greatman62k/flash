@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::commands::not_protected;
 use crate::commands::run::{protect_before_start, unwatched_warning};
 use crate::{backfill, project, service, trust};
 
@@ -12,9 +13,26 @@ pub(super) struct Warning {
     pub(super) said: bool,
 }
 
+/// Why nothing may change while Flash's data folder is gone: there is nowhere
+/// to save to until the user sets Flash up again or removes it.
+pub(super) fn since_removal() -> Option<anyhow::Error> {
+    let trusted = trust::trusted_home().ok()?;
+    let removed = not_protected::removed_data(&trusted.path)?;
+    Some(anyhow::anyhow!(
+        "{removed}. Nothing can be saved, so only reading is allowed. Tell the user; only they can run `flash setup`, or `flash uninstall` to stop using Flash"
+    ))
+}
+
 /// Enrol at the agent's first tool call, not its first guarded one, so that
 /// even a plain `rm` has a snapshot behind it. This never blocks.
 pub(super) fn protect_here(warnings: &mut Vec<Warning>) {
+    if let Ok(trusted) = trust::trusted_home()
+        && let Some(removed) = not_protected::removed_data(&trusted.path)
+    {
+        let text = format!("{removed}. Tell the user; that is their decision.");
+        eprintln!("flash: warning: {text}");
+        warnings.push(Warning { text, said: true });
+    }
     if let Ok(trusted) = trust::trusted_home()
         && trust::setup_complete(&trusted.path)
         && let Err(error) = protect_before_start(&trusted.path, "agent hook")

@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 pub mod agent_hooks;
+mod agent_mark;
 mod agent_process;
 mod alerts;
 mod backfill;
@@ -13,6 +14,7 @@ mod bypass;
 pub mod commands;
 mod confirm;
 pub mod enrolled;
+mod enrolled_marks;
 pub mod events;
 mod external_git;
 pub mod guard;

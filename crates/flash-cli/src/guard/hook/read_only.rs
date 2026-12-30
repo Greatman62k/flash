@@ -7,9 +7,11 @@
 //!
 //! Git is left to the Git guard, which has its own rules.
 
+use std::path::Path;
+
 use super::tokenize::tokenize;
 use super::wrappers::{is_assignment, shell_c_command};
-use super::{MAX_SHELL_DEPTH, SimpleCommand};
+use super::{MAX_SHELL_DEPTH, SimpleCommand, scan};
 
 /// Programs with no option that writes a file or runs a program.
 const READERS: &[&str] = &[
@@ -112,6 +114,44 @@ fn reads_only(line: &str, depth: usize) -> bool {
             .iter()
             .all(|command| command_reads_only(command, depth))
 }
+
+/// Whether `line` may change files. `is_read_only` leaves Git to the Git guard,
+/// which only looks at the session's own folder: for any other folder a Git
+/// command that is not plainly a reader counts as a change.
+pub(in crate::guard::hook) fn may_change(line: &str) -> bool {
+    !is_read_only(line)
+        || scan(line, Path::new("/")).git.iter().any(|git| {
+            let mut args = git.args.iter().filter_map(|arg| arg.to_str());
+            let subcommand = loop {
+                match args.next() {
+                    // These take the next word.
+                    Some("-C" | "-c") => {
+                        args.next();
+                    }
+                    Some(arg) if arg.starts_with('-') => {}
+                    other => break other,
+                }
+            };
+            !subcommand.is_none_or(|name| GIT_READERS.contains(&name))
+        })
+}
+
+const GIT_READERS: &[&str] = &[
+    "blame",
+    "cat-file",
+    "describe",
+    "diff",
+    "grep",
+    "help",
+    "log",
+    "ls-files",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
+    "version",
+];
 
 fn command_reads_only(command: &SimpleCommand, depth: usize) -> bool {
     !command.writes && program_only_reads(command, depth)

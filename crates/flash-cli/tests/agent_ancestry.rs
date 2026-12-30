@@ -66,6 +66,8 @@ fn a_command_the_agent_hides_cannot_weaken_protection() {
     for script in [
         "\"$FLASH\" off",
         "echo '\"$FLASH\" off' | sh",
+        // Written and run at once, so the hook cannot read it.
+        "echo '\"$FLASH\" off' > off.sh; sh off.sh",
         "printf y | \"$FLASH\" allow-once",
         &format!("{} off", copy.display()),
         // A small limit would block every guarded command.

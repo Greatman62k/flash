@@ -15,7 +15,7 @@ This page was moved out of the main README without changes to its content, so th
 | `flash status` | Health, Flash home and project vault paths, last check age, capture lag, disk use, skipped files and Git-bypass warnings (`--json` available) |
 | `flash daemon` | Run the filesystem timeline watcher in the foreground (normally started by the service or a supervisor); successful guarded Git commands warn when its heartbeat is stale, because ordinary filesystem changes are not being captured |
 | `flash checkpoint` | Save a snapshot now |
-| `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off) |
+| `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off; removing a branch or unlinking a worktree still needs a terminal confirmation) |
 | `flash log [path]` | List snapshots or file versions; short ids and ages on a terminal, full ids when piped (`--json` streams JSON Lines) |
 | `flash restore` | Recover a snapshot or selected paths by full id or a unique start of it, 8 or more characters (`--json` with `--yes` for in-place) |
 | `flash home` | List the copies of files that are in no project, in your home folder or outside it |

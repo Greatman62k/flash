@@ -24,6 +24,7 @@ pub(super) fn keep(
     };
     let mut skip = vec![trusted.path.clone()];
     skip.extend(trust::trust_dir().ok().flatten());
+    skip.extend(crate::enrolled_marks::dir());
     let skip: Vec<PathBuf> = skip
         .into_iter()
         .map(|dir| dir.canonicalize().unwrap_or(dir))

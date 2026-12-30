@@ -13,6 +13,7 @@ mod options;
 mod reach;
 mod rules;
 pub mod run;
+pub(crate) mod worktree_add;
 
 pub(crate) use config::sanitize_git_probe;
 pub use run::run;

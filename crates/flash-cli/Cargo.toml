@@ -15,7 +15,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 flash-engine = { path = "../flash-engine" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde_json = "1"
 toml_edit = "0.25.22"
 yaml-rust2 = "0.13"

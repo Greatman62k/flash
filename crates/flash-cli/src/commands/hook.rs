@@ -7,11 +7,13 @@ use serde_json::Value;
 
 use crate::agent_hooks::{Adapter, Agent, Payload};
 use crate::guard::hook::{
-    HookGuard, Terminal, at_risk_by_edit, code_refusal, edit_refusal, git_invocations,
-    only_clears_the_way, patch_targets, refusal, resolve_targets,
+    HookGuard, Terminal, at_risk_by_edit, code_refusal, edit_refusal, git_invocations, may_change,
+    only_clears_the_way, patch_targets, refusal, resolve_targets, unread_commands,
 };
 use crate::trust;
-use warnings::{Warning, off_warning, pending_copy, protect_here, unwatched_here, vault_here};
+use warnings::{
+    Warning, off_warning, pending_copy, protect_here, since_removal, unwatched_here, vault_here,
+};
 
 #[path = "hook_answer.rs"]
 mod answer;
@@ -233,6 +235,9 @@ fn guard_edit(
     {
         return Err(blocked(anyhow::anyhow!(reason)));
     }
+    if let Some(error) = since_removal() {
+        return Err(blocked(error));
+    }
     let mut warnings = Vec::new();
     protect_here(&mut warnings);
     let unwatched = unwatched_here();
@@ -285,6 +290,9 @@ fn guard_command(
 ) -> Result<Vec<Warning>, Blocked> {
     let _perf_fn = flash_engine::perf::span("hook.guard_command");
     let cwd = enter(&command, cwd)?;
+    if let Some(error) = unsaveable(&command) {
+        return Err(Blocked { command, error });
+    }
     if let Ok(trusted) = trust::trusted_home()
         && let Some(reason) = refusal(&command, &cwd, &trusted.path)
     {
@@ -306,6 +314,10 @@ fn guard_command(
     // Only the guard has already said its warnings on stderr.
     let guard_spoke = guard.checkpointed();
     let off = reach::save_and_copy(&mut guard, &command, &cwd, terminal, &mut warnings)?;
+    warnings.extend(unread_commands(&command, &cwd).map(|text| Warning {
+        text: text.to_string(),
+        said: false,
+    }));
     warnings.extend(off.iter().map(|root| off_warning(root, "this command")));
     warnings.extend(guard.unprotected().iter().map(|root| Warning {
         text: format!(
@@ -313,6 +325,10 @@ fn guard_command(
             root.display()
         ),
         said: true,
+    }));
+    warnings.extend(guard.notes().iter().map(|text| Warning {
+        text: text.clone(),
+        said: false,
     }));
     warnings.extend(unwatched.map(|text| Warning {
         text: text.to_string(),
@@ -324,6 +340,11 @@ fn guard_command(
             .and_then(|(home, vault)| pending_copy(&home, &vault)),
     );
     Ok(warnings)
+}
+
+/// Why no save could cover `command`.
+fn unsaveable(command: &str) -> Option<anyhow::Error> {
+    may_change(command).then(since_removal).flatten()
 }
 
 /// Checkpoint before each Git invocation in the command that needs it. Lines
@@ -339,10 +360,12 @@ fn guard_invocations(command: &str, cwd: &Path) -> Result<HookGuard, Blocked> {
                 invocation.cwd.display()
             ),
         })?;
-        guard.guard_git(&invocation.args).map_err(|error| Blocked {
-            command: command.to_string(),
-            error,
-        })?;
+        guard
+            .guard_git(&invocation.args, invocation.wrapped)
+            .map_err(|error| Blocked {
+                command: command.to_string(),
+                error,
+            })?;
     }
     Ok(guard)
 }

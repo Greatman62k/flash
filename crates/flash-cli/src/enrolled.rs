@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use flash_engine::ObjectId;
 
+use crate::enrolled_marks;
 use crate::project::{self, path_bytes};
 
 /// Directory inside the Flash home.
@@ -41,7 +42,9 @@ pub fn refresh(home: &Path, workspace: &Path) -> Result<()> {
 pub(crate) fn write(home: &Path, id: ObjectId, canonical: &Path) -> Result<()> {
     let mut contents = format!("{}\n", now_ms()).into_bytes();
     contents.extend_from_slice(&path_bytes(canonical));
-    project::write_private_atomic(&home.join(DIR).join(id.to_hex()), &contents)
+    project::write_private_atomic(&home.join(DIR).join(id.to_hex()), &contents)?;
+    enrolled_marks::note(home, id, canonical);
+    Ok(())
 }
 
 /// The id a record names `canonical` under. Damaged records are passed over
@@ -78,15 +81,38 @@ pub(crate) fn id_recorded_for(home: &Path, canonical: &Path) -> Result<Option<Ob
 /// Write the record only if there is none. This fills it in for a project
 /// enrolled before records existed, the first time a guarded command runs.
 pub fn ensure(home: &Path, workspace: &Path) -> Result<()> {
-    if exists(home, workspace)? {
-        return Ok(());
+    if !recorded(home, workspace)? {
+        return refresh(home, workspace);
     }
-    refresh(home, workspace)
+    // A project recorded before the second note existed gets one now.
+    let canonical = std::fs::canonicalize(workspace)
+        .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    enrolled_marks::note(home, project::project_id(home, workspace)?, &canonical);
+    Ok(())
 }
 
-/// Whether Flash has a record of enrolling this project. An error other than
-/// "not found" is returned, so the guard blocks instead of guessing.
+/// Whether Flash has a record or a note of enrolling this project. An error
+/// other than "not found" is returned, so the guard blocks instead of guessing.
 pub fn exists(home: &Path, workspace: &Path) -> Result<bool> {
+    if recorded(home, workspace)? {
+        return Ok(true);
+    }
+    let canonical = std::fs::canonicalize(workspace)
+        .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
+    Ok(vanished(home)?.iter().any(|(_, noted)| *noted == canonical))
+}
+
+/// Noted projects whose vault is gone. A vault still there belongs to a folder
+/// that was moved, so nothing was lost at its old path.
+fn vanished(home: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    Ok(enrolled_marks::noted(home)?
+        .into_iter()
+        .map(|(id, workspace)| (home.join("projects").join(id), workspace))
+        .filter(|(vault, _)| !vault.is_dir())
+        .collect())
+}
+
+fn recorded(home: &Path, workspace: &Path) -> Result<bool> {
     let path = record_path(home, workspace)?;
     match std::fs::symlink_metadata(&path) {
         Ok(_) => Ok(true),
@@ -99,6 +125,17 @@ pub fn exists(home: &Path, workspace: &Path) -> Result<bool> {
 /// disappeared. The rm/mv shims use these records to fail closed rather than
 /// silently treating a deleted vault as a project Flash never protected.
 pub(crate) fn recorded_projects(home: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let mut projects = records(home)?;
+    for (vault, workspace) in vanished(home)? {
+        if !projects.iter().any(|(_, seen)| *seen == workspace) {
+            projects.push((vault, workspace));
+        }
+    }
+    projects.sort();
+    Ok(projects)
+}
+
+fn records(home: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     let directory = home.join(DIR);
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -151,7 +188,6 @@ pub(crate) fn recorded_projects(home: &Path) -> Result<Vec<(PathBuf, PathBuf)>> 
             })?;
         projects.push((home.join("projects").join(id), workspace));
     }
-    projects.sort();
     Ok(projects)
 }
 

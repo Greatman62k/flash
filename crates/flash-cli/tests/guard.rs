@@ -904,6 +904,8 @@ fn orphan_worktree_add_rejects_external_destination() {
     let workspace = temp.path().join("repo");
     repo_with_victim_branch(&workspace);
     let external = temp.path().join("outside-orphan-worktree");
+    fs::create_dir(&external).expect("create external folder");
+    fs::write(external.join("keep.txt"), b"keep").expect("write external file");
     let (home, _git_path) = setup_home(&temp);
     let output = guarded_command(&home, &workspace)
         .args(["worktree", "add", "--orphan", "new-branch"])
@@ -916,7 +918,10 @@ fn orphan_worktree_add_rejects_external_destination() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!external.exists(), "external worktree must not be created");
+    assert!(
+        !external.join(".git").exists(),
+        "external worktree must not be created"
+    );
 }
 
 #[test]
@@ -946,6 +951,8 @@ fn ordinary_detached_worktree_add_is_guarded_and_external_destination_is_rejecte
     );
 
     let outside = temp.path().join("outside-worktree");
+    fs::create_dir(&outside).expect("create outside folder");
+    fs::write(outside.join("keep.txt"), b"keep").expect("write outside file");
     let output = guarded_command(&home, &workspace)
         .args(["worktree", "add", "--detach"])
         .arg(&outside)
@@ -958,7 +965,7 @@ fn ordinary_detached_worktree_add_is_guarded_and_external_destination_is_rejecte
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        !outside.exists(),
+        !outside.join(".git").exists(),
         "external destination must not be created"
     );
 }

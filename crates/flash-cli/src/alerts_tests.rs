@@ -516,3 +516,6 @@ mod runs_and_missed;
 
 #[path = "alerts_hooks_tests.rs"]
 mod hooks;
+
+#[path = "alerts_agent_tests.rs"]
+mod agent_hooks;

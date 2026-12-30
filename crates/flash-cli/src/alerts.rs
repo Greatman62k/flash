@@ -9,6 +9,7 @@
 //!   longer leads to this Flash binary, or was swapped and put back between two
 //!   passes, or the system wrapper once seen is gone or redirected;
 //! - a shell file loses the managed hook block;
+//! - an agent's hook is removed or turned off;
 //! - the home registration is missing, unreadable or names another home;
 //! - `events.log` records `off`, `allow-once`, `allow-once-used`,
 //!   `unprotected-run` or `home-mismatch`.
@@ -40,6 +41,7 @@ use crate::notify;
 use crate::project::{self, EnrolledProject};
 use crate::trust;
 
+mod agents;
 mod hooks;
 mod runs;
 mod wrapper;
@@ -91,6 +93,8 @@ pub struct Alerts {
     identities: HashMap<&'static str, wrapper::Identity>,
     /// The shell files watched for the hook `flash setup` writes.
     hooks: hooks::ShellHooks,
+    /// The agent hooks watched for the same reason.
+    agents: agents::AgentHooks,
 }
 
 impl Default for Alerts {
@@ -99,6 +103,9 @@ impl Default for Alerts {
         alerts.watch_system_wrapper(crate::setup::system_bin_dir());
         if let Ok(user_home) = crate::setup::home_dir() {
             alerts.watch_shell_files(crate::setup::shell_files_for(&user_home));
+            if let Ok(exe) = std::env::current_exe() {
+                alerts.watch_agent_hooks(user_home, exe);
+            }
         }
         alerts
     }
@@ -122,6 +129,7 @@ impl Alerts {
             system_dir: None,
             identities: HashMap::new(),
             hooks: hooks::ShellHooks::default(),
+            agents: agents::AgentHooks::default(),
         }
     }
 
@@ -203,6 +211,7 @@ impl Alerts {
         self.watch_home_wrapper(home);
         self.watch_system(home);
         self.watch_shell_hooks(home);
+        self.check_agent_hooks(home, projects);
         self.save_position(home);
     }
 

@@ -466,6 +466,8 @@ Real-Git verification (review follow-up, 2026-12-20): the `git --version` probe 
   `catch_unwind` catches only panics, so `flash hook` starts itself again (`FLASH_HOOK_WORKER`) and passes the answer
   on only if the worker exits 0 or 2. Anything else becomes a refusal.
 - The worker exits when its parent is gone, so a killed hook does not leave a save running while the call runs.
+- A stopped or stuck worker never reaches its own deadline, so the first process kills it 5 s after that and refuses
+  (2026-12-29). It reads the worker's pipes on threads and waits on them with a time limit.
 - If no worker can be started, the work is done in the first process, as before.
 - Wrapper words (`xargs`, `nice`, ...) now count toward `MAX_SHELL_DEPTH` in the read-only check. A debug build ran out
   of stack on a long chain; the release build did not.
@@ -513,3 +515,82 @@ common V2 setups, a fresh install and a project with its own agents, with no hoo
   environment is not used: it may differ from the shell the command runs in, and a wrong folder is worse than a known
   unknown. An unknown folder followed by a removal warns and does not block, as for jumps and `chdir` in programs,
   because `cd "$(git rev-parse --show-toplevel)" && rm -rf target` is ordinary.
+
+- Agent hooks also read a path with the variables they inherit filled in. This only adds folders to save; where the
+  shell is after `cd` still comes from the line alone, as above.
+- At this point, a line that writes a shell script and runs it was not parsed for the script: the contents may come from
+  a download or decoder. It got a warning (it was refused until 2026-12-30, see below). A copied or downloaded file run
+  by its own path got no warning unless its name ended in `.sh`. The later entry below records the updated detection.
+- The second enrolment note lives beside the data folder, not inside the project, because Flash writes nothing there.
+  It counts only when its vault is gone, so a folder moved aside and replaced raises no alarm.
+- Reading a shell under `flash run` showed the hook its `git` commands, which in a linked worktree it can only refuse.
+  A plain `git` there finds the wrapper, which records the branch heads, so the hook leaves it to the wrapper. A full
+  path, `sudo`, `env`, `command -p` or a line that names `PATH` could skip the wrapper and is still refused.
+
+## An agent's detached processes are known by a resource limit (2026-12-30)
+
+- `flash off` and the like were refused by looking at the processes above, so `setsid -f` plus a terminal from `script`
+  got past them. On Linux the hook now also sets the agent's `RLIMIT_LOCKS` to a fixed value (`agent_mark.rs`). The
+  kernel has ignored that limit since 2.4, children inherit it, and only root can raise it. Any process can lower it,
+  so a value at or below the mark counts, not only the mark itself; `ulimit -x 0` got past an exact match.
+- Considered: comparing cgroups and process start times (a terminal opened after the agent in the same session scope
+  would be refused), and an environment variable (a command can unset it).
+- Changed behaviour: the hook now changes a setting of the agent's process. Anything the agent launches keeps the mark,
+  including a terminal or tmux server a person then uses; there `flash off` is refused until it is closed.
+- Uses the `process` feature of `rustix`, already a dependency.
+
+## What a shell is fed is read, or warned about (2026-12-30)
+
+- `echo 'rm ...' | sh`, `sh < file` and `bash <(...)` ran commands no save had covered. Where the line spells the
+  commands out, or names a file, the hook now reads them; otherwise it saves as usual and warns.
+- `curl ... | sh` was refused at first. The owner chose a warning instead (2026-12-30): `bash -c "$(curl ...)"`,
+  `eval "$(...)"`, `curl ... | python3` and a script over 64 KiB run unread anyway, so the refusal cost a step without
+  closing the gap.
+- The owner then chose the same for a script written and run on one line (2026-12-30). Running it in two commands was
+  never refused: a script is read only to add places to save. What the warning gives up is that reading, so a one-line
+  `echo 'rm ~/x' > s.sh; sh s.sh` can lose a file outside the project. `flash off` in such a script is still refused by
+  the binary, which looks at the processes above it.
+- `source <(command)` stays allowed, as `eval "$(command)"` is: tools set a shell up that way.
+- A heredoc that no shell reads is not checked, so that writing a Dockerfile or a commit message is not refused.
+
+## `make` recipes and package scripts are read (2026-12-30)
+
+- `make` recipes and `package.json` scripts are read as shell lines, to add places to save and copy, never to refuse a
+  call (`make.rs`, `makefile.rs`, `package_scripts.rs`). Only the targets or scripts asked for are read, so that
+  `make test` does not save, or warn about, what only `make deploy` reaches.
+- Flash reads the makefile itself. `make -n` was not used: it runs `+` and `$(MAKE)` lines and every `$(shell ...)`.
+  Conditions are not evaluated, so both sides count.
+
+## Read written scripts, alert on a lost hook, refuse decoded input (2026-12-30)
+
+- Text that `echo`, `printf` or `<<<` puts in a file is read for what it names when the line can run a file. It only
+  adds copies and snapshots. A save that fails for it is a warning, so this adds no refusal. It replaces the note above
+  that a one-line `echo 'rm ~/x' > s.sh; sh s.sh` can lose a file outside the project.
+- Decoded text handed to a shell, or decoded into a file the line runs, is refused: nobody can read it beforehand.
+  `curl ... | sh` still only warns. Python is not interpreted and inline code is not blocked.
+- The service watches each agent hook's state, not the commands that change it. It tells the user and repairs nothing.
+
+## A third enrolment note, and a warning for program-made scripts (2026-12-30)
+
+- A copy of the note beside the data folder is kept in `noted` inside it, so that removing `projects`, `enrolled` and
+  `-enrolled` together is no longer silent. It reuses the existing lost-history messages and blocks.
+- A script that is not there yet, after a program that could make it, is warned about and never refused. Conditions
+  such as `[ -f .env ] && . .env` stay quiet. `python3 -m venv .venv && . .venv/bin/activate` is warned about too.
+
+## `git worktree add` outside the project (2026-12-30)
+
+- A destination outside the project is allowed when it does not exist yet or is an empty folder. Worktrees beside the
+  project are the usual layout, creating one there overwrites no file, and a block with little behind it invites
+  `flash off`. Symlinks and Flash's own data folder stay refused. The rule for `git worktree add` run inside a linked
+  worktree (paired-operation allowlist) is unchanged.
+- The new worktree is not enrolled or saved by this command; an allowed call says it has no snapshot yet.
+- `--orphan` is checked both as the parser reads it (with a value) and as Git does (a flag). Before this, the path in
+  `git worktree add --orphan <path>` was not checked at all.
+- Not changed: `flash undo` of the add restores `.git` exactly and so unlinks the new worktree (see `LIMITS.md`).
+
+## `flash undo` warns what it will change (2026-12-30)
+
+- Every `flash undo` that changes something prints warnings first, `--yes` and a run with no terminal included:
+  path counts, then the branches, tags, stash and worktrees affected, then `flash log` for a
+  different choice. `--json` carries the same lines in `warnings`. With nothing to undo it points at `flash log`.
+- It warns and does not block: `--yes` behaves as before.

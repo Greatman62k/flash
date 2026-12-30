@@ -143,6 +143,19 @@ pub(super) fn unwrap_wrappers(words: &[String], cwd: &Path) -> Option<Unwrapped>
                     cwd: current_cwd,
                 });
             }
+            // `flash run sh -c ...` hides its line like any other wrapper. A
+            // program it runs directly stays a `flash` call.
+            "flash" if words.get(index + 1).is_some_and(|word| word == "run") => {
+                return Some(
+                    flash_run_shell(&words[index + 2..], &current_cwd).unwrap_or_else(|| {
+                        Unwrapped::Exec {
+                            name: word.clone(),
+                            args: words[index + 1..].to_vec(),
+                            cwd: current_cwd,
+                        }
+                    }),
+                );
+            }
             "eval" => {
                 let mut rest = &words[index + 1..];
                 if rest.first().is_some_and(|word| word == "--") {
@@ -163,6 +176,13 @@ pub(super) fn unwrap_wrappers(words: &[String], cwd: &Path) -> Option<Unwrapped>
             }
         }
     }
+}
+
+/// The line `flash run` hands to a shell or `eval`, if it does.
+fn flash_run_shell(args: &[String], cwd: &Path) -> Option<Unwrapped> {
+    let args = args.strip_prefix(&["--".to_string()]).unwrap_or(args);
+    unwrap_wrappers(args, cwd)
+        .filter(|inner| matches!(inner, Unwrapped::Shell { .. } | Unwrapped::Eval { .. }))
 }
 
 fn skip_env(words: &[String], mut index: usize, cwd: &mut PathBuf) -> usize {

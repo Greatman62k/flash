@@ -113,7 +113,7 @@ pub(crate) fn protect_before_start(home: &Path, source: &str) -> Result<()> {
         // A record without a vault means the history was deleted. Never paper over it.
         if enrolled::exists(home, &root)? {
             bail!(
-                "its vault is missing from {}; run `flash status` there",
+                "its vault is missing from {}, so the earlier history is lost; tell the user, and run `flash status` there",
                 vault_path.display()
             );
         }

@@ -28,8 +28,10 @@ pub mod status;
 mod status_headline;
 pub mod undo;
 mod undo_pair;
+mod undo_removals;
 mod undo_skip;
 mod undo_snapshot;
+mod undo_warn;
 pub mod uninstall;
 
 /// Instant undo for your whole workspace.
@@ -121,7 +123,8 @@ pub enum Command {
 
     /// Return to the state before the last guarded command (exact restore).
     Undo {
-        /// Confirm without an interactive terminal (required with --json).
+        /// Confirm without an interactive terminal (required with --json). Removing a branch
+        /// or unlinking a worktree still asks a person at a terminal.
         #[arg(long)]
         yes: bool,
         /// Print one JSON result object.

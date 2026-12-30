@@ -48,6 +48,7 @@ fn run_restore(
     let mut ui = Ui::detect();
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
+    super::not_protected::warn_if_removed(&home);
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?)
         .with_context(|| super::not_protected::message(&home, &workspace))?;

@@ -56,7 +56,7 @@ fn off_edit_on(m: &Machine) {
 fn undo_says_what_it_reverses_and_how_old_it_is_before_it_restores() {
     let m = after_a_harmless_command();
     let snapshot = guard_snapshot(&m, "guard: git branch harmless");
-    let output = m.flash("none", &["undo", "--yes"]);
+    let output = m.flash("y\n", &["undo", "--yes"]);
     assert_success(&output);
     let text = stdout(&output);
     let named = text
@@ -75,8 +75,8 @@ fn undo_says_what_it_reverses_and_how_old_it_is_before_it_restores() {
 #[test]
 fn undo_names_the_snapshot_even_when_there_is_nothing_to_undo() {
     let m = after_a_harmless_command();
-    assert_success(&m.flash("none", &["undo", "--yes"]));
-    let output = m.flash("none", &["undo", "--yes"]);
+    assert_success(&m.flash("y\n", &["undo", "--yes"]));
+    let output = m.flash("y\n", &["undo", "--yes"]);
     assert_success(&output);
     let text = stdout(&output);
     assert!(text.contains("nothing to undo"), "{text}");
@@ -87,7 +87,7 @@ fn undo_names_the_snapshot_even_when_there_is_nothing_to_undo() {
 fn undo_json_carries_the_snapshot_label_and_time() {
     let m = after_a_harmless_command();
     let snapshot = guard_snapshot(&m, "guard: git branch harmless");
-    let output = m.flash("none", &["undo", "--json", "--yes"]);
+    let output = m.flash("y\n", &["undo", "--json", "--yes"]);
     assert_success(&output);
     let value: serde_json::Value = serde_json::from_str(stdout(&output).trim()).expect("JSON");
     assert_eq!(value["version"], 1);
@@ -101,7 +101,7 @@ fn undo_json_carries_the_snapshot_label_and_time() {
     );
     assert!(value["snapshot_age_ms"].is_u64(), "{value}");
 
-    let again = m.flash("none", &["undo", "--json", "--yes"]);
+    let again = m.flash("y\n", &["undo", "--json", "--yes"]);
     let value: serde_json::Value = serde_json::from_str(stdout(&again).trim()).expect("JSON");
     assert_eq!(value["nothing_to_undo"], true);
     assert_eq!(value["snapshot_label"], "guard: git branch harmless");
@@ -134,7 +134,7 @@ fn undo_refuses_a_snapshot_taken_before_an_unprotected_period() {
     let stale = guard_snapshot(&m, "guard: git branch before");
     off_edit_on(&m);
 
-    let output = m.flash("none", &["undo", "--yes"]);
+    let output = m.flash("y\n", &["undo", "--yes"]);
     let err = stderr(&output);
     assert!(!output.status.success(), "{}", stdout(&output));
     assert!(err.contains("switched off"), "{err}");
@@ -162,7 +162,7 @@ fn undo_json_refuses_the_same_way() {
     m.write("doc.txt", "v1");
     assert_success(&m.guard(&["branch", "before"]));
     off_edit_on(&m);
-    let output = m.flash("none", &["undo", "--json", "--yes"]);
+    let output = m.flash("y\n", &["undo", "--json", "--yes"]);
     assert!(!output.status.success());
     let value: serde_json::Value = serde_json::from_str(stdout(&output).trim()).expect("JSON");
     assert_eq!(value["ok"], false);
@@ -189,7 +189,7 @@ fn undo_with_force_restores_the_stale_snapshot_and_still_names_it() {
     m.write("doc.txt", "v1");
     assert_success(&m.guard(&["branch", "before"]));
     off_edit_on(&m);
-    let output = m.flash("none", &["undo", "--yes", "--force"]);
+    let output = m.flash("y\n", &["undo", "--yes", "--force"]);
     assert_success(&output);
     assert!(stdout(&output).contains("guard: git branch before"));
     assert_eq!(m.read("doc.txt"), "v1");
@@ -204,7 +204,7 @@ fn a_guarded_command_after_the_unprotected_period_undoes_normally() {
     off_edit_on(&m);
     assert_success(&m.guard(&["branch", "after"]));
     m.write("doc.txt", "v3");
-    let output = m.flash("none", &["undo", "--yes"]);
+    let output = m.flash("y\n", &["undo", "--yes"]);
     assert_success(&output);
     assert!(stdout(&output).contains("guard: git branch after"));
     assert_eq!(m.read("doc.txt"), "v2");
@@ -214,5 +214,5 @@ fn a_guarded_command_after_the_unprotected_period_undoes_normally() {
 fn undo_without_an_unprotected_period_needs_no_force() {
     let m = after_a_harmless_command();
     fs::write(m.path("doc.txt"), "v9").expect("edit");
-    assert_success(&m.flash("none", &["undo", "--yes"]));
+    assert_success(&m.flash("y\n", &["undo", "--yes"]));
 }

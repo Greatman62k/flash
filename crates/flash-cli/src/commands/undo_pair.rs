@@ -192,6 +192,16 @@ impl PairedUndo {
         self.ref_reverts.iter().map(RefRevert::describe).collect()
     }
 
+    /// Branches of the main repository that the second half would delete.
+    pub(super) fn deleted_branches(&self) -> impl Iterator<Item = &str> {
+        self.ref_reverts.iter().filter_map(|revert| match revert {
+            RefRevert::Delete { name, .. } => {
+                Some(name.strip_prefix("refs/heads/").unwrap_or(name))
+            }
+            _ => None,
+        })
+    }
+
     pub(super) fn admin_change_count(&self) -> usize {
         self.partner
             .as_ref()

@@ -1,6 +1,10 @@
 //! Shell tokenizer for agent hooks.
 
 use super::SimpleCommand;
+use super::fed::Input;
+
+#[path = "redirect.rs"]
+mod redirect;
 
 struct Tokenizer {
     chars: Vec<char>,
@@ -17,6 +21,12 @@ struct Tokenizer {
     /// The files output goes to.
     outputs: Vec<String>,
     opaque: bool,
+    /// Where the current command's input comes from.
+    input: Option<Input>,
+    /// The word being skipped is that input.
+    input_pending: Option<fn(String) -> Input>,
+    /// How many `(` are open. A `)` with none ends a `case` pattern.
+    open: usize,
 }
 
 /// A command line split into its simple commands.
@@ -52,6 +62,9 @@ pub(super) fn tokenize(input: &str) -> Tokens {
         writes: false,
         outputs: Vec::new(),
         opaque: false,
+        input: None,
+        input_pending: None,
+        open: 0,
     };
     tokenizer.run();
     Tokens {
@@ -77,19 +90,8 @@ impl Tokenizer {
                     self.finish_command();
                     self.index += 1;
                 }
-                '|' => {
-                    self.finish_word();
-                    self.finish_command();
-                    self.index += 1;
-                    if matches!(self.chars.get(self.index), Some('|' | '&')) {
-                        self.index += 1;
-                    }
-                }
-                '(' | ')' => {
-                    self.finish_word();
-                    self.finish_command();
-                    self.index += 1;
-                }
+                '|' => self.bar(),
+                '(' | ')' => self.paren(ch),
                 '&' => self.ampersand(),
                 '<' | '>' => self.redirect(),
                 '#' if !self.have_word => {
@@ -202,51 +204,6 @@ impl Tokenizer {
         }
     }
 
-    fn redirect(&mut self) {
-        if self.have_word && self.current.chars().all(|ch| ch.is_ascii_digit()) {
-            self.current.clear();
-            self.have_word = false;
-        } else {
-            self.finish_word();
-        }
-        let start = self.index;
-        self.index += 1;
-        while self
-            .chars
-            .get(self.index)
-            .is_some_and(|ch| matches!(ch, '<' | '>' | '|'))
-        {
-            self.index += 1;
-        }
-        let operator = &self.chars[start..self.index];
-        let output = operator.contains(&'>');
-        // A here-document's body is data, but it is read here as commands, and
-        // a lone quote in it would swallow the commands that follow.
-        self.opaque |= operator.starts_with(&['<', '<']) && operator.get(2) != Some(&'<');
-        if self.chars.get(self.index) == Some(&'&') {
-            self.index += 1;
-            if self
-                .chars
-                .get(self.index)
-                .is_some_and(|ch| ch.is_ascii_digit() || *ch == '-')
-            {
-                while self
-                    .chars
-                    .get(self.index)
-                    .is_some_and(|ch| ch.is_ascii_digit() || *ch == '-')
-                {
-                    self.index += 1;
-                }
-            } else {
-                self.skip_next_word = true;
-                self.output_pending = output;
-            }
-        } else {
-            self.skip_next_word = true;
-            self.output_pending = output;
-        }
-    }
-
     fn substitution(&mut self) {
         let open = self.index + 1;
         let Some(close) = find_matching_paren(&self.chars, open) else {
@@ -298,6 +255,9 @@ impl Tokenizer {
         self.have_word = false;
         if self.skip_next_word {
             self.skip_next_word = false;
+            if let Some(input) = self.input_pending.take() {
+                self.input = Some(input(word.clone()));
+            }
             let nowhere = matches!(word.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr");
             if std::mem::take(&mut self.output_pending) && !nowhere {
                 self.writes = true;
@@ -310,6 +270,7 @@ impl Tokenizer {
 
     fn finish_command(&mut self) {
         self.skip_next_word = false;
+        self.input_pending = None;
         // Output with no readable target still counts.
         self.writes |= std::mem::take(&mut self.output_pending);
         if self.words.is_empty() && self.subs.is_empty() && !self.writes {
@@ -320,6 +281,7 @@ impl Tokenizer {
             subs: std::mem::take(&mut self.subs),
             writes: std::mem::take(&mut self.writes),
             outputs: std::mem::take(&mut self.outputs),
+            input: self.input.take(),
         });
     }
 }

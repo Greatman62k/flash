@@ -13,6 +13,7 @@ const PURGE_FILES: &[&str] = &[
     "SERVICE_SKIPPED",
     "SYSTEM_WRAPPER",
     "SHELL_HOOKS",
+    "AGENT_HOOKS",
     "events.log",
     "events.seen",
     "agents",
@@ -56,6 +57,7 @@ pub(super) fn purge_home(home: &Path, report: &mut UninstallReport) -> Result<()
     purge_projects(home, report)?;
     purge_home_files(home, report)?;
     purge_enrolled(home, report)?;
+    crate::enrolled_marks::forget(home)?;
     purge_terminals(home, report)?;
     remove_empty_dirs(&[home.join("bin"), home.join("run-bin")]);
     match fs::remove_dir(home) {

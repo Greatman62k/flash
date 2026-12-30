@@ -28,6 +28,16 @@ pub(crate) fn hook_files(home: &Path) -> Vec<PathBuf> {
     kept
 }
 
+/// Where `id`'s hook may be, whether or not Flash's entry is there now.
+pub(super) fn marked_files(home: &Path, id: &str) -> Vec<PathBuf> {
+    let ends = format!(" {id}");
+    candidates(home)
+        .into_iter()
+        .filter(|(_, marker)| marker.ends_with(&ends))
+        .map(|(path, _)| path)
+        .collect()
+}
+
 /// Each hook file but Hermes's, and what Flash writes in it.
 fn candidates(home: &Path) -> Vec<(PathBuf, &'static str)> {
     let opencode = adapters::opencode_config_dir(home).join("plugins");

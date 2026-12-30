@@ -38,8 +38,9 @@ pub(crate) fn refuse_an_agent() -> Result<()> {
     Ok(())
 }
 
-/// How we know an agent started this. A caller can unset the variable or detach
-/// from its parents, so both signs are friction.
+/// How we know an agent started this. A caller can unset the variable, and
+/// something outside the agent's processes can be asked to run the command, so
+/// every sign is friction.
 fn agent_sign() -> Option<&'static str> {
     // A test's stand-in terminal stands in for the person too, so the suite
     // runs the same when an agent runs it.
@@ -51,8 +52,10 @@ fn agent_sign() -> Option<&'static str> {
     if std::env::var_os("CLAUDECODE").is_some_and(|value| !value.is_empty()) {
         return Some("CLAUDECODE is set, so an agent started this");
     }
-    crate::trust::trusted_home()
-        .is_ok_and(|home| crate::agent_process::started_by_agent(&home.path))
+    let below_an_agent = crate::agent_mark::carried()
+        || crate::trust::trusted_home()
+            .is_ok_and(|home| crate::agent_process::started_by_agent(&home.path));
+    below_an_agent
         .then_some("an agent started this; run it from a terminal the agent did not start")
 }
 

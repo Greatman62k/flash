@@ -133,12 +133,15 @@ OpenCode and Amp set no limit on a plugin, so Flash's plugins set their own: aft
 600 s they stop `flash hook` and refuse the call, which covers a frozen process.
 
 `flash hook` does its work in a second process. If that one crashes, runs out of
-memory or is killed, the first still refuses the call, in every agent. It costs
-about 1.4 ms a call (release build, Linux).
+memory or is killed, the first still refuses the call, in every agent. If it
+freezes, so that even its own deadline cannot fire, the first ends it 5 s after
+that deadline and refuses. The second process costs about 1.4 ms a call (release
+build, Linux).
 
 This cannot help when the agent waits less than `flash setup` asked (an older
 entry that `flash doctor` reports), or when the process the agent started is
-itself killed or crashes, or never starts. What happens then is up to the agent:
+itself killed, crashes or freezes, or never starts. What happens then is up to the
+agent:
 
 | Agent | A hook that times out or crashes |
 | --- | --- |

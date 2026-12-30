@@ -551,3 +551,19 @@ whole workspace to the pre-command state and can remove later commits or edits. 
 `undo.gif` to describe `git checkout .`; included the refreshed GIFs in `docs/media/`. The focused instruction test
 failed before the wording change and passed afterwards. `make check` passed locally on Linux. Not verified: macOS,
 CI for this change, or a fresh real-user recording of the media.
+
+## 2026-12-30 — Combined owner patch v7
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds and changes agent-hook coverage, lost-history reporting, hook-worker deadlines, detached-agent
+tracking, shell-fed and generated-script handling, `make` and package-script inspection, linked-worktree creation,
+undo warnings, tests, and documentation. After applying it, the first `make check` passed formatting and Clippy but
+found that `linked_worktree_edges::undo_does_not_move_a_branch_another_worktree_moved_during_the_command` needed to
+answer the new terminal confirmation. The test now answers yes and retains its branch-safety assertions; the focused
+test passed. A subsequent full `make check` passed (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets
+-- -D warnings`, and `cargo test --locked --all-targets`). `git diff --check` passed. The patch's prior recorded test
+claims were not independently verified. The first `scripts/demo-check.sh` run exposed that its stale-undo scenario also
+created branches, so `--force` correctly stopped at the new terminal confirmation. The scenario now changes only a Git
+config value and project files, keeping its off-period and JSON checks without triggering a branch-removal prompt;
+`scripts/demo-check.sh` then passed. The README, generated agent instructions and command reference now say `--force`
+does not bypass that prompt. Not verified: macOS or CI.

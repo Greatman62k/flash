@@ -164,17 +164,7 @@ impl Folders {
         let mut rest = word;
         while let Some((before, after)) = rest.split_once('$') {
             out.push_str(before);
-            let braced = after.strip_prefix('{');
-            let name_in = braced.unwrap_or(after);
-            let end = name_in
-                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .unwrap_or(name_in.len());
-            let (name, tail) = name_in.split_at(end);
-            let tail = if braced.is_some() {
-                tail.strip_prefix('}')
-            } else {
-                Some(tail)
-            };
+            let (name, tail) = variable(after);
             match (self.values.get(name), tail) {
                 (
                     Some(Value {
@@ -193,6 +183,47 @@ impl Folders {
         }
         out.push_str(rest);
         out
+    }
+
+    /// `word` as the shell would most likely see it, if that differs: values
+    /// the line set first, then those it inherits. A hook starts with the same
+    /// environment as the agent's command.
+    pub(super) fn as_run(&self, word: &str) -> Option<String> {
+        let filled = self.fill(word);
+        let mut out = String::new();
+        let mut rest = filled.as_str();
+        while let Some((before, after)) = rest.split_once('$') {
+            out.push_str(before);
+            let (name, tail) = variable(after);
+            match tail.and_then(|tail| Some((self.inherited(name)?, tail))) {
+                Some((value, tail)) => {
+                    out.push_str(&value);
+                    rest = tail;
+                }
+                None => {
+                    out.push('$');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        (out != word).then_some(out)
+    }
+
+    /// As `as_run`, but only when an inherited value is what made it differ.
+    pub(super) fn as_inherited(&self, word: &str) -> Option<String> {
+        self.as_run(word).filter(|run| *run != self.fill(word))
+    }
+
+    /// An inherited value that names one path. A name the line sets is left to
+    /// the line, and `HOME` and `PWD` are filled in where paths are read.
+    fn inherited(&self, name: &str) -> Option<String> {
+        if self.values.contains_key(name) || matches!(name, "" | "HOME" | "PWD") {
+            return None;
+        }
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty() && !value.contains([':', '\n']))
     }
 
     /// Follow `cd` or `pushd`. `Err` when where it goes cannot be told.
@@ -220,6 +251,22 @@ impl Folders {
         }
         Ok(true)
     }
+}
+
+/// The name after a `$`, and what follows it; nothing for an unclosed brace.
+fn variable(after: &str) -> (&str, Option<&str>) {
+    let braced = after.strip_prefix('{');
+    let name_in = braced.unwrap_or(after);
+    let end = name_in
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(name_in.len());
+    let (name, tail) = name_in.split_at(end);
+    let tail = if braced.is_some() {
+        tail.strip_prefix('}')
+    } else {
+        Some(tail)
+    };
+    (name, tail)
 }
 
 /// Whether the shell fills in `target`, so its folder cannot be told from here.

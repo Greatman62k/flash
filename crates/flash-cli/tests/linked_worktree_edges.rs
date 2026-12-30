@@ -73,7 +73,9 @@ fn undo_does_not_move_a_branch_another_worktree_moved_during_the_command() {
     assert_ne!(beta_after_reset, beta_tip, "beta's reset must have run");
 
     // Undoing alpha's command puts alpha's own change back and nothing else.
-    let out = undo(&m, &alpha);
+    // Removing the branch created by alpha's command now requires an explicit
+    // person at a terminal, even with --yes.
+    let out = m.flash_in(&alpha, "y\n", &["undo", "--yes"]);
     assert_success(&out);
     assert_eq!(
         git_out(&alpha, &["rev-parse", "--abbrev-ref", "HEAD"]),

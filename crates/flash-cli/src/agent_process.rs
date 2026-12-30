@@ -3,8 +3,9 @@
 //! An agent runs its own hook, so the first process above the hook that is not
 //! a wrapper such as `sh -c` is the agent. A command that weakens protection is
 //! refused when a recorded agent is above it, however the command was built.
-//! A process that detaches from its parents gets away, and nothing here stops
-//! a file being written, so this is friction and not a lock.
+//! A process that detaches from its parents is still known by the mark the
+//! agent passed on to it (`agent_mark`). Nothing here stops a file being
+//! written, so this is friction and not a lock.
 
 use std::fs;
 use std::io::Write;
@@ -12,6 +13,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+
+use crate::agent_mark;
 
 /// In the Flash home: one `pid<TAB>start time` line for each agent seen.
 const FILE: &str = "agents";
@@ -66,6 +69,8 @@ pub(crate) fn remember(home: &Path) -> Result<()> {
     if !home.is_dir() {
         return Ok(());
     }
+    // On every call: an agent recorded by an earlier Flash has no mark yet.
+    agent_mark::put(agent.pid);
     let mut seen: Vec<String> = recorded(home).into_iter().filter(|l| alive(l)).collect();
     if seen.contains(&agent.record()) {
         return Ok(());

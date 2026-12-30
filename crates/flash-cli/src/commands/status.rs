@@ -23,9 +23,14 @@ pub fn run(json_output: bool) -> u8 {
 fn run_status(json_output: bool) -> Result<u8> {
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
+    super::not_protected::warn_if_removed(&home);
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault_root = project::vault_path(&home, &workspace)?;
     if !vault_root.is_dir() {
+        let reason = match super::not_protected::lost_history(&home, &workspace) {
+            Some(lost) => lost.to_string(),
+            None => format!("no vault for {}", workspace.display()),
+        };
         if json_output {
             let value = json!({
                 "version": 1,
@@ -33,7 +38,7 @@ fn run_status(json_output: bool) -> Result<u8> {
                 "protected": false,
                 "state": "not_protected",
                 "exit_code": 1,
-                "reason": format!("no vault for {}", workspace.display()),
+                "reason": reason,
                 "workspace": json::path_value(&workspace),
                 "flash_home": json::path_value(&home),
                 "vault": json::path_value(&vault_root),
@@ -44,10 +49,7 @@ fn run_status(json_output: bool) -> Result<u8> {
             return Ok(1);
         }
         let mut ui = Ui::detect();
-        let printed = ui.styled_line(
-            Tone::Fail,
-            format_args!("flash: not protected: no vault for {}", workspace.display()),
-        )?;
+        let printed = ui.styled_line(Tone::Fail, format_args!("flash: not protected: {reason}"))?;
         if !printed
             || !ui.line(format_args!("  flash home: {}", home.display()))?
             || !ui.line(format_args!("  vault: {}", vault_root.display()))?

@@ -14,13 +14,13 @@ use crate::events;
 use crate::guard::classify::{
     Classification, CommandSet, Decision, GitConfig, Resolution, classify_resolved,
     effective_working_dir, global_options, init_separate_git_dir_target_resolved,
-    is_ordinary_init_resolved, resolve_invocation, worktree_add_target_resolved,
-    worktree_remove_target_resolved,
+    is_ordinary_init_resolved, resolve_invocation, worktree_remove_target_resolved,
 };
 use crate::guard::config::{os_string_from_bytes, sanitize_git_probe};
 use crate::guard::hint::{self, ExternalGitMetadata, PartnerUnavailable, VaultMissing};
 use crate::guard::linked_worktree::{self, GitMetadataLayout};
 use crate::guard::locks::{wait_for_git_locks, wait_for_pair_locks};
+use crate::guard::worktree_add;
 use crate::pair::{self, PairRecord};
 use crate::progress_line;
 use crate::project;
@@ -114,6 +114,11 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         git_args,
     ) {
         Ok(pending) => {
+            if let Some(note) =
+                worktree_add::note(&home, &globals, &root, &vault_path, &resolved_args)
+            {
+                eprintln!("flash: warning: {note}");
+            }
             let code = exec_real_git(&real_git, git_args);
             if let Some(pending) = pending {
                 finish_pair(&pending, &real_git, &globals);
@@ -219,10 +224,7 @@ pub(crate) fn guarded_steps(
 ) -> Result<Option<PendingPair>> {
     let _perf_fn = flash_engine::perf::span("guard.guarded_steps");
     let remove_target = worktree_remove_target_resolved(resolved_args);
-    let add_target = worktree_add_target_resolved(resolved_args);
-    if let Some(target) = add_target.as_deref() {
-        validate_worktree_add_target(globals, root, target)?;
-    }
+    worktree_add::outside_destination(home, globals, root, resolved_args)?;
     if let Some(target) = init_separate_git_dir_target_resolved(resolved_args) {
         validate_metadata_target(globals, root, &target, "separate Git directory")?;
     }
@@ -518,42 +520,6 @@ fn validate_metadata_target(
     if !check_path.starts_with(&root) {
         bail!(
             "{description} {} is outside protected project {}; Flash cannot checkpoint it",
-            absolute.display(),
-            root.display()
-        );
-    }
-    Ok(())
-}
-
-/// Worktree creation writes files in its destination as well as metadata in
-/// the source repository. This implementation can recover the source project
-/// snapshot, so it requires the destination (or its nearest existing parent)
-/// to remain inside that same project. External destinations are rejected
-/// rather than falsely claiming they are protected.
-fn validate_worktree_add_target(globals: &[OsString], root: &Path, target: &OsStr) -> Result<()> {
-    let cwd = effective_working_dir(globals).map_err(anyhow::Error::msg)?;
-    let target_path = Path::new(target);
-    let absolute = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        cwd.join(target_path)
-    };
-    let check_path = if fs::symlink_metadata(&absolute).is_ok() {
-        fs::canonicalize(&absolute)
-            .with_context(|| format!("resolve worktree destination {}", absolute.display()))?
-    } else {
-        let parent = absolute.parent().unwrap_or(&cwd);
-        fs::canonicalize(parent).with_context(|| {
-            format!(
-                "resolve parent of worktree destination {}",
-                absolute.display()
-            )
-        })?
-    };
-    let root = fs::canonicalize(root).context("resolve protected project root")?;
-    if !check_path.starts_with(&root) {
-        bail!(
-            "worktree destination {} is outside protected project {}; Flash cannot checkpoint files created there",
             absolute.display(),
             root.display()
         );

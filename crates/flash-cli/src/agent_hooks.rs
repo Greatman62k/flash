@@ -42,10 +42,12 @@ mod payload;
 mod plugins;
 mod vscode;
 mod vscode_payload;
+mod watched;
 
 pub(crate) use adapters::{Adapter, AllowStyle, Deny, Health};
 pub(crate) use guarded::{Format, Switch, hook_files, settings_files, switches};
 pub(crate) use payload::Payload;
+pub(crate) use watched::{Watched, watched};
 
 pub(super) const OPENCODE_MARKER: &str = "// flash-agent-hook opencode";
 pub(super) const OPENCODE_PLUGIN: &str = "flash-guard.js";

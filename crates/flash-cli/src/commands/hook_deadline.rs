@@ -50,7 +50,7 @@ pub(super) fn start(adapter: &'static Adapter) {
 }
 
 /// How long the hook may work. The environment variable can only shorten it.
-fn limit(adapter: &Adapter) -> Duration {
+pub(super) fn limit(adapter: &Adapter) -> Duration {
     let usual = Duration::from_secs(adapter.wait_secs()).saturating_sub(MARGIN);
     let asked = std::env::var("FLASH_HOOK_DEADLINE_MS")
         .ok()

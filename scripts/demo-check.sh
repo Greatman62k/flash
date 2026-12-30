@@ -485,6 +485,8 @@ rm -f "$REPO4/pipe" "$REPO4/scratch.txt" "$REPO4/scratch2.txt"
 
 # ---------------------------------------------------------------------------
 # undo refuses a snapshot from before an unprotected period unless --force.
+# This scenario changes files and config, but creates no branch that needs a
+# separate person-at-terminal confirmation during the forced undo.
 # ---------------------------------------------------------------------------
 REPO5="$TMP/repo5"
 mkdir -p "$REPO5"
@@ -499,17 +501,16 @@ flash_on
 
 say "undo refuses a snapshot from before an off period unless --force, and reports JSON metadata"
 printf 'v1\n' > "$REPO5/doc.txt"
-"$WRAPPER_GIT" branch before >/dev/null 2>&1
-stale_undo_id=$("$FLASH_BIN" log --json | grep -F 'guard: git branch before' | head -n 1 |
+"$WRAPPER_GIT" config flash.demo before >/dev/null 2>&1
+stale_undo_id=$("$FLASH_BIN" log --json | grep -F 'guard: git config flash.demo before' | head -n 1 |
   sed -n 's/.*"snapshot_id":"\([0-9a-f]*\)".*/\1/p')
-[ -n "$stale_undo_id" ] || fail "could not find the guard snapshot for the branch"
+[ -n "$stale_undo_id" ] || fail "could not find the guard snapshot for the config write"
 if ! command -v script >/dev/null 2>&1; then
   skip "terminal" "needs the script command to give flash a pseudo terminal"
 else
   out=$(on_pty y "$FLASH_BIN" off 2>&1) || fail "flash off failed on a terminal: $out"
   printf 'v2\n' > "$REPO5/doc.txt"
   printf 'new\n' > "$REPO5/newfile.txt"
-  "$WRAPPER_GIT" branch while-off >/dev/null 2>&1
   flash_on
   rc=0
   refused=$("$FLASH_BIN" undo --yes 2>&1) || rc=$?
@@ -526,7 +527,7 @@ else
   json_out=$("$FLASH_BIN" undo --yes --force --json) || fail "undo --force --json failed"
   printf '%s\n' "$json_out"
   json_has "$json_out" '"ok":true' || fail "undo --force --json did not report success"
-  json_has "$json_out" '"snapshot_label":"guard: git branch before"' ||
+  json_has "$json_out" '"snapshot_label":"guard: git config flash.demo before"' ||
     fail "undo --force --json did not report the snapshot label"
   json_has "$json_out" '"snapshot_time":"' || fail "undo --force --json did not report the snapshot time"
   json_has "$json_out" '"snapshot_age_ms":' || fail "undo --force --json did not report the snapshot age"
@@ -688,13 +689,15 @@ json_has "$guard_log" '"label":"guard: git branch -m renamed"' ||
 json_has "$guard_log" '"label":"guard: git config user.name Flash Demo 2"' ||
   fail "config write was not checkpointed"
 outside_wt="$TMP/outside-worktree"
+mkdir -p "$outside_wt"
+printf 'keep\n' > "$outside_wt/keep.txt"
 if out=$("$WRAPPER_GIT" worktree add --detach "$outside_wt" 2>&1); then
-  fail "worktree add outside the project was not blocked"
+  fail "worktree add into a folder in use outside the project was not blocked"
 fi
 printf '%s\n' "$out"
 json_has "$out" "outside protected project" ||
   fail "the external worktree block did not say the destination is outside the project"
-[ ! -e "$outside_wt" ] || fail "the external worktree was created"
+[ ! -e "$outside_wt/.git" ] || fail "the external worktree was created"
 
 # A linked worktree of a protected repository: guarded commands are paired,
 # undone on both sides, and the commands Flash cannot undo there stay blocked.

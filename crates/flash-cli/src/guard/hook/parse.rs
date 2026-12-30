@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 use super::GitInvocation;
 
+#[path = "decoded.rs"]
+mod decoded;
+#[path = "fed.rs"]
+mod fed;
 #[path = "flash_call.rs"]
 mod flash_call;
 #[path = "folders.rs"]
@@ -17,12 +21,17 @@ mod read_only;
 mod tokenize;
 #[path = "wrappers.rs"]
 mod wrappers;
+#[path = "written.rs"]
+mod written;
 
+use super::patch::real_path;
+use flash_call::{runs_plain_git, starts_shell_by_flash_run};
 use folders::Folders;
 pub(super) use folders::removes;
 use named::Mentions;
 pub(super) use named::{Reach, matches, paths_in, reached, wildcard};
 pub(super) use read_only::is_read_only;
+pub(in crate::guard::hook) use read_only::may_change;
 use read_only::program_only_reads;
 pub(super) use tokenize::plain_command;
 use tokenize::tokenize;
@@ -40,6 +49,8 @@ const HOLDERS: &[&str] = &[
 #[derive(Default)]
 pub(super) struct Found {
     pub(super) git: Vec<GitInvocation>,
+    /// The commands being read are in a shell under `flash run`.
+    under_flash_run: bool,
     /// It runs a `flash` command that weakens protection.
     pub(super) switches_off: bool,
     /// What the line has set so far.
@@ -58,6 +69,11 @@ pub(super) struct Found {
     pub(super) runs: Vec<Run>,
     /// Shell scripts the line runs.
     pub(super) scripts: Vec<ScriptRef>,
+    /// A shell is handed commands the line does not spell out.
+    pub(super) unread_input: bool,
+    /// What it writes that it may run.
+    handed: written::Handed,
+    decoded: decoded::Decoded,
 }
 
 /// A script file as a line names it.
@@ -68,6 +84,8 @@ pub(super) struct ScriptRef {
     pub(super) sourced: bool,
     /// Run by its own path, so its first line says what reads it.
     pub(super) by_name: bool,
+    /// How many of the line's runs come before it.
+    pub(super) after: usize,
 }
 
 /// One program of a line. `=` stands for values set on the line, which a later
@@ -134,6 +152,7 @@ impl Found {
                 cwd: cwd.to_path_buf(),
                 sourced,
                 by_name,
+                after: self.runs.len(),
             });
         }
     }
@@ -174,44 +193,6 @@ pub(super) fn simple_words_and_values(line: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Whether `line` may change files. `is_read_only` leaves Git to the Git guard,
-/// which only looks at the session's own folder: for any other folder a Git
-/// command that is not plainly a reader counts as a change.
-pub(super) fn may_change(line: &str) -> bool {
-    !is_read_only(line)
-        || scan(line, Path::new("/")).git.iter().any(|git| {
-            let mut args = git.args.iter().filter_map(|arg| arg.to_str());
-            let subcommand = loop {
-                match args.next() {
-                    // These take the next word.
-                    Some("-C" | "-c") => {
-                        args.next();
-                    }
-                    Some(arg) if arg.starts_with('-') => {}
-                    other => break other,
-                }
-            };
-            !subcommand.is_none_or(|name| GIT_READERS.contains(&name))
-        })
-}
-
-const GIT_READERS: &[&str] = &[
-    "blame",
-    "cat-file",
-    "describe",
-    "diff",
-    "grep",
-    "help",
-    "log",
-    "ls-files",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "status",
-    "version",
-];
-
 pub(super) struct SimpleCommand {
     pub(super) words: Vec<String>,
     pub(super) subs: Vec<String>,
@@ -219,6 +200,8 @@ pub(super) struct SimpleCommand {
     pub(super) writes: bool,
     /// The files its output goes to.
     pub(super) outputs: Vec<String>,
+    /// Where its input comes from, if the line says.
+    input: Option<fed::Input>,
 }
 
 fn normalize_cwd(cwd: &Path) -> PathBuf {
@@ -239,9 +222,22 @@ fn parse_into(input: &str, state: &mut Folders, out: &mut Found, depth: usize) {
     }
     let tokens = tokenize(input);
     out.mentions.opaque |= tokens.opaque;
-    for command in tokens.commands {
-        handle_command(&command, state, out, depth);
+    for (at, command) in tokens.commands.iter().enumerate() {
+        handle_command(command, state, out, depth);
+        fed::read(command, &tokens.commands, state, out, depth);
+        written::note(at, &tokens.commands, out);
+        decoded::note(at, &tokens.commands, &state.cwd, out);
     }
+}
+
+/// Text `command` writes and may run, each with a folder it could run in.
+pub(super) fn written_lines(command: &str, cwd: &Path) -> Vec<(String, PathBuf)> {
+    written::lines(&scan(command, cwd))
+}
+
+/// Whether `command` gives a shell text that only exists once decoded.
+pub(super) fn runs_decoded(command: &str, cwd: &Path) -> bool {
+    decoded::runs(&scan(command, cwd))
 }
 
 fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found, depth: usize) {
@@ -259,6 +255,7 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
     let reads = program_only_reads(command, depth);
     out.mentions.note_around(command, start, reads, &state.cwd);
     out.ran_around(command, start, &state.cwd);
+    note_filled(&command.words[start..], &command.outputs, state, out, reads);
     // In a line that is not fully understood, any word may be a target.
     if out.mentions.opaque
         && let Some(program) = words.first()
@@ -302,9 +299,11 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
                 let fed = !command.subs.is_empty() || words.iter().any(|word| is_feeder(word));
                 out.switches_off |= flash_call::weakens(&out.values, &args, fed);
             } else if base == "git" {
+                let wrapped = out.under_flash_run && runs_plain_git(&command.words);
                 out.git.push(GitInvocation {
                     args: args.into_iter().map(OsString::from).collect(),
                     cwd,
+                    wrapped,
                 });
             } else if let Some(suffix) = base.strip_prefix("git-") {
                 let mut git_args = vec![OsString::from(suffix)];
@@ -312,6 +311,7 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
                 out.git.push(GitInvocation {
                     args: git_args,
                     cwd,
+                    wrapped: false,
                 });
             }
         }
@@ -324,7 +324,12 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
             out.runs_in(&cwd);
             let before = &command.words[..start];
             let mut child = state.child(cwd, before);
+            let outer = out.under_flash_run;
+            // A line that names `PATH` may take the wrapper off it.
+            out.under_flash_run =
+                (outer || starts_shell_by_flash_run(&named)) && !inner.contains("PATH");
             parse_into(&inner, &mut child, out, depth + 1);
+            out.under_flash_run = outer;
         }
         Some(Unwrapped::Eval { command }) => {
             parse_into(&command, state, out, depth + 1);
@@ -336,6 +341,42 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
             out.ran(first, &words[1..], &state.cwd, reads);
         }
     }
+}
+
+/// Name the paths a command holds in variables as well as as written. This
+/// only adds folders to save: where the shell goes is still read from the line.
+fn note_filled(
+    words: &[String],
+    outputs: &[String],
+    state: &Folders,
+    out: &mut Found,
+    reads: bool,
+) {
+    let program = words.first().map_or("", |word| basename(word));
+    // A `cd` the line spells out is followed. One to an inherited folder is
+    // not, so that folder is saved as if it were named for a change.
+    let moves = matches!(program, "cd" | "pushd");
+    let git = words.iter().any(|word| {
+        let name = basename(word);
+        name == "git" || name.starts_with("git-")
+    });
+    let filled: Vec<String> = words
+        .iter()
+        .filter_map(|word| {
+            if moves {
+                state.as_inherited(word)
+            } else {
+                state.as_run(word)
+            }
+        })
+        .collect();
+    out.mentions
+        .note(&filled, !moves && (reads || git), &state.cwd);
+    let outputs: Vec<String> = outputs
+        .iter()
+        .filter_map(|word| state.as_run(word))
+        .collect();
+    out.mentions.note(&outputs, false, &state.cwd);
 }
 
 /// A program that hands what it reads to another as arguments.

@@ -28,6 +28,7 @@ impl Protected {
         let mut whole = hook_files(&user_home);
         whole.push(flash_home.to_path_buf());
         whole.extend(trust::trust_dir().ok().flatten());
+        whole.extend(crate::enrolled_marks::dir());
         let exe = std::env::current_exe().ok().map(|exe| real_path(&exe));
         Self {
             whole: whole.iter().map(|path| real_path(path)).collect(),
