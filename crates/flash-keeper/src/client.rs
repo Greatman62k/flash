@@ -11,6 +11,8 @@ use flash_engine::{EntryKind, ObjectId, ObjectKind, Tree, Vault};
 use crate::peer;
 use crate::wire;
 
+const LARGEST_LIST: u64 = 1 << 30;
+
 pub struct Client {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
@@ -95,7 +97,9 @@ impl Client {
     pub fn list(&mut self) -> Result<String> {
         self.writer.write_all(&[wire::LIST])?;
         wire::read_status(&mut self.reader)?;
-        Ok(String::from_utf8_lossy(&wire::read_bytes(&mut self.reader)?).into_owned())
+        // The list outgrows the limit on other fields as history grows.
+        let lines = wire::read_bytes_up_to(&mut self.reader, LARGEST_LIST)?;
+        Ok(String::from_utf8_lossy(&lines).into_owned())
     }
 
     /// Fill `into`, an empty vault, with one snapshot, checking every object.

@@ -12,6 +12,8 @@ use flash_engine::{EntryKind, ObjectId, ObjectKind, Tree, Vault};
 
 /// Trees and snapshots are read into memory, so they are bounded.
 const LARGEST_METADATA: u64 = 64 * 1024 * 1024;
+/// A project path is kept in the log for good, so it is bounded.
+const LONGEST_PROJECT: usize = 4096;
 
 pub struct Store {
     vault: Vault,
@@ -24,10 +26,12 @@ pub struct Store {
 impl Store {
     pub fn open(root: &Path, quota: u64) -> Result<Self> {
         let vault = Vault::create(root).context("open keeper store")?;
-        let used = size_of(&root.join("objects"))?;
+        let log = root.join("snapshots.log");
+        let logged = fs::metadata(&log).map_or(0, |found| found.len());
+        let used = size_of(&root.join("objects"))?.saturating_add(logged);
         Ok(Self {
             incoming: root.join("incoming"),
-            log: root.join("snapshots.log"),
+            log,
             vault,
             used,
             quota,
@@ -130,18 +134,35 @@ impl Store {
     }
 
     /// Note a complete snapshot, with the keeper's own clock.
-    pub fn record(&self, id: ObjectId, project: &[u8]) -> Result<()> {
+    pub fn record(&mut self, id: ObjectId, project: &[u8]) -> Result<()> {
         self.require_root(id)?;
+        if project.len() > LONGEST_PROJECT {
+            bail!("the project path is too long");
+        }
         let received = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let project = String::from_utf8_lossy(project)
             .escape_default()
             .to_string();
+        let lines = self.list()?;
+        let known = String::from_utf8_lossy(&lines).lines().any(|line| {
+            let mut fields = line.splitn(3, ' ');
+            fields.next() == Some(id.to_hex().as_str()) && fields.nth(1) == Some(project.as_str())
+        });
+        if known {
+            return Ok(());
+        }
+        let line = format!("{id} {received} {project}\n");
+        let len = line.len() as u64;
+        if self.used.saturating_add(len) > self.quota {
+            bail!("the keeper is full; nothing old was removed");
+        }
         let mut log = OpenOptions::new()
             .append(true)
             .create(true)
             .open(&self.log)?;
-        writeln!(log, "{id} {received} {project}")?;
+        log.write_all(line.as_bytes())?;
         log.sync_all()?;
+        self.used += len;
         Ok(())
     }
 

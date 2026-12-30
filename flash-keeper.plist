@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.flash.keeper</string>
+  <key>UserName</key><string>_flashkeeper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/PrivilegedHelperTools/flash</string>
+    <string>keeper</string>
+    <string>serve</string>
+    <string>--socket</string><string>/private/var/db/flash-keeper/sock</string>
+    <string>--store</string><string>/private/var/db/flash-keeper/store</string>
+    <!-- UserName selects the keeper account. Replace 501 with the protected client's id (id -u). -->
+    <string>--uid</string><string>501</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/private/var/db/flash-keeper/keeper.log</string>
+</dict>
+</plist>

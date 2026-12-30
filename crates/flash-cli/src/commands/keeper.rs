@@ -81,8 +81,9 @@ fn push(socket: &Path) -> Result<()> {
     let workspace = project::find_workspace_from_vault(&home, &current)?;
     let vault = Vault::open(&project::vault_path(&home, &workspace)?)
         .with_context(|| super::not_protected::message(&home, &workspace))?;
-    // Connect first: with no keeper there is no reason to scan the project.
-    let mut client = Client::connect(socket, false)?;
+    // Check first: with no keeper there is no reason to scan the project. The
+    // connection is not held, since the keeper drops one that stays idle.
+    drop(Client::connect(socket, false)?);
     let id = checkpoint(
         &vault,
         &workspace,
@@ -90,16 +91,14 @@ fn push(socket: &Path) -> Result<()> {
         Some("keeper".into()),
     )?;
     let _pin = vault.pin_snapshot(id)?;
-    client.push(&vault, id, &workspace)?;
+    Client::connect(socket, false)?.push(&vault, id, &workspace)?;
     Printer::new().line(format_args!("flash: the keeper holds {id}"))?;
     Ok(())
 }
 
 /// Needs no Flash home: after a wipe there may be none.
 fn restore(socket: &Path, id: ObjectId, to: &Path) -> Result<()> {
-    let mut name = to.as_os_str().to_owned();
-    name.push(".flash-fetch");
-    let scratch = PathBuf::from(name);
+    let scratch = working_folder(to)?;
     // Fails if it exists, so only a folder made here is removed below.
     std::fs::create_dir(&scratch)
         .with_context(|| format!("create working folder {}", scratch.display()))?;
@@ -108,6 +107,17 @@ fn restore(socket: &Path, id: ObjectId, to: &Path) -> Result<()> {
     outcome?;
     Printer::new().line(format_args!("flash: restored {id} into {}", to.display()))?;
     Ok(())
+}
+
+/// A sibling of `to`, never inside it, however `to` is spelled.
+fn working_folder(to: &Path) -> Result<PathBuf> {
+    let full: PathBuf = std::path::absolute(to)?.components().collect();
+    let mut name = full
+        .file_name()
+        .with_context(|| format!("cannot restore into {}", to.display()))?
+        .to_owned();
+    name.push(".flash-fetch");
+    Ok(full.with_file_name(name))
 }
 
 fn fetch_into(socket: &Path, id: ObjectId, scratch: &Path, to: &Path) -> Result<()> {

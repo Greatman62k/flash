@@ -597,9 +597,10 @@ independently verified. Not verified: macOS, CI for this change, or performance 
 
 Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
 recorded. It adds an experimental `flash-keeper` crate and `flash keeper serve|push|list|restore`, using a local
-Unix socket to keep an add-only snapshot copy under another user. The copy is manual; service setup, cleanup and
-reboot persistence are not provided. Added its keeper tests and documentation. Linux `make check` passed: formatting,
-Clippy with warnings denied, and all targets, including the five keeper integration tests. The first check attempt
-failed when the build filesystem filled; `cargo clean` reclaimed 73.5 GiB of generated target artifacts, and the
-clean rerun passed. The patch's prior test claims and attribution were not independently verified. Not verified:
-macOS or CI, a real two-user VM session, or service/reboot behavior.
+Unix socket to keep an add-only snapshot copy under another user. A follow-up owner patch fixes idle connection
+handling, restore scratch paths and keeper log quota accounting, and adds tests for repeated and overlong names.
+Example systemd and launchd service files are supplied; setup remains manual. Linux `make check` passed: formatting,
+Clippy with warnings denied, and all targets, including six keeper integration tests. `git diff --check` passed and
+the launchd plist parsed with Python's `plistlib`. `systemd-analyze verify` could not fully verify the unit because
+`/usr/local/bin/flash` is not installed on this host. Not verified: macOS or CI, service activation on either OS,
+or a real two-user VM session. The patch's prior test claims and attribution were not independently verified.

@@ -2,18 +2,33 @@
 
 A second copy of snapshots, held by another user. The protocol can add and read, never delete.
 
-## Try it on Linux, in a disposable VM
+## Set it up on Linux
 
-As root, with the `flash` binary in a root-owned place (your user must not be able to replace it):
+The supplied `flash-keeper.service` runs the keeper as a separate system user. The `flash` binary must be
+in a root-owned location the protected user cannot replace. As root, from the repository root:
 
 ```sh
 install -m 755 target/release/flash /usr/local/bin/flash
-useradd --system flash-keeper
-install -d -o flash-keeper -m 755 /run/flash-keeper
-install -d -o flash-keeper -m 700 /var/lib/flash-keeper
-runuser -u flash-keeper -- /usr/local/bin/flash keeper serve \
-  --socket /run/flash-keeper/sock --store /var/lib/flash-keeper/store --uid "$(id -u YOU)"
+useradd --system --no-create-home flash-keeper
+install -m 644 flash-keeper.service /etc/systemd/system/flash-keeper.service
 ```
+
+Edit `ExecStart` in `/etc/systemd/system/flash-keeper.service`: replace `1000` after `--uid` with the
+protected user's numeric id from `id -u`. `User=flash-keeper` selects the keeper process account; `--uid`
+selects the protected user allowed to connect. Then enable and start the service:
+
+```sh
+systemctl daemon-reload
+systemctl enable --now flash-keeper.service
+```
+
+Systemd creates `/run/flash-keeper` and `/var/lib/flash-keeper` with the service user's ownership. The
+unit restarts the keeper after a failure and starts it at boot once enabled.
+
+An example macOS launchd property list is supplied as `flash-keeper.plist`. It runs as `_flashkeeper`
+and uses `/private/var/db/flash-keeper` for its socket, store and log. Set `--uid` to the protected
+user's id; `UserName` selects the keeper process account. Account creation, directory ownership,
+installation and launchd activation are manual; this plist has not been run on macOS.
 
 As yourself, inside a protected project:
 
@@ -23,10 +38,12 @@ flash keeper list --socket /run/flash-keeper/sock
 flash keeper restore ID --to ~/recovered --socket /run/flash-keeper/sock
 ```
 
+On macOS, use `/private/var/db/flash-keeper/sock` as the `--socket` value from the launchd plist.
+
 ## Not done yet
 
 - Nothing is copied automatically. Only what you `push` is kept.
-- No service files. `/run` is emptied at reboot.
+- The service examples need manual account and directory setup; neither service has been tested on its target OS.
 - No cleanup: when the quota is reached, new copies are refused.
 - One protected user and one connection at a time. A program of yours can hold the connection and delay copies.
 - A program of yours can fill the quota with junk, which stops new copies but removes none.

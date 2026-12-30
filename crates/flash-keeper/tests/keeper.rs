@@ -119,3 +119,17 @@ fn a_keeper_run_by_the_same_user_is_not_trusted() -> Outcome {
     assert!(Client::connect(&setup.socket, false).is_err());
     Ok(())
 }
+
+#[test]
+fn the_log_cannot_outgrow_the_quota_with_long_or_repeated_names() -> Outcome {
+    let setup = start(1 << 20, me())?;
+    let id = save(&setup)?;
+    push(&setup, id)?;
+    let once = Client::connect(&setup.socket, true)?.list()?;
+    push(&setup, id)?;
+    assert_eq!(Client::connect(&setup.socket, true)?.list()?, once);
+    let long = PathBuf::from("x".repeat(5000));
+    let mut client = Client::connect(&setup.socket, true)?;
+    assert!(client.push(&setup.vault, id, &long).is_err());
+    Ok(())
+}

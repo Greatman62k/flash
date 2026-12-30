@@ -1,0 +1,20 @@
+[Unit]
+Description=Flash keeper (experimental)
+
+[Service]
+User=flash-keeper
+# User=flash-keeper selects the keeper UID. --uid is the protected client's UID:
+# replace 1000 with the result of id -u for the protected user.
+ExecStart=/usr/local/bin/flash keeper serve --socket /run/flash-keeper/sock --store /var/lib/flash-keeper/store --uid 1000
+RuntimeDirectory=flash-keeper
+RuntimeDirectoryMode=0755
+StateDirectory=flash-keeper
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

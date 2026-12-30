@@ -60,8 +60,12 @@ pub fn write_bytes(to: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn read_bytes(from: &mut impl Read) -> Result<Vec<u8>> {
+    read_bytes_up_to(from, LARGEST_TEXT)
+}
+
+pub fn read_bytes_up_to(from: &mut impl Read, largest: u64) -> Result<Vec<u8>> {
     let len = read_u64(from)?;
-    if len > LARGEST_TEXT {
+    if len > largest {
         bail!("a {len}-byte field is too long");
     }
     let mut bytes = Vec::new();
