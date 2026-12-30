@@ -45,6 +45,6 @@ On macOS, use `/private/var/db/flash-keeper/sock` as the `--socket` value from t
 - Nothing is copied automatically. Only what you `push` is kept.
 - The service examples need manual account and directory setup; neither service has been tested on its target OS.
 - No cleanup: when the quota is reached, new copies are refused.
-- One protected user and one connection at a time. A program of yours can hold the connection and delay copies.
+- One protected user and four active connections. Each request has a size-based deadline, and upload bodies are read into separate temporary files without holding the store lock. Four slow clients can still occupy every slot until their deadlines expire.
 - A program of yours can fill the quota with junk, which stops new copies but removes none.
 - `sudo` or root can destroy the store. It is on the same disk.

@@ -2,6 +2,7 @@
 
 - `nix` (flash-keeper): the kernel-reported user id at each end of the socket, without `unsafe` code here.
 - The keeper uses a local Unix socket. Rule 7 still holds: nothing leaves the machine.
+- `tempfile` stages concurrent keeper uploads in separate private files, so network reads do not hold the store lock.
 - `similar` (flash-engine): line diffs for `flash changes`; a hand-written diff would be slower and easier to get wrong.
 - `clap` (derive): defines the `flash` CLI and renders consistent help, version, and usage errors.
 - `blake3`: content-addressed object ids and canonical tree hashing.

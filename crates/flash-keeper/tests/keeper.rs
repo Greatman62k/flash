@@ -1,9 +1,12 @@
 //! The keeper's promises.
 
 use std::fs;
-use std::os::unix::net::UnixListener;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use flash_engine::{ObjectId, ObjectKind, SnapshotKind, Vault, checkpoint, restore_to_new_dir};
 use flash_keeper::{Client, Store, serve};
@@ -25,8 +28,8 @@ fn start(quota: u64, allowed_uid: u32) -> Result<Setup, Box<dyn std::error::Erro
     let temp = tempfile::tempdir()?;
     let socket = temp.path().join("keeper.sock");
     let listener = UnixListener::bind(&socket)?;
-    let mut store = Store::open(&temp.path().join("store"), quota)?;
-    thread::spawn(move || serve(&listener, &mut store, allowed_uid));
+    let store = Store::open(&temp.path().join("store"), quota)?;
+    thread::spawn(move || serve(&listener, store, allowed_uid));
     let work = temp.path().join("work");
     fs::create_dir_all(work.join("src"))?;
     fs::write(work.join("src/main.rs"), "fn main() {}\n")?;
@@ -131,5 +134,67 @@ fn the_log_cannot_outgrow_the_quota_with_long_or_repeated_names() -> Outcome {
     let long = PathBuf::from("x".repeat(5000));
     let mut client = Client::connect(&setup.socket, true)?;
     assert!(client.push(&setup.vault, id, &long).is_err());
+    Ok(())
+}
+
+#[test]
+fn stalled_uploads_do_not_block_listing() -> Outcome {
+    let setup = start(1 << 20, me())?;
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        let mut stream = UnixStream::connect(&setup.socket)?;
+        stream.write_all(&[2, 0])?;
+        stream.write_all(&[0x5a; 32])?;
+        stream.write_all(&1024u64.to_be_bytes())?;
+        stream.write_all(b"x")?;
+        stalled.push(stream);
+    }
+
+    let socket = setup.socket.clone();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Client::connect(&socket, true).and_then(|mut client| client.list());
+        let _ = send.send(result);
+    });
+
+    let early = receive.recv_timeout(Duration::from_millis(300));
+    let completed_while_stalled = early.is_ok();
+    drop(stalled);
+    let listing = match early {
+        Ok(listing) => listing?,
+        Err(_) => receive.recv_timeout(Duration::from_secs(2))??,
+    };
+    assert!(
+        completed_while_stalled,
+        "a list request waited for stalled uploads to disconnect"
+    );
+    assert!(listing.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_trickling_upload_expires_at_its_size_based_deadline() -> Outcome {
+    let setup = start(4 << 20, me())?;
+    let mut stream = UnixStream::connect(&setup.socket)?;
+    stream.write_all(&[2, 0])?;
+    stream.write_all(&[0x6b; 32])?;
+    stream.write_all(&(1u64 << 20).to_be_bytes())?;
+
+    let mut trickler = stream.try_clone()?;
+    thread::spawn(move || {
+        loop {
+            if trickler.write_all(b"x").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    stream.set_read_timeout(Some(Duration::from_secs(6)))?;
+    let mut response = [0];
+    let closed = stream.read(&mut response)? == 0;
+    assert!(
+        closed,
+        "the upload deadline did not close a trickling client"
+    );
     Ok(())
 }

@@ -62,8 +62,8 @@ fn run_keeper(action: &KeeperAction) -> Result<()> {
             uid,
             quota_gb,
         } => {
-            let mut store = Store::open(store, quota_gb.saturating_mul(1 << 30))?;
-            serve(&listen(socket)?, &mut store, *uid)
+            let store = Store::open(store, quota_gb.saturating_mul(1 << 30))?;
+            serve(&listen(socket)?, store, *uid)
         }
         KeeperAction::Push { socket } => push(socket),
         KeeperAction::List { socket } => {

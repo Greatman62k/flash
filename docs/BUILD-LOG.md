@@ -604,3 +604,12 @@ Clippy with warnings denied, and all targets, including six keeper integration t
 the launchd plist parsed with Python's `plistlib`. `systemd-analyze verify` could not fully verify the unit because
 `/usr/local/bin/flash` is not installed on this host. Not verified: macOS or CI, service activation on either OS,
 or a real two-user VM session. The patch's prior test claims and attribution were not independently verified.
+
+## Keeper: bounded concurrent clients
+
+Implemented by Codex (GPT-6). Added the stalled-upload/list and trickling-upload deadline tests first; both failed
+against the single-connection server. The server now handles up to four clients concurrently, stages every upload
+in a separate private file, reserves quota before reading, and applies an absolute deadline based on request size.
+Rejected uploads retain protocol error replies. `make check` passed on Linux, including all eight keeper tests.
+The first full check exposed lost error replies for quota and content validation; those were fixed before the passing
+rerun. Not verified: macOS, a real two-user service, or behavior when all four slots are occupied by slow clients.
