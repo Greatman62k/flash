@@ -592,3 +592,14 @@ text and JSON output. The four engine tests passed, and the CLI end-to-end test 
 `make check` passed on Linux (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`,
 and `cargo test --locked --all-targets`). The patch's prior recorded test counts and attribution were not
 independently verified. Not verified: macOS, CI for this change, or performance on large workspaces.
+
+## Keeper, first slice
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds an experimental `flash-keeper` crate and `flash keeper serve|push|list|restore`, using a local
+Unix socket to keep an add-only snapshot copy under another user. The copy is manual; service setup, cleanup and
+reboot persistence are not provided. Added its keeper tests and documentation. Linux `make check` passed: formatting,
+Clippy with warnings denied, and all targets, including the five keeper integration tests. The first check attempt
+failed when the build filesystem filled; `cargo clean` reclaimed 73.5 GiB of generated target artifacts, and the
+clean rerun passed. The patch's prior test claims and attribution were not independently verified. Not verified:
+macOS or CI, a real two-user VM session, or service/reboot behavior.

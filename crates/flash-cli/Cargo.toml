@@ -11,6 +11,7 @@ name = "flash"
 path = "src/main.rs"
 
 [dependencies]
+flash-keeper = { path = "../flash-keeper" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 directories = "6"

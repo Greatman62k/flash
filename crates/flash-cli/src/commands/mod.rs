@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod home;
 pub mod hook;
+mod keeper;
 pub mod limit;
 pub mod log;
 mod lost_repository;
@@ -95,6 +96,12 @@ pub enum Command {
         /// Print one JSON object per line.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Keep a second copy of snapshots that your user cannot delete.
+    Keeper {
+        #[command(subcommand)]
+        action: keeper::KeeperAction,
     },
 
     /// List what was deleted, moved or cut since a snapshot.
@@ -241,6 +248,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Checkpoint => checkpoint::run(),
         Command::Home { action } => home::run(action),
         Command::Log { path, json } => log::run(path.as_deref(), json),
+        Command::Keeper { action } => keeper::run(&action),
         Command::Changes { since, lines, json } => changes::run(&since, lines, json),
         Command::Restore {
             targets,

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/flash-engine", "crates/flash-cli"]
+members = ["crates/flash-engine", "crates/flash-cli", "crates/flash-keeper"]
 resolver = "3"
 
 [workspace.package]
