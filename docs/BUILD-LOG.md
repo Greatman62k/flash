@@ -632,5 +632,6 @@ metadata. The daemon submits each observed newest snapshot to a per-project work
 queue; failed copies retry without blocking watcher saves. `flash status` reports the last accepted copy, local
 history lag, changed endpoint, and a failed local socket probe. Tests first pinned queue replacement, worker copy,
 status metadata, and offline-keeper visibility; the offline status test failed before the reachability probe. Focused
-keeper/status tests and `make check` passed on Linux. Not verified: macOS, a real daemon service with two Unix users,
-or a real reboot/restart against systemd.
+keeper/status tests and `make check` passed on Linux. The worker and metadata code were then split into modules under
+the repository's file-size limit; focused tests, Clippy, and a second full `make check` passed after the split. Not
+verified: macOS, a real daemon service with two Unix users, or a real reboot/restart against systemd.
