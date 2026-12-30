@@ -29,9 +29,9 @@ pub use history::{
 };
 pub use kept::{KeptFile, KeptSet, PutBack, keep_files, kept_files, put_back};
 pub use restore::{
-    RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,
-    preview_restore_filtered, restore_in_place, restore_in_place_filtered, restore_to_new_dir,
-    restore_to_new_dir_filtered, verify_snapshot,
+    Loss, Removal, RestoreAction, RestoreChange, RestorePreview, RestoreReport, preview_restore,
+    preview_restore_filtered, removals_since, restore_in_place, restore_in_place_filtered,
+    restore_to_new_dir, restore_to_new_dir_filtered, verify_snapshot,
 };
 pub use status::{ProjectStatus, project_status};
 pub use types::{ObjectId, Snapshot, SnapshotKind};

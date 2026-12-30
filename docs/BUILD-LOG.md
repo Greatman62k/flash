@@ -580,3 +580,15 @@ behavior is unchanged. The focused test passed 20 consecutive runs. `make check`
 formatting, Clippy, and all targets. `scripts/demo-check.sh` passed on Linux, covering setup, guarded Git undo,
 timeline recovery, linked worktrees, doctor, `flash run`, and uninstall. Not verified yet: macOS for this follow-up
 commit.
+
+## `flash changes` (removal report)
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It adds a read-only `flash changes --since <id or time> [--lines] [--json]` command, a flash-engine
+comparison that reports deleted and possibly moved paths and removed text lines, and a `similar` dependency for line
+diffs. Updated the README, installation guide, recovery guide, command reference and generated agent instructions;
+the optional removed-line output is documented as potentially containing secrets. Added a CLI end-to-end test for
+text and JSON output. The four engine tests passed, and the CLI end-to-end test passed locally on Linux. Full
+`make check` passed on Linux (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+and `cargo test --locked --all-targets`). The patch's prior recorded test counts and attribution were not
+independently verified. Not verified: macOS, CI for this change, or performance on large workspaces.

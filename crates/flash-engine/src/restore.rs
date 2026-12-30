@@ -1,7 +1,10 @@
 //! Snapshot preview and restore.
 
+mod changes;
 mod fs;
 mod timeline;
+
+pub use changes::{Loss, Removal, removals_since};
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};

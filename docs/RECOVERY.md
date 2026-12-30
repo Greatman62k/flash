@@ -34,6 +34,17 @@ flash restore <id> path/to/file
 Choose a snapshot from before the deletion. `flash undo` reverses the last guarded Git command, so using it
 for a plain deletion can roll back later commits and edits along with that command's checkpoint.
 
+If you do not know which files changed, compare a snapshot with the current project:
+
+```sh
+flash changes --since <id-or-time>
+```
+
+The command reports deleted paths, possible moves inferred from matching file content, removed text lines, and
+files it could not compare line by line. It is read-only. `--lines` prints the removed text, which may contain
+secrets; `--json` prints one object per reported path. Use the snapshot ID in the output with
+`flash restore <id> <path>` to restore only a path. It does not restore files by itself.
+
 
 If protection was switched off after that snapshot and back on (`flash off`, then `flash on`), guarded
 commands run in between took no snapshot, so restoring it would also throw away that work. `undo` then

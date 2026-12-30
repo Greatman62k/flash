@@ -11,6 +11,7 @@ blake3 = "1"
 notify = { version = "9", features = ["macos_kqueue"] }
 reflink-copy = "0.1"
 rustix = { version = "1", features = ["fs"] }
+similar = "3.2"
 thiserror = "2"
 
 [dev-dependencies]

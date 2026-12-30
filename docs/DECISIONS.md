@@ -1,5 +1,6 @@
 # Decisions
 
+- `similar` (flash-engine): line diffs for `flash changes`; a hand-written diff would be slower and easier to get wrong.
 - `clap` (derive): defines the `flash` CLI and renders consistent help, version, and usage errors.
 - `blake3`: content-addressed object ids and canonical tree hashing.
 - `thiserror`: typed engine errors with actionable messages.

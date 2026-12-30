@@ -71,6 +71,10 @@ flash restore ID app.py
 Replace `app.py` with the deleted path and `ID` with the snapshot ID from before it was deleted. This keeps
 later work in other files. `flash restore` shows what will change and asks first.
 
+If you are unsure which paths changed, `flash changes --since ID` compares a saved snapshot with the current
+project. It reports deletions, possible moves, removed lines and files that could not be compared line by line;
+it does not restore anything. `--lines` prints removed text and may reveal secrets.
+
 ### To choose exactly what comes back
 
 First, list your saved copies. The newest is at the top:

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 pub mod agent_instructions;
 pub mod allow_once;
+mod changes;
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
@@ -92,6 +93,19 @@ pub enum Command {
         /// Optional path filter.
         path: Option<PathBuf>,
         /// Print one JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List what was deleted, moved or cut since a snapshot.
+    Changes {
+        /// Snapshot id (8 or more characters) or Unix/UTC time to compare from.
+        #[arg(long, value_name = "ID_OR_TIME")]
+        since: String,
+        /// Also print the removed lines. They may include secrets.
+        #[arg(long)]
+        lines: bool,
+        /// Print one JSON object per path.
         #[arg(long)]
         json: bool,
     },
@@ -227,6 +241,7 @@ pub fn run(args: Vec<OsString>) -> u8 {
         Command::Checkpoint => checkpoint::run(),
         Command::Home { action } => home::run(action),
         Command::Log { path, json } => log::run(path.as_deref(), json),
+        Command::Changes { since, lines, json } => changes::run(&since, lines, json),
         Command::Restore {
             targets,
             at,
