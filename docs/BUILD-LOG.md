@@ -643,5 +643,7 @@ client to reject a Unix-socket peer whose kernel-reported uid differs before sen
 automatic-copy configuration now stores both socket and expected uid; status probes that exact identity and
 reports a changed uid. The wrong-peer-uid test was written first and initially failed to compile because the client
 had no expected-uid parameter; it passes with the implementation. Full `make check` passed locally on Linux,
-including formatting, Clippy and all targets. Not verified: macOS peer credential behavior, a real two-user daemon
-connection, or CI for this change.
+including formatting, Clippy and all targets. CI for `7c44920` passed on `ubuntu-latest` and `macos-15-intel`,
+failed on `rust-1.91` because Clippy requested `usize::is_multiple_of`, and cancelled `macos-latest`. The lint was
+fixed and Rust 1.91 formatting and Clippy passed locally; the follow-up CI run is pending. Not verified: macOS peer
+credential behavior or a real two-user daemon connection.

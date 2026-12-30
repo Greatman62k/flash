@@ -230,7 +230,7 @@ pub(super) fn hex_encode(bytes: Vec<u8>) -> String {
 }
 
 fn hex_decode(text: &str) -> Result<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         bail!("keeper socket path has invalid hexadecimal data");
     }
     let mut out = Vec::with_capacity(text.len() / 2);
