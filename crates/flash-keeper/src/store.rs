@@ -3,12 +3,16 @@
 //! is recorded only when its tree is held.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use flash_engine::{EntryKind, ObjectId, ObjectKind, Tree, Vault};
+use tempfile::NamedTempFile;
 
 /// Trees and snapshots are read into memory, so they are bounded.
 const LARGEST_METADATA: u64 = 64 * 1024 * 1024;
@@ -21,6 +25,32 @@ pub struct Store {
     log: PathBuf,
     used: u64,
     quota: u64,
+    reserved: Arc<AtomicU64>,
+}
+
+pub(crate) struct PendingUpload {
+    kind: ObjectKind,
+    id: ObjectId,
+    len: u64,
+    temp: NamedTempFile,
+    _reservation: UploadReservation,
+}
+
+impl PendingUpload {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        self.temp.as_file_mut()
+    }
+}
+
+struct UploadReservation {
+    bytes: u64,
+    reserved: Arc<AtomicU64>,
+}
+
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 impl Store {
@@ -29,12 +59,17 @@ impl Store {
         let log = root.join("snapshots.log");
         let logged = fs::metadata(&log).map_or(0, |found| found.len());
         let used = size_of(&root.join("objects"))?.saturating_add(logged);
+        let incoming = root.join("incoming");
+        fs::create_dir_all(&incoming).context("create keeper upload directory")?;
+        fs::set_permissions(&incoming, fs::Permissions::from_mode(0o700))
+            .context("protect keeper upload directory")?;
         Ok(Self {
-            incoming: root.join("incoming"),
+            incoming,
             log,
             vault,
             used,
             quota,
+            reserved: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -49,58 +84,79 @@ impl Store {
         Ok((file, len))
     }
 
-    /// Store `len` bytes from `from` as `id`. All `len` bytes are consumed even
-    /// when refused, so the connection stays usable.
-    pub fn put(
-        &mut self,
+    /// Reserve quota and a private per-upload file before reading network data.
+    pub(crate) fn begin_upload(
+        &self,
         kind: ObjectKind,
         id: ObjectId,
         len: u64,
-        from: &mut impl Read,
-    ) -> Result<()> {
-        let mut body = from.take(len);
-        let outcome = self.accept(kind, id, len, &mut body);
-        io::copy(&mut body, &mut io::sink())?;
-        outcome
-    }
-
-    fn accept(
-        &mut self,
-        kind: ObjectKind,
-        id: ObjectId,
-        len: u64,
-        body: &mut impl Read,
-    ) -> Result<()> {
-        if self.has(kind, id) {
-            return Ok(());
-        }
-        if self.used.saturating_add(len) > self.quota {
-            bail!("the keeper is full; nothing old was removed");
-        }
+    ) -> Result<PendingUpload> {
         if kind != ObjectKind::Blob && len > LARGEST_METADATA {
             bail!("a {len}-byte tree or snapshot is too large");
         }
-        // One connection is served at a time, so one temporary name is enough.
-        let mut temp = File::create(&self.incoming).context("create incoming file")?;
-        if io::copy(body, &mut temp)? != len {
-            bail!("the connection closed early");
+        self.reserve(len)?;
+        let reservation = UploadReservation {
+            bytes: len,
+            reserved: Arc::clone(&self.reserved),
+        };
+        let temp = NamedTempFile::new_in(&self.incoming)
+            .context("create private temporary file for keeper upload")?;
+        Ok(PendingUpload {
+            kind,
+            id,
+            len,
+            temp,
+            _reservation: reservation,
+        })
+    }
+
+    /// Verify and store an upload after its network body has been received.
+    pub(crate) fn finish_upload(&mut self, upload: PendingUpload) -> Result<()> {
+        let found = upload.temp.as_file().metadata()?.len();
+        if found != upload.len {
+            bail!("the upload has {found} bytes; expected {}", upload.len);
         }
-        drop(temp);
-        let stored = self.file_away(kind, id);
-        fs::remove_file(&self.incoming).context("remove incoming file")?;
-        stored?;
-        self.used += len;
+        if !self.has(upload.kind, upload.id) {
+            self.file_away(upload.kind, upload.id, upload.temp.path())?;
+            self.used = self.used.saturating_add(upload.len);
+        }
         Ok(())
     }
 
-    fn file_away(&self, kind: ObjectKind, id: ObjectId) -> Result<()> {
+    fn reserve(&self, len: u64) -> Result<()> {
+        let mut reserved = self.reserved.load(Ordering::Acquire);
+        loop {
+            let total = self
+                .used
+                .checked_add(reserved)
+                .and_then(|current| current.checked_add(len))
+                .context("keeper quota accounting overflow")?;
+            if total > self.quota {
+                bail!("the keeper is full; nothing old was removed");
+            }
+            let next = reserved
+                .checked_add(len)
+                .context("keeper upload reservation overflow")?;
+            match self.reserved.compare_exchange_weak(
+                reserved,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => reserved = actual,
+            }
+        }
+    }
+
+    fn file_away(&self, kind: ObjectKind, id: ObjectId, source: &Path) -> Result<()> {
         if kind == ObjectKind::Blob {
-            if self.vault.put_blob_from_file(&self.incoming)? != id {
+            if self.vault.put_blob_from_file(source)? != id {
                 bail!("content does not match its name");
             }
             return Ok(());
         }
-        let bytes = fs::read(&self.incoming).context("read incoming file")?;
+        let bytes = fs::read(source).context("read keeper upload")?;
         if ObjectId::from_content(&bytes) != id {
             bail!("content does not match its name");
         }
