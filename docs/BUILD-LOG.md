@@ -615,3 +615,12 @@ The first full check exposed lost error replies for quota and content validation
 rerun. One subsequent full run hit a transient `ETXTBSY` in the unrelated terminal-parent integration test; that
 test passed alone and the next full `make check` passed. Not verified: macOS, a real two-user service, or behavior
 when all four slots are occupied by slow clients.
+
+## Keeper: systemd service lifecycle
+
+Implemented by Codex (GPT-6). Verified the supplied service already recreates `/run/flash-keeper` with
+`RuntimeDirectory=flash-keeper`, starts at boot when enabled, and restarts after failure. Its `--uid 1000` is the
+protected client's UID; the current host reports `id -u` as `1000`. Static verification against the checked-in
+`/usr/local/bin/flash` path cannot run here because that executable is not installed. The dedicated `flash-keeper`
+account is also absent, so the service was not installed or run under systemd. Not verified: reboot startup, live
+restart, or real two-user permissions.
