@@ -648,7 +648,8 @@ failed on `rust-1.91` because Clippy requested `usize::is_multiple_of`, and canc
 fixed and Rust 1.91 formatting and Clippy passed locally. Follow-up CI run [52790501640](https://github.com/Greatman62k/flash/actions/runs/52790501640)
 passed Ubuntu, Rust 1.91, macOS Intel, CALM, and the Ubuntu/macOS Intel installer jobs. Both `macos-latest` jobs
 were cancelled without a runner or any steps; a direct rerun of the macOS check is queued. GitHub reported delays
-in Actions runner group updates during this period. Not verified: macos-latest peer credential behavior or a real
+in Actions runner group updates during this period. The subsequent CI run [52795815047](https://github.com/Greatman62k/flash/actions/runs/52795815047)
+at `2e82f95` passed all jobs, including both macOS runners. Not verified: macOS peer credential behavior in a real
 two-user daemon connection.
 
 ## Keeper: keeper-owned retention
@@ -664,4 +665,5 @@ older snapshot was removed; a full-quota test caught and corrected its old wordi
 while starting the temporary executable in the Linux process-ancestry test. That fixture now copies to a staging
 name and installs it with rename; the focused test passed 20 consecutive runs. The final `make check` passed on
 Linux, including formatting, Clippy and all targets. Not verified: macOS, a real two-user keeper service, or
-retention under a live systemd/launchd service.
+retention under a live systemd/launchd service. CI run [52795815047](https://github.com/Greatman62k/flash/actions/runs/52795815047)
+passed on Ubuntu, Rust 1.91, macOS Intel, and macOS arm64, including all installer and CALM jobs.
