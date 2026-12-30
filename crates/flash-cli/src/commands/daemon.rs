@@ -693,10 +693,18 @@ mod tests {
             "garbage collection must wait for the watcher's first check"
         );
         let started = Instant::now();
-        while history(&vault).expect("history").is_empty() {
+        loop {
+            let initial_check_complete = state
+                .watchers
+                .get(&vault_root)
+                .is_some_and(WatcherHandle::initial_check_complete);
+            let first_snapshot_exists = !history(&vault).expect("history").is_empty();
+            if initial_check_complete && first_snapshot_exists {
+                break;
+            }
             assert!(
                 started.elapsed() <= FIRST_CHECK_TIMEOUT,
-                "healthy watcher did not produce its first snapshot"
+                "healthy watcher did not finish its first check and snapshot"
             );
             thread::sleep(Duration::from_millis(20));
         }

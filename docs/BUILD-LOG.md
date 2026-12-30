@@ -566,4 +566,17 @@ claims were not independently verified. The first `scripts/demo-check.sh` run ex
 created branches, so `--force` correctly stopped at the new terminal confirmation. The scenario now changes only a Git
 config value and project files, keeping its off-period and JSON checks without triggering a branch-removal prompt;
 `scripts/demo-check.sh` then passed. The README, generated agent instructions and command reference now say `--force`
-does not bypass that prompt. Not verified: macOS or CI.
+does not bypass that prompt. CI run [52737189141](https://github.com/Greatman62k/flash/actions/runs/52737189141)
+passed on Ubuntu, Rust 1.91, CALM, and all installer jobs. `macos-15-intel` failed in
+`daemon_waits_for_the_watchers_first_check_before_garbage_collection`; `macos-latest` was cancelled after that
+failure. The failure and follow-up are recorded below.
+
+## 2026-12-30 — Synchronize daemon first-check regression test
+
+Agent: Codex. Model: GPT-6. The macOS Intel failure above exposed a race in the test: watcher history becomes visible
+just before the watcher publishes its `initial_check_complete` flag, while daemon GC correctly waits for that flag.
+Updated the test to wait for both the first snapshot and completion signal before asserting GC is scheduled; production
+behavior is unchanged. The focused test passed 20 consecutive runs. `make check` passed locally on Linux, including
+formatting, Clippy, and all targets. `scripts/demo-check.sh` passed on Linux, covering setup, guarded Git undo,
+timeline recovery, linked worktrees, doctor, `flash run`, and uninstall. Not verified yet: macOS for this follow-up
+commit.
