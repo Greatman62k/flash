@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::external_git;
 use crate::json;
+use crate::keeper_sync::{self, Health as KeeperHealth};
 use crate::output::{Tone, Ui};
 use crate::project;
 use crate::time::{format_age_ms, format_utc_ms};
@@ -60,6 +61,7 @@ fn run_status(json_output: bool) -> Result<u8> {
     }
     let vault = Vault::open(&vault_root)?;
     let status = project_status(&vault, current_ms(), 5_000)?;
+    let keeper = keeper_sync::health(&vault_root, vault.read_head()?);
     let guard_blocked = external_git::warning_for(&home, &workspace).is_some();
     let guard_installed = crate::setup::guard_wrapper_is_installed(&home)
         || crate::setup::system_wrapper_is_installed();
@@ -87,7 +89,7 @@ fn run_status(json_output: bool) -> Result<u8> {
         warnings.push(warning);
     }
     if json_output {
-        let value = status_json(
+        let mut value = status_json(
             &status,
             &headline,
             guard_blocked,
@@ -96,12 +98,13 @@ fn run_status(json_output: bool) -> Result<u8> {
             &vault_root,
             &warnings,
         );
+        value["keeper_copy"] = keeper_json(&keeper);
         if !json::write_line(&value)? {
             return Ok(0);
         }
         return Ok(headline.exit_code());
     }
-    if !print_status(&status, &headline, &warnings, &home, &vault_root)? {
+    if !print_status(&status, &headline, &warnings, &home, &vault_root, &keeper)? {
         return Ok(0);
     }
     Ok(headline.exit_code())
@@ -147,12 +150,27 @@ fn status_json(
     })
 }
 
+fn keeper_json(keeper: &KeeperHealth) -> Value {
+    json!({
+        "configured": keeper.configured,
+        "last_snapshot_id": keeper.record.snapshot.map(|id| id.to_hex()),
+        "last_success_ms": keeper.record.copied_at_ms,
+        "behind": keeper.behind,
+        "redirected": keeper.redirected,
+        "error": keeper.config_error.as_deref()
+            .or(keeper.status_error.as_deref())
+            .or(keeper.connection_error.as_deref())
+            .or(keeper.record.error.as_deref()),
+    })
+}
+
 fn print_status(
     status: &ProjectStatus,
     headline: &Headline,
     warnings: &[String],
     home: &std::path::Path,
     vault_root: &std::path::Path,
+    keeper: &KeeperHealth,
 ) -> Result<bool> {
     let mut ui = Ui::detect();
     if !ui.styled_line(headline.tone(), format_args!("{}", headline.line()))? {
@@ -166,6 +184,9 @@ fn print_status(
     if !ui.line(format_args!("  flash home: {}", home.display()))?
         || !ui.line(format_args!("  vault: {}", vault_root.display()))?
     {
+        return Ok(false);
+    }
+    if !print_keeper(&mut ui, keeper)? {
         return Ok(false);
     }
     match status.last_snapshot_ms {
@@ -261,6 +282,64 @@ fn print_status(
                 return Ok(false);
             }
         }
+    }
+    Ok(true)
+}
+
+fn print_keeper(ui: &mut Ui, keeper: &KeeperHealth) -> Result<bool> {
+    if let Some(error) = &keeper.config_error {
+        if !ui.styled_line(Tone::Warn, format_args!("  keeper configuration: {error}"))? {
+            return Ok(false);
+        }
+    } else if keeper.configured {
+        if !ui.line(format_args!("  keeper copy: configured"))? {
+            return Ok(false);
+        }
+    } else if !ui.line(format_args!("  keeper copy: not configured"))? {
+        return Ok(false);
+    }
+    if let Some(id) = keeper.record.snapshot {
+        let at = keeper.record.copied_at_ms.map_or_else(
+            || "time unknown".to_owned(),
+            |time| {
+                let age = format_age_ms(current_ms().saturating_sub(time));
+                format!("{} ({age} ago)", format_utc_ms(time))
+            },
+        );
+        if !ui.line(format_args!("  last keeper copy: {id} at {at}"))? {
+            return Ok(false);
+        }
+    } else if keeper.configured
+        && !ui.styled_line(Tone::Warn, format_args!("  last keeper copy: none yet"))?
+    {
+        return Ok(false);
+    }
+    if keeper.behind
+        && !ui.styled_line(
+            Tone::Warn,
+            format_args!("  keeper copy: behind the newest local snapshot"),
+        )?
+    {
+        return Ok(false);
+    }
+    if keeper.redirected
+        && !ui.styled_line(
+            Tone::Warn,
+            format_args!(
+                "  keeper copy: configured endpoint differs from the last successful copy"
+            ),
+        )?
+    {
+        return Ok(false);
+    }
+    if let Some(error) = keeper
+        .status_error
+        .as_ref()
+        .or(keeper.connection_error.as_ref())
+        .or(keeper.record.error.as_ref())
+        && !ui.styled_line(Tone::Warn, format_args!("  keeper copy error: {error}"))?
+    {
+        return Ok(false);
     }
     Ok(true)
 }

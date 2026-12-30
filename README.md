@@ -400,7 +400,7 @@ The full list: [docs/LIMITS.md](docs/LIMITS.md).
 | `flash log [path]` | List snapshots or file versions |
 | `flash changes --since <id or time>` | Find deleted paths, possible moves, removed lines and other changed files since a snapshot (`--lines` may print secrets; `--json` streams JSON Lines) |
 | `flash restore` | Recover a snapshot or selected paths |
-| `flash keeper serve\|push\|list\|restore` | Experimental, manual second copy of snapshots held by another Unix user; see [docs/KEEPER.md](docs/KEEPER.md) |
+| `flash keeper serve\|push\|list\|restore` | Experimental second copy held by another Unix user; `push` enables automatic background copies for that project. See [docs/KEEPER.md](docs/KEEPER.md) |
 | `flash home` | List or restore files copied from outside any project |
 | `flash run -- <command>` | Run an agent or command with Flash active |
 | `flash doctor` | Diagnose problems |

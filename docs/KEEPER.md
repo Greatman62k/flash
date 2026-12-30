@@ -38,11 +38,16 @@ flash keeper list --socket /run/flash-keeper/sock
 flash keeper restore ID --to ~/recovered --socket /run/flash-keeper/sock
 ```
 
+`flash keeper push` saves and copies the current project snapshot, then records the socket for that project.
+The daemon copies later snapshots on a background worker. Local saves do not wait for the keeper; while a copy is
+running, only the newest pending snapshot is retained. Failed copies are retried every 30 seconds, and a newer
+snapshot replaces the pending retry. `flash status` shows the last successful keeper copy and warns when local
+history is ahead or the configured socket differs from the socket that last accepted a copy.
+
 On macOS, use `/private/var/db/flash-keeper/sock` as the `--socket` value from the launchd plist.
 
-## Not done yet
+## Current limits
 
-- Nothing is copied automatically. Only what you `push` is kept.
 - The service examples need manual account and directory setup; neither service has been tested on its target OS.
 - No cleanup: when the quota is reached, new copies are refused.
 - One protected user and four active connections. Each request has a size-based deadline, and upload bodies are read into separate temporary files without holding the store lock. Four slow clients can still occupy every slot until their deadlines expire.

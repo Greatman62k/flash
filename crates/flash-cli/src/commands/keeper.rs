@@ -8,6 +8,7 @@ use flash_engine::{ObjectId, SnapshotKind, Vault, checkpoint, restore_to_new_dir
 use flash_keeper::{Client, Store, listen, serve};
 
 use crate::json;
+use crate::keeper_sync;
 use crate::output::Printer;
 use crate::project;
 use crate::trust;
@@ -84,6 +85,7 @@ fn push(socket: &Path) -> Result<()> {
     // Check first: with no keeper there is no reason to scan the project. The
     // connection is not held, since the keeper drops one that stays idle.
     drop(Client::connect(socket, false)?);
+    keeper_sync::configure(vault.root(), socket)?;
     let id = checkpoint(
         &vault,
         &workspace,
@@ -92,7 +94,10 @@ fn push(socket: &Path) -> Result<()> {
     )?;
     let _pin = vault.pin_snapshot(id)?;
     Client::connect(socket, false)?.push(&vault, id, &workspace)?;
-    Printer::new().line(format_args!("flash: the keeper holds {id}"))?;
+    keeper_sync::note_success(vault.root(), id, socket)?;
+    Printer::new().line(format_args!(
+        "flash: the keeper holds {id}; automatic copies are enabled for this project"
+    ))?;
     Ok(())
 }
 

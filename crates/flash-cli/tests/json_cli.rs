@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flash_cli::project::{self, vault_path};
 use flash_engine::watch::WatcherStatus;
-use flash_engine::{SnapshotKind, Vault, checkpoint};
+use flash_engine::{ObjectId, SnapshotKind, Vault, checkpoint};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -123,6 +123,7 @@ fn status_json_reports_protection_and_errors() {
     assert_eq!(value["vault"], vault_root.display().to_string());
     assert!(value["disk_bytes"].is_u64());
     assert!(value["free_bytes"].is_u64());
+    assert_eq!(value["keeper_copy"]["configured"], false);
 
     let outside = temp.path().join("outside");
     fs::create_dir_all(&outside).expect("create outside");
@@ -131,6 +132,76 @@ fn status_json_reports_protection_and_errors() {
     let value = parse_one(&error);
     assert_eq!(value["ok"], false);
     assert!(value["error"].as_str().is_some_and(|text| !text.is_empty()));
+}
+
+#[test]
+fn status_json_shows_the_last_keeper_copy_and_when_it_is_behind() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempdir().expect("temp dir");
+    let (workspace, home, vault_root) = setup_workspace(&temp);
+    let vault = Vault::open(&vault_root).expect("open vault");
+    checkpoint(&vault, &workspace, SnapshotKind::Baseline, None).expect("save baseline");
+    let copied = ObjectId::from_content(b"a previously copied snapshot");
+    let socket = std::path::Path::new("/run/flash-keeper/sock");
+    let endpoint = socket
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    fs::write(
+        vault_root.join("KEEPER"),
+        format!("flash-keeper-v1\n{endpoint}\n"),
+    )
+    .expect("write keeper endpoint");
+    fs::write(
+        vault_root.join("KEEPER_STATUS"),
+        serde_json::json!({
+            "version": 1,
+            "snapshot": copied.to_hex(),
+            "copied_at_ms": 10,
+            "endpoint": endpoint,
+            "error": null
+        })
+        .to_string(),
+    )
+    .expect("write keeper status");
+
+    let output = run_json(&workspace, &home, &["status", "--json"]);
+    let value = parse_one(&output);
+    assert_eq!(value["keeper_copy"]["configured"], true);
+    assert_eq!(value["keeper_copy"]["last_snapshot_id"], copied.to_hex());
+    assert_eq!(value["keeper_copy"]["last_success_ms"], 10);
+    assert_eq!(value["keeper_copy"]["behind"], true);
+    assert_eq!(value["keeper_copy"]["redirected"], false);
+}
+
+#[test]
+fn status_json_warns_when_the_configured_keeper_is_unavailable() {
+    let temp = tempdir().expect("temp dir");
+    let (workspace, home, vault_root) = setup_workspace(&temp);
+    let socket = temp.path().join("keeper-is-offline.sock");
+    let endpoint = socket
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    fs::write(
+        vault_root.join("KEEPER"),
+        format!("flash-keeper-v1\n{endpoint}\n"),
+    )
+    .expect("write keeper endpoint");
+    let output = run_json(&workspace, &home, &["status", "--json"]);
+    let value = parse_one(&output);
+    assert_eq!(value["keeper_copy"]["configured"], true);
+    assert!(
+        value["keeper_copy"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("keeper")),
+        "an unavailable keeper must be visible: {value}"
+    );
 }
 
 #[test]

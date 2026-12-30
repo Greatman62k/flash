@@ -21,6 +21,7 @@ pub mod guard;
 mod home_files;
 mod identity;
 mod json;
+mod keeper_sync;
 mod notify;
 mod output;
 pub mod pair;

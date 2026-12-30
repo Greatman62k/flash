@@ -14,6 +14,7 @@ use flash_engine::{
 use crate::alerts::Alerts;
 use crate::backfill::Backfills;
 use crate::identity;
+use crate::keeper_sync::{self, Pusher};
 use crate::pair;
 use crate::project;
 use crate::service::stall::{Part, Parts, spawn_heartbeat};
@@ -42,6 +43,7 @@ struct DaemonState {
     last_tracked_refresh: HashMap<PathBuf, Instant>,
     gc_runs: HashMap<PathBuf, mpsc::Receiver<std::result::Result<GcReport, String>>>,
     last_gc: HashMap<PathBuf, Instant>,
+    keeper_pushers: HashMap<PathBuf, Pusher>,
     alerts: Alerts,
     backfills: Backfills,
 }
@@ -124,6 +126,7 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
         active.insert(vault_root.clone());
         if project::is_disabled(&vault_root) {
             remove_watcher(state, &vault_root);
+            state.keeper_pushers.remove(&vault_root);
             continue;
         }
         if state
@@ -184,6 +187,7 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
                 }
             }
         }
+        sync_keeper(state, &vault_root, &enrolled.workspace)?;
         if project::activation_requested(&vault_root) {
             let failed = match state.watchers.get(&vault_root) {
                 Some(watcher) => watcher.request_rescan().is_err(),
@@ -229,7 +233,37 @@ fn sync_watchers(home: &Path, state: &mut DaemonState, now: Instant) -> Result<(
     state.failures.retain(|root, _| active.contains(root));
     state.gc_runs.retain(|root, _| active.contains(root));
     state.last_gc.retain(|root, _| active.contains(root));
+    state.keeper_pushers.retain(|root, _| active.contains(root));
     state.searched.retain(|root, _| active.contains(root));
+    Ok(())
+}
+
+fn sync_keeper(state: &mut DaemonState, vault_root: &Path, workspace: &Path) -> Result<()> {
+    match keeper_sync::endpoint(vault_root) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            state.keeper_pushers.remove(vault_root);
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    }
+    let latest = Vault::open(vault_root)?.read_head()?;
+    let recreate = state
+        .keeper_pushers
+        .get(vault_root)
+        .is_none_or(|pusher| !pusher.watches(workspace));
+    if recreate {
+        state.keeper_pushers.remove(vault_root);
+        state.keeper_pushers.insert(
+            vault_root.to_path_buf(),
+            Pusher::start(vault_root, workspace)?,
+        );
+    }
+    if let Some(snapshot) = latest
+        && let Some(pusher) = state.keeper_pushers.get_mut(vault_root)
+    {
+        pusher.submit(snapshot);
+    }
     Ok(())
 }
 

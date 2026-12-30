@@ -624,3 +624,13 @@ protected client's UID; the current host reports `id -u` as `1000`. Static verif
 `/usr/local/bin/flash` path cannot run here because that executable is not installed. The dedicated `flash-keeper`
 account is also absent, so the service was not installed or run under systemd. Not verified: reboot startup, live
 restart, or real two-user permissions.
+
+## Keeper: automatic background copies and status
+
+Implemented by Codex (GPT-6). A successful `flash keeper push` now registers the socket in private project-vault
+metadata. The daemon submits each observed newest snapshot to a per-project worker with a one-slot replace-latest
+queue; failed copies retry without blocking watcher saves. `flash status` reports the last accepted copy, local
+history lag, changed endpoint, and a failed local socket probe. Tests first pinned queue replacement, worker copy,
+status metadata, and offline-keeper visibility; the offline status test failed before the reachability probe. Focused
+keeper/status tests and `make check` passed on Linux. Not verified: macOS, a real daemon service with two Unix users,
+or a real reboot/restart against systemd.
