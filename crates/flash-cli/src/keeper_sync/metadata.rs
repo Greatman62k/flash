@@ -17,6 +17,7 @@ pub(crate) struct CopyRecord {
     pub snapshot: Option<ObjectId>,
     pub copied_at_ms: Option<u64>,
     pub(super) endpoint: Option<String>,
+    pub(super) keeper_uid: Option<u32>,
     pub error: Option<String>,
 }
 
@@ -31,7 +32,13 @@ pub(crate) struct Health {
     pub redirected: bool,
 }
 
-pub(crate) fn configure(vault_root: &Path, socket: &Path) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub socket: PathBuf,
+    pub keeper_uid: u32,
+}
+
+pub(crate) fn configure(vault_root: &Path, socket: &Path, keeper_uid: u32) -> Result<()> {
     if !socket.is_absolute() {
         bail!(
             "keeper socket must be an absolute path: {}",
@@ -42,12 +49,12 @@ pub(crate) fn configure(vault_root: &Path, socket: &Path) -> Result<()> {
         bail!("keeper socket path is empty");
     }
     let encoded = hex_encode(project::path_bytes(socket));
-    let contents = format!("flash-keeper-v1\n{encoded}\n");
+    let contents = format!("flash-keeper-v2\n{keeper_uid}\n{encoded}\n");
     project::write_private_atomic(&vault_root.join(ENDPOINT_FILE), contents.as_bytes())
         .context("save keeper connection for automatic copies")
 }
 
-pub(crate) fn endpoint(vault_root: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn endpoint(vault_root: &Path) -> Result<Option<Endpoint>> {
     let path = vault_root.join(ENDPOINT_FILE);
     let bytes = match read_private_control(&path, 32 * 1024) {
         Ok(bytes) => bytes,
@@ -56,9 +63,14 @@ pub(crate) fn endpoint(vault_root: &Path) -> Result<Option<PathBuf>> {
     };
     let text = std::str::from_utf8(&bytes).context("keeper connection is not UTF-8 metadata")?;
     let mut lines = text.lines();
-    if lines.next() != Some("flash-keeper-v1") {
+    if lines.next() != Some("flash-keeper-v2") {
         bail!("keeper connection has an unsupported format");
     }
+    let keeper_uid = lines
+        .next()
+        .context("keeper connection has no keeper uid")?
+        .parse::<u32>()
+        .context("keeper connection has an invalid keeper uid")?;
     let encoded = lines
         .next()
         .context("keeper connection has no socket path")?;
@@ -69,7 +81,7 @@ pub(crate) fn endpoint(vault_root: &Path) -> Result<Option<PathBuf>> {
     if !socket.is_absolute() || socket.as_os_str().is_empty() {
         bail!("keeper connection does not contain an absolute socket path");
     }
-    Ok(Some(socket))
+    Ok(Some(Endpoint { socket, keeper_uid }))
 }
 
 pub(crate) fn health(vault_root: &Path, newest: Option<ObjectId>) -> Health {
@@ -82,17 +94,17 @@ pub(crate) fn health(vault_root: &Path, newest: Option<ObjectId>) -> Health {
         Err(error) => (CopyRecord::default(), Some(format!("{error:#}"))),
     };
     let configured = socket.is_some();
-    let connection_error = socket.as_ref().and_then(|socket| {
-        Client::connect(socket, false)
+    let connection_error = socket.as_ref().and_then(|endpoint| {
+        Client::connect(&endpoint.socket, endpoint.keeper_uid, false)
             .err()
             .map(|error| format!("{error:#}"))
     });
     let behind = newest.is_some() && newest != record.snapshot;
-    let redirected = socket.as_deref().is_some_and(|path| {
-        record
-            .endpoint
-            .as_deref()
-            .is_some_and(|last| last != hex_encode(project::path_bytes(path)))
+    let redirected = socket.as_ref().is_some_and(|endpoint| {
+        record.endpoint.as_deref().is_some_and(|last| {
+            last != hex_encode(project::path_bytes(&endpoint.socket))
+                || record.keeper_uid != Some(endpoint.keeper_uid)
+        })
     });
     Health {
         configured,
@@ -129,6 +141,10 @@ pub(super) fn read_record(vault_root: &Path) -> Result<CopyRecord> {
         .get("endpoint")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let keeper_uid = value
+        .get("keeper_uid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|uid| u32::try_from(uid).ok());
     let error = value
         .get("error")
         .and_then(serde_json::Value::as_str)
@@ -137,6 +153,7 @@ pub(super) fn read_record(vault_root: &Path) -> Result<CopyRecord> {
         snapshot,
         copied_at_ms,
         endpoint,
+        keeper_uid,
         error,
     })
 }
@@ -147,6 +164,7 @@ pub(super) fn write_record(vault_root: &Path, record: &CopyRecord) -> Result<()>
         "snapshot": record.snapshot.map(|id| id.to_hex()),
         "copied_at_ms": record.copied_at_ms,
         "endpoint": record.endpoint,
+        "keeper_uid": record.keeper_uid,
         "error": record.error,
     });
     let bytes = serde_json::to_vec(&value).context("encode keeper copy status")?;
@@ -154,13 +172,19 @@ pub(super) fn write_record(vault_root: &Path, record: &CopyRecord) -> Result<()>
         .context("save keeper copy status")
 }
 
-pub(crate) fn note_success(vault_root: &Path, snapshot: ObjectId, socket: &Path) -> Result<()> {
+pub(crate) fn note_success(
+    vault_root: &Path,
+    snapshot: ObjectId,
+    socket: &Path,
+    keeper_uid: u32,
+) -> Result<()> {
     write_record(
         vault_root,
         &CopyRecord {
             snapshot: Some(snapshot),
             copied_at_ms: Some(current_ms()),
             endpoint: Some(hex_encode(project::path_bytes(socket))),
+            keeper_uid: Some(keeper_uid),
             error: None,
         },
     )

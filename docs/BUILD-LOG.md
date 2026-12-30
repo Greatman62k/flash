@@ -635,3 +635,13 @@ status metadata, and offline-keeper visibility; the offline status test failed b
 keeper/status tests and `make check` passed on Linux. The worker and metadata code were then split into modules under
 the repository's file-size limit; focused tests, Clippy, and a second full `make check` passed after the split. Not
 verified: macOS, a real daemon service with two Unix users, or a real reboot/restart against systemd.
+
+## Keeper: verify the service account uid
+
+Implemented by Codex (GPT-6). Added required `--keeper-uid` arguments to push, list and restore, and changed the
+client to reject a Unix-socket peer whose kernel-reported uid differs before sending a request. Per-project
+automatic-copy configuration now stores both socket and expected uid; status probes that exact identity and
+reports a changed uid. The wrong-peer-uid test was written first and initially failed to compile because the client
+had no expected-uid parameter; it passes with the implementation. Full `make check` passed locally on Linux,
+including formatting, Clippy and all targets. Not verified: macOS peer credential behavior, a real two-user daemon
+connection, or CI for this change.

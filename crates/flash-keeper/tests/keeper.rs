@@ -52,7 +52,7 @@ fn save(setup: &Setup) -> Result<ObjectId, Box<dyn std::error::Error>> {
 }
 
 fn push(setup: &Setup, id: ObjectId) -> anyhow::Result<()> {
-    Client::connect(&setup.socket, true)?.push(&setup.vault, id, &setup.work)
+    Client::connect(&setup.socket, me(), true)?.push(&setup.vault, id, &setup.work)
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn a_pushed_snapshot_survives_losing_the_project_and_the_vault() -> Outcome {
     fs::remove_dir_all(&setup.work)?;
     fs::remove_dir_all(setup.vault.root())?;
 
-    let mut client = Client::connect(&setup.socket, true)?;
+    let mut client = Client::connect(&setup.socket, me(), true)?;
     assert!(client.list()?.contains(&id.to_hex()));
     let scratch = Vault::create(&setup.temp.path().join("scratch"))?;
     client.fetch(id, &scratch)?;
@@ -80,7 +80,7 @@ fn a_pushed_snapshot_survives_losing_the_project_and_the_vault() -> Outcome {
 fn content_that_does_not_match_its_name_is_refused() -> Outcome {
     let setup = start(1 << 20, me())?;
     let claimed = ObjectId::from_content(b"the real thing");
-    let mut client = Client::connect(&setup.socket, true)?;
+    let mut client = Client::connect(&setup.socket, me(), true)?;
     let mut fake: &[u8] = b"something else";
     let len = fake.len() as u64;
     assert!(
@@ -101,7 +101,7 @@ fn a_full_keeper_refuses_new_data_and_keeps_the_old() -> Outcome {
     let second = save(&setup)?;
     let error = push(&setup, second).err().ok_or("push should fail")?;
     assert!(error.to_string().contains("full"), "{error:#}");
-    let list = Client::connect(&setup.socket, true)?.list()?;
+    let list = Client::connect(&setup.socket, me(), true)?.list()?;
     assert!(list.contains(&first.to_hex()));
     assert!(!list.contains(&second.to_hex()));
     Ok(())
@@ -110,7 +110,7 @@ fn a_full_keeper_refuses_new_data_and_keeps_the_old() -> Outcome {
 #[test]
 fn another_user_is_turned_away() -> Outcome {
     let setup = start(1 << 20, me() + 1)?;
-    let mut client = Client::connect(&setup.socket, true)?;
+    let mut client = Client::connect(&setup.socket, me(), true)?;
     let error = client.list().err().ok_or("should be refused")?;
     assert!(error.to_string().contains("does not serve"), "{error:#}");
     Ok(())
@@ -119,7 +119,20 @@ fn another_user_is_turned_away() -> Outcome {
 #[test]
 fn a_keeper_run_by_the_same_user_is_not_trusted() -> Outcome {
     let setup = start(1 << 20, me())?;
-    assert!(Client::connect(&setup.socket, false).is_err());
+    assert!(Client::connect(&setup.socket, me(), false).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_client_refuses_a_keeper_with_the_wrong_uid() -> Outcome {
+    let setup = start(1 << 20, me())?;
+    let error = Client::connect(&setup.socket, me() + 1, true)
+        .err()
+        .ok_or("a keeper with the wrong uid must be refused")?;
+    assert!(
+        error.to_string().contains("expected keeper uid"),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -128,11 +141,11 @@ fn the_log_cannot_outgrow_the_quota_with_long_or_repeated_names() -> Outcome {
     let setup = start(1 << 20, me())?;
     let id = save(&setup)?;
     push(&setup, id)?;
-    let once = Client::connect(&setup.socket, true)?.list()?;
+    let once = Client::connect(&setup.socket, me(), true)?.list()?;
     push(&setup, id)?;
-    assert_eq!(Client::connect(&setup.socket, true)?.list()?, once);
+    assert_eq!(Client::connect(&setup.socket, me(), true)?.list()?, once);
     let long = PathBuf::from("x".repeat(5000));
-    let mut client = Client::connect(&setup.socket, true)?;
+    let mut client = Client::connect(&setup.socket, me(), true)?;
     assert!(client.push(&setup.vault, id, &long).is_err());
     Ok(())
 }
@@ -153,7 +166,7 @@ fn stalled_uploads_do_not_block_listing() -> Outcome {
     let socket = setup.socket.clone();
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
-        let result = Client::connect(&socket, true).and_then(|mut client| client.list());
+        let result = Client::connect(&socket, me(), true).and_then(|mut client| client.list());
         let _ = send.send(result);
     });
 

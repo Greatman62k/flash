@@ -152,7 +152,7 @@ fn status_json_shows_the_last_keeper_copy_and_when_it_is_behind() {
         .collect::<String>();
     fs::write(
         vault_root.join("KEEPER"),
-        format!("flash-keeper-v1\n{endpoint}\n"),
+        format!("flash-keeper-v2\n998\n{endpoint}\n"),
     )
     .expect("write keeper endpoint");
     fs::write(
@@ -162,6 +162,7 @@ fn status_json_shows_the_last_keeper_copy_and_when_it_is_behind() {
             "snapshot": copied.to_hex(),
             "copied_at_ms": 10,
             "endpoint": endpoint,
+            "keeper_uid": 998,
             "error": null
         })
         .to_string(),
@@ -190,7 +191,7 @@ fn status_json_warns_when_the_configured_keeper_is_unavailable() {
         .collect::<String>();
     fs::write(
         vault_root.join("KEEPER"),
-        format!("flash-keeper-v1\n{endpoint}\n"),
+        format!("flash-keeper-v2\n998\n{endpoint}\n"),
     )
     .expect("write keeper endpoint");
     let output = run_json(&workspace, &home, &["status", "--json"]);

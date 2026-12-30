@@ -22,8 +22,10 @@ mod tests {
         let socket = std::path::PathBuf::from(std::ffi::OsString::from_vec(
             b"/tmp/keeper-\xff.sock".to_vec(),
         ));
-        configure(&root, &socket).expect("configure");
-        assert_eq!(endpoint(&root).expect("endpoint"), Some(socket));
+        configure(&root, &socket, 1000).expect("configure");
+        let found = endpoint(&root).expect("endpoint").expect("configured");
+        assert_eq!(found.socket, socket);
+        assert_eq!(found.keeper_uid, 1000);
     }
 
     #[test]
@@ -32,13 +34,14 @@ mod tests {
         let root = temp.path();
         let first = ObjectId::from_content(b"copied");
         let newer = ObjectId::from_content(b"not copied yet");
-        configure(root, Path::new("/run/keeper.sock")).expect("configure");
+        configure(root, Path::new("/run/keeper.sock"), 998).expect("configure");
         super::metadata::write_record(
             root,
             &CopyRecord {
                 snapshot: Some(first),
                 copied_at_ms: Some(10),
                 endpoint: Some(super::metadata::hex_encode(b"/run/old.sock".to_vec())),
+                keeper_uid: Some(998),
                 error: None,
             },
         )
@@ -54,13 +57,37 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path();
         let id = ObjectId::from_content(b"copied");
-        configure(root, Path::new("/run/new.sock")).expect("configure");
+        configure(root, Path::new("/run/new.sock"), 998).expect("configure");
         super::metadata::write_record(
             root,
             &CopyRecord {
                 snapshot: Some(id),
                 copied_at_ms: Some(10),
                 endpoint: Some(super::metadata::hex_encode(b"/run/old.sock".to_vec())),
+                keeper_uid: Some(998),
+                error: None,
+            },
+        )
+        .expect("write status");
+        assert!(health(root, Some(id)).redirected);
+    }
+
+    #[test]
+    fn keeper_health_flags_a_changed_keeper_uid() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let id = ObjectId::from_content(b"copied");
+        let socket = Path::new("/run/keeper.sock");
+        configure(root, socket, 998).expect("configure");
+        super::metadata::write_record(
+            root,
+            &CopyRecord {
+                snapshot: Some(id),
+                copied_at_ms: Some(10),
+                endpoint: Some(super::metadata::hex_encode(crate::project::path_bytes(
+                    socket,
+                ))),
+                keeper_uid: Some(997),
                 error: None,
             },
         )

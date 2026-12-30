@@ -176,10 +176,11 @@ fn push_one(
     snapshot: ObjectId,
     allow_same_user: bool,
 ) -> Result<()> {
-    let socket = endpoint(vault_root)?.context("automatic keeper copies are not configured")?;
+    let endpoint = endpoint(vault_root)?.context("automatic keeper copies are not configured")?;
     let vault = Vault::open(vault_root)?;
-    flash_keeper::Client::connect(&socket, allow_same_user)?.push(&vault, snapshot, workspace)?;
-    note_success(vault_root, snapshot, &socket)
+    flash_keeper::Client::connect(&endpoint.socket, endpoint.keeper_uid, allow_same_user)?
+        .push(&vault, snapshot, workspace)?;
+    note_success(vault_root, snapshot, &endpoint.socket, endpoint.keeper_uid)
 }
 
 #[cfg(test)]
@@ -228,7 +229,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("bind keeper socket");
         let store = Store::open(&temp.path().join("keeper-store"), 1 << 20).expect("open keeper");
         thread::spawn(move || serve(&listener, store, current_uid()));
-        configure(&root, &socket).expect("configure keeper");
+        configure(&root, &socket, current_uid()).expect("configure keeper");
 
         let started = Instant::now();
         let mut pusher = Pusher::start_with_policy(&root, &workspace, true).expect("start pusher");
@@ -240,7 +241,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(mut client) = Client::connect(&socket, true)
+            if let Ok(mut client) = Client::connect(&socket, current_uid(), true)
                 && client.list().is_ok_and(|list| list.contains(&id.to_hex()))
                 && read_record(&root).is_ok_and(|record| record.snapshot == Some(id))
             {

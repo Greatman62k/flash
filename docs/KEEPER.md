@@ -33,10 +33,15 @@ installation and launchd activation are manual; this plist has not been run on m
 As yourself, inside a protected project:
 
 ```sh
-flash keeper push --socket /run/flash-keeper/sock
-flash keeper list --socket /run/flash-keeper/sock
-flash keeper restore ID --to ~/recovered --socket /run/flash-keeper/sock
+KEEPER_UID="$(id -u flash-keeper)"
+flash keeper push --socket /run/flash-keeper/sock --keeper-uid "$KEEPER_UID"
+flash keeper list --socket /run/flash-keeper/sock --keeper-uid "$KEEPER_UID"
+flash keeper restore ID --to ~/recovered --socket /run/flash-keeper/sock --keeper-uid "$KEEPER_UID"
 ```
+
+Each client command requires `--keeper-uid`. Flash checks the kernel-reported socket peer against that exact uid
+before sending project data or accepting a list or restore response. On macOS, get it with `id -u _flashkeeper`.
+The service's `--uid` is different: it is the protected client uid that the keeper accepts.
 
 `flash keeper push` saves and copies the current project snapshot, then records the socket for that project.
 The daemon copies later snapshots on a background worker. Local saves do not wait for the keeper; while a copy is

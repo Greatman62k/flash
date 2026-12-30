@@ -31,11 +31,17 @@ pub enum KeeperAction {
     Push {
         #[arg(long)]
         socket: PathBuf,
+        /// Expected uid of the keeper service process.
+        #[arg(long, value_name = "UID")]
+        keeper_uid: u32,
     },
     /// List what the keeper holds: id, time received (Unix seconds), project.
     List {
         #[arg(long)]
         socket: PathBuf,
+        /// Expected uid of the keeper service process.
+        #[arg(long, value_name = "UID")]
+        keeper_uid: u32,
     },
     /// Restore a kept snapshot into a new or empty directory.
     Restore {
@@ -45,6 +51,9 @@ pub enum KeeperAction {
         to: PathBuf,
         #[arg(long)]
         socket: PathBuf,
+        /// Expected uid of the keeper service process.
+        #[arg(long, value_name = "UID")]
+        keeper_uid: u32,
     },
 }
 
@@ -66,17 +75,22 @@ fn run_keeper(action: &KeeperAction) -> Result<()> {
             let store = Store::open(store, quota_gb.saturating_mul(1 << 30))?;
             serve(&listen(socket)?, store, *uid)
         }
-        KeeperAction::Push { socket } => push(socket),
-        KeeperAction::List { socket } => {
-            let lines = Client::connect(socket, false)?.list()?;
+        KeeperAction::Push { socket, keeper_uid } => push(socket, *keeper_uid),
+        KeeperAction::List { socket, keeper_uid } => {
+            let lines = Client::connect(socket, *keeper_uid, false)?.list()?;
             Printer::new().line(format_args!("{}", lines.trim_end()))?;
             Ok(())
         }
-        KeeperAction::Restore { id, to, socket } => restore(socket, ObjectId::from_hex(id)?, to),
+        KeeperAction::Restore {
+            id,
+            to,
+            socket,
+            keeper_uid,
+        } => restore(socket, *keeper_uid, ObjectId::from_hex(id)?, to),
     }
 }
 
-fn push(socket: &Path) -> Result<()> {
+fn push(socket: &Path, keeper_uid: u32) -> Result<()> {
     let current = std::env::current_dir().context("read current directory")?;
     let home = trust::cli_home()?;
     let workspace = project::find_workspace_from_vault(&home, &current)?;
@@ -84,8 +98,8 @@ fn push(socket: &Path) -> Result<()> {
         .with_context(|| super::not_protected::message(&home, &workspace))?;
     // Check first: with no keeper there is no reason to scan the project. The
     // connection is not held, since the keeper drops one that stays idle.
-    drop(Client::connect(socket, false)?);
-    keeper_sync::configure(vault.root(), socket)?;
+    drop(Client::connect(socket, keeper_uid, false)?);
+    keeper_sync::configure(vault.root(), socket, keeper_uid)?;
     let id = checkpoint(
         &vault,
         &workspace,
@@ -93,8 +107,8 @@ fn push(socket: &Path) -> Result<()> {
         Some("keeper".into()),
     )?;
     let _pin = vault.pin_snapshot(id)?;
-    Client::connect(socket, false)?.push(&vault, id, &workspace)?;
-    keeper_sync::note_success(vault.root(), id, socket)?;
+    Client::connect(socket, keeper_uid, false)?.push(&vault, id, &workspace)?;
+    keeper_sync::note_success(vault.root(), id, socket, keeper_uid)?;
     Printer::new().line(format_args!(
         "flash: the keeper holds {id}; automatic copies are enabled for this project"
     ))?;
@@ -102,12 +116,12 @@ fn push(socket: &Path) -> Result<()> {
 }
 
 /// Needs no Flash home: after a wipe there may be none.
-fn restore(socket: &Path, id: ObjectId, to: &Path) -> Result<()> {
+fn restore(socket: &Path, keeper_uid: u32, id: ObjectId, to: &Path) -> Result<()> {
     let scratch = working_folder(to)?;
     // Fails if it exists, so only a folder made here is removed below.
     std::fs::create_dir(&scratch)
         .with_context(|| format!("create working folder {}", scratch.display()))?;
-    let outcome = fetch_into(socket, id, &scratch, to);
+    let outcome = fetch_into(socket, keeper_uid, id, &scratch, to);
     std::fs::remove_dir_all(&scratch).context("remove working folder")?;
     outcome?;
     Printer::new().line(format_args!("flash: restored {id} into {}", to.display()))?;
@@ -125,9 +139,15 @@ fn working_folder(to: &Path) -> Result<PathBuf> {
     Ok(full.with_file_name(name))
 }
 
-fn fetch_into(socket: &Path, id: ObjectId, scratch: &Path, to: &Path) -> Result<()> {
+fn fetch_into(
+    socket: &Path,
+    keeper_uid: u32,
+    id: ObjectId,
+    scratch: &Path,
+    to: &Path,
+) -> Result<()> {
     let vault = Vault::create(scratch)?;
-    Client::connect(socket, false)?.fetch(id, &vault)?;
+    Client::connect(socket, keeper_uid, false)?.fetch(id, &vault)?;
     restore_to_new_dir(&vault, id, to)?;
     Ok(())
 }

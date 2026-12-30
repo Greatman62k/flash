@@ -19,12 +19,19 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connect. A keeper run by this same user protects nothing and could be an
-    /// impostor, so it is refused unless `allow_same_user`.
-    pub fn connect(socket: &Path, allow_same_user: bool) -> Result<Self> {
+    /// Connect only to the configured keeper uid. A keeper run by this same
+    /// user protects nothing and is refused unless `allow_same_user`.
+    pub fn connect(socket: &Path, expected_uid: u32, allow_same_user: bool) -> Result<Self> {
         let writer = UnixStream::connect(socket)
             .with_context(|| format!("reach the keeper at {}", socket.display()))?;
-        if !allow_same_user && peer::uid(&writer)? == nix::unistd::geteuid().as_raw() {
+        let actual_uid = peer::uid(&writer)?;
+        if actual_uid != expected_uid {
+            bail!(
+                "the keeper at {} runs as uid {actual_uid}, expected keeper uid {expected_uid}",
+                socket.display(),
+            );
+        }
+        if !allow_same_user && actual_uid == nix::unistd::geteuid().as_raw() {
             bail!(
                 "the keeper at {} runs as you, so it protects nothing",
                 socket.display()

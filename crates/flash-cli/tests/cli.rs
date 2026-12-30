@@ -34,6 +34,25 @@ fn daemon_command_has_help() {
     assert!(stdout.contains("background watcher daemon"));
 }
 
+#[test]
+fn keeper_client_commands_require_an_expected_keeper_uid() {
+    for command in ["push", "list", "restore"] {
+        let help = flash()
+            .args(["keeper", command, "--help"])
+            .output()
+            .expect("run keeper command help");
+        assert!(help.status.success());
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(text.contains("--keeper-uid <UID>"), "{command}: {text}");
+    }
+    let missing = flash()
+        .args(["keeper", "list", "--socket", "/tmp/keeper.sock"])
+        .output()
+        .expect("run keeper list without uid");
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--keeper-uid"));
+}
+
 #[cfg(unix)]
 #[test]
 fn git_argv0_selects_the_guard() {
