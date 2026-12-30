@@ -645,5 +645,23 @@ reports a changed uid. The wrong-peer-uid test was written first and initially f
 had no expected-uid parameter; it passes with the implementation. Full `make check` passed locally on Linux,
 including formatting, Clippy and all targets. CI for `7c44920` passed on `ubuntu-latest` and `macos-15-intel`,
 failed on `rust-1.91` because Clippy requested `usize::is_multiple_of`, and cancelled `macos-latest`. The lint was
-fixed and Rust 1.91 formatting and Clippy passed locally; the follow-up CI run is pending. Not verified: macOS peer
-credential behavior or a real two-user daemon connection.
+fixed and Rust 1.91 formatting and Clippy passed locally. Follow-up CI run [52790501640](https://github.com/Greatman62k/flash/actions/runs/52790501640)
+passed Ubuntu, Rust 1.91, macOS Intel, CALM, and the Ubuntu/macOS Intel installer jobs. Both `macos-latest` jobs
+were cancelled without a runner or any steps; a direct rerun of the macOS check is queued. GitHub reported delays
+in Actions runner group updates during this period. Not verified: macos-latest peer credential behavior or a real
+two-user daemon connection.
+
+## Keeper: keeper-owned retention
+
+Implemented by Codex (GPT-6). The keeper uses its receipt clock to retain all snapshots from the latest seven days,
+then the first snapshot for each project and UTC day for 30 more days. It durably replaces the retained log before
+garbage collection and refuses to collect objects if the log is malformed or cannot be safely replaced. Cleanup
+runs at startup and at most daily on client activity; the service also checks hourly while idle. Tests cover the
+retention boundaries, project grouping, object reachability, malformed logs, and late arrivals. A regression test
+exposed cleanup deleting a newly uploaded snapshot before its record was appended; cleanup now preserves the
+in-flight snapshot ID. The error shown at quota refusal now reflects the attempted upload rather than claiming no
+older snapshot was removed; a full-quota test caught and corrected its old wording. One full check hit `ETXTBSY`
+while starting the temporary executable in the Linux process-ancestry test. That fixture now copies to a staging
+name and installs it with rename; the focused test passed 20 consecutive runs. The final `make check` passed on
+Linux, including formatting, Clippy and all targets. Not verified: macOS, a real two-user keeper service, or
+retention under a live systemd/launchd service.

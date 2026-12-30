@@ -18,6 +18,7 @@ const CONNECTION_LIMIT: usize = 4;
 const REQUEST_BASE: Duration = Duration::from_secs(3);
 const MIN_BYTES_PER_SECOND: u64 = 1 << 20;
 const MAX_PROJECT_BYTES: u64 = 4096;
+const RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Bind `path`, replacing a socket that nothing answers. Anyone may connect;
 /// who is served is decided by the caller's user id.
@@ -39,6 +40,7 @@ pub fn listen(path: &Path) -> Result<UnixListener> {
 pub fn serve(listener: &UnixListener, store: Store, allowed_uid: u32) -> Result<()> {
     let store = Arc::new(Mutex::new(store));
     let active = Arc::new(AtomicUsize::new(0));
+    start_retention_worker(Arc::clone(&store), Arc::clone(&active))?;
     for stream in listener.incoming() {
         let stream = stream.context("accept a connection")?;
         let Some(permit) = ConnectionPermit::acquire(Arc::clone(&active)) else {
@@ -46,16 +48,37 @@ pub fn serve(listener: &UnixListener, store: Store, allowed_uid: u32) -> Result<
             continue;
         };
         let store = Arc::clone(&store);
+        let active = Arc::clone(&active);
         thread::Builder::new()
             .name("flash-keeper-client".to_string())
             .spawn(move || {
                 let _permit = permit;
-                if let Err(error) = converse(stream, &store, allowed_uid) {
+                if let Err(error) = converse(stream, &store, allowed_uid, &active) {
                     eprintln!("flash keeper: {error:#}");
                 }
             })
             .context("start keeper connection worker")?;
     }
+    Ok(())
+}
+
+fn start_retention_worker(store: Arc<Mutex<Store>>, active: Arc<AtomicUsize>) -> Result<()> {
+    thread::Builder::new()
+        .name("flash-keeper-retention".to_string())
+        .spawn(move || {
+            loop {
+                thread::sleep(RETENTION_CHECK_INTERVAL);
+                if let Err(error) = with_store(&store, |store| {
+                    if active.load(Ordering::Acquire) == 0 {
+                        store.prune_if_due()?;
+                    }
+                    Ok(())
+                }) {
+                    eprintln!("flash keeper: scheduled retention pass failed: {error:#}");
+                }
+            }
+        })
+        .context("start keeper retention worker")?;
     Ok(())
 }
 
@@ -89,12 +112,23 @@ impl Drop for ConnectionPermit {
     }
 }
 
-fn converse(stream: UnixStream, store: &Mutex<Store>, allowed_uid: u32) -> Result<()> {
+fn converse(
+    stream: UnixStream,
+    store: &Mutex<Store>,
+    allowed_uid: u32,
+    active: &AtomicUsize,
+) -> Result<()> {
     let caller = peer::uid(&stream)?;
     if caller != allowed_uid {
         turn_away(&stream)?;
         bail!("refused a connection from user {caller}");
     }
+    with_store(store, |store| {
+        if active.load(Ordering::Acquire) == 1 {
+            store.prune_if_due()?;
+        }
+        Ok(())
+    })?;
     loop {
         let started = Instant::now();
         let mut io = DeadlineIo {
@@ -107,11 +141,16 @@ fn converse(stream: UnixStream, store: &Mutex<Store>, allowed_uid: u32) -> Resul
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        answer(op, &mut io, store)?;
+        answer(op, &mut io, store, active)?;
     }
 }
 
-fn answer(op: u8, io: &mut DeadlineIo<'_>, store: &Mutex<Store>) -> Result<()> {
+fn answer(
+    op: u8,
+    io: &mut DeadlineIo<'_>,
+    store: &Mutex<Store>,
+    active: &AtomicUsize,
+) -> Result<()> {
     match op {
         wire::HAS => {
             let kind = wire::read_kind(io)?;
@@ -120,7 +159,7 @@ fn answer(op: u8, io: &mut DeadlineIo<'_>, store: &Mutex<Store>) -> Result<()> {
             wire::write_reply(io, Ok(vec![u8::from(found)]))?;
         }
         wire::PUT => upload(io, store)?,
-        wire::RECORD => record(io, store)?,
+        wire::RECORD => record(io, store, active)?,
         wire::LIST => {
             let lines = with_store(store, |store| store.list())?;
             io.allow_size(lines.len() as u64);
@@ -162,7 +201,7 @@ fn upload(io: &mut DeadlineIo<'_>, store: &Mutex<Store>) -> Result<()> {
     Ok(())
 }
 
-fn record(io: &mut DeadlineIo<'_>, store: &Mutex<Store>) -> Result<()> {
+fn record(io: &mut DeadlineIo<'_>, store: &Mutex<Store>, active: &AtomicUsize) -> Result<()> {
     let id = wire::read_id(io)?;
     let len = wire::read_u64(io)?;
     if len > MAX_PROJECT_BYTES {
@@ -171,7 +210,9 @@ fn record(io: &mut DeadlineIo<'_>, store: &Mutex<Store>) -> Result<()> {
     io.allow_size(len);
     let mut project = vec![0; len as usize];
     io.read_exact(&mut project)?;
-    with_store(store, |store| store.record(id, &project))?;
+    with_store(store, |store| {
+        store.record_from_client(id, &project, active.load(Ordering::Acquire) == 1)
+    })?;
     wire::write_reply(io, Ok(Vec::new()))?;
     Ok(())
 }

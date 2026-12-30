@@ -1,6 +1,6 @@
-//! What the keeper holds. Objects are only ever added, so nothing here removes
-//! one. A tree is accepted only when what it names is already held, and a snapshot
-//! is recorded only when its tree is held.
+//! What the keeper holds. Objects are verified before acceptance, and trees and
+//! snapshots are recorded only when their referenced content is held. Retention
+//! removes objects only after their snapshots expire.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -11,13 +11,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use flash_engine::{EntryKind, ObjectId, ObjectKind, Tree, Vault};
+use flash_engine::{EntryKind, ObjectId, ObjectKind, Tree, Vault, collect_garbage_keeping};
 use tempfile::NamedTempFile;
 
 /// Trees and snapshots are read into memory, so they are bounded.
 const LARGEST_METADATA: u64 = 64 * 1024 * 1024;
 /// A project path is kept in the log for good, so it is bounded.
 const LONGEST_PROJECT: usize = 4096;
+const DAY_SECONDS: u64 = 24 * 60 * 60;
+const RECENT_SECONDS: u64 = 7 * DAY_SECONDS;
+const HISTORY_SECONDS: u64 = 37 * DAY_SECONDS;
 
 pub struct Store {
     vault: Vault,
@@ -26,6 +29,7 @@ pub struct Store {
     used: u64,
     quota: u64,
     reserved: Arc<AtomicU64>,
+    last_pruned: u64,
 }
 
 pub(crate) struct PendingUpload {
@@ -63,14 +67,17 @@ impl Store {
         fs::create_dir_all(&incoming).context("create keeper upload directory")?;
         fs::set_permissions(&incoming, fs::Permissions::from_mode(0o700))
             .context("protect keeper upload directory")?;
-        Ok(Self {
+        let mut store = Self {
             incoming,
             log,
             vault,
             used,
             quota,
             reserved: Arc::new(AtomicU64::new(0)),
-        })
+            last_pruned: 0,
+        };
+        store.prune_at(unix_seconds()?, &[])?;
+        Ok(store)
     }
 
     pub fn has(&self, kind: ObjectKind, id: ObjectId) -> bool {
@@ -132,7 +139,7 @@ impl Store {
                 .and_then(|current| current.checked_add(len))
                 .context("keeper quota accounting overflow")?;
             if total > self.quota {
-                bail!("the keeper is full; nothing old was removed");
+                bail!("the keeper quota would be exceeded; the upload was refused");
             }
             let next = reserved
                 .checked_add(len)
@@ -191,26 +198,44 @@ impl Store {
 
     /// Note a complete snapshot, with the keeper's own clock.
     pub fn record(&mut self, id: ObjectId, project: &[u8]) -> Result<()> {
+        self.record_inner(id, project, true)
+    }
+
+    pub(crate) fn record_from_client(
+        &mut self,
+        id: ObjectId,
+        project: &[u8],
+        allow_prune: bool,
+    ) -> Result<()> {
+        self.record_inner(id, project, allow_prune)
+    }
+
+    fn record_inner(&mut self, id: ObjectId, project: &[u8], allow_prune: bool) -> Result<()> {
+        let received = unix_seconds()?;
+        if allow_prune {
+            self.prune_if_due_at(received, &[id])?;
+        }
+        self.record_at(id, project, received)
+    }
+
+    fn record_at(&mut self, id: ObjectId, project: &[u8], received: u64) -> Result<()> {
         self.require_root(id)?;
         if project.len() > LONGEST_PROJECT {
             bail!("the project path is too long");
         }
-        let received = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let project = String::from_utf8_lossy(project)
             .escape_default()
             .to_string();
-        let lines = self.list()?;
-        let known = String::from_utf8_lossy(&lines).lines().any(|line| {
-            let mut fields = line.splitn(3, ' ');
-            fields.next() == Some(id.to_hex().as_str()) && fields.nth(1) == Some(project.as_str())
-        });
+        let known = decode_log(&self.list()?)?
+            .iter()
+            .any(|entry| entry.id == id && entry.project == project);
         if known {
             return Ok(());
         }
         let line = format!("{id} {received} {project}\n");
         let len = line.len() as u64;
         if self.used.saturating_add(len) > self.quota {
-            bail!("the keeper is full; nothing old was removed");
+            bail!("the keeper quota would be exceeded; the snapshot record was refused");
         }
         let mut log = OpenOptions::new()
             .append(true)
@@ -222,6 +247,50 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn prune_if_due(&mut self) -> Result<()> {
+        self.prune_if_due_at(unix_seconds()?, &[])
+    }
+
+    fn prune_if_due_at(&mut self, now: u64, preserve: &[ObjectId]) -> Result<()> {
+        if now.saturating_sub(self.last_pruned) >= DAY_SECONDS {
+            self.prune_at(now, preserve)?;
+        }
+        Ok(())
+    }
+
+    fn prune_at(&mut self, now: u64, preserve: &[ObjectId]) -> Result<()> {
+        let current = self.list()?;
+        let entries = decode_log(&current)?;
+        let keep = retained_entries(&entries, now);
+        let retained = keep
+            .iter()
+            .map(|entry| format!("{} {} {}\n", entry.id, entry.received, entry.project))
+            .collect::<String>();
+        if retained.as_bytes() != current {
+            self.replace_log(retained.as_bytes())?;
+        }
+
+        let mut ids: Vec<_> = keep.iter().map(|entry| entry.id).collect();
+        ids.extend_from_slice(preserve);
+        collect_garbage_keeping(&self.vault, 0, 0, &ids)
+            .context("prune keeper objects not named by retained snapshots")?;
+        self.used =
+            size_of(&self.vault.root().join("objects"))?.saturating_add(retained.len() as u64);
+        self.last_pruned = now;
+        Ok(())
+    }
+
+    fn replace_log(&self, contents: &[u8]) -> Result<()> {
+        let mut temp =
+            NamedTempFile::new_in(self.vault.root()).context("create temporary keeper log")?;
+        temp.write_all(contents).context("write keeper log")?;
+        temp.as_file().sync_all().context("sync keeper log")?;
+        temp.persist(&self.log).context("replace keeper log")?;
+        File::open(self.vault.root())
+            .and_then(|directory| directory.sync_all())
+            .context("sync keeper store directory")
+    }
+
     /// One line per recorded snapshot: id, Unix seconds received, project.
     pub fn list(&self) -> Result<Vec<u8>> {
         match fs::read(&self.log) {
@@ -230,6 +299,70 @@ impl Store {
             Err(error) => Err(error).context("read snapshot log"),
         }
     }
+}
+
+#[derive(Debug)]
+struct LogEntry {
+    id: ObjectId,
+    received: u64,
+    project: String,
+}
+
+fn decode_log(bytes: &[u8]) -> Result<Vec<LogEntry>> {
+    let text = std::str::from_utf8(bytes).context("keeper snapshot log is not UTF-8")?;
+    text.lines()
+        .map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let id = fields
+                .next()
+                .context("keeper snapshot log has a missing id")?;
+            let received = fields
+                .next()
+                .context("keeper snapshot log has a missing receive time")?
+                .parse::<u64>()
+                .context("keeper snapshot log has an invalid receive time")?;
+            let project = fields
+                .next()
+                .context("keeper snapshot log has a missing project")?;
+            Ok(LogEntry {
+                id: ObjectId::from_hex(id).context("keeper snapshot log has an invalid id")?,
+                received,
+                project: project.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn retained_entries(entries: &[LogEntry], now: u64) -> Vec<&LogEntry> {
+    let mut keep = vec![false; entries.len()];
+    let mut first_per_project_day: std::collections::HashMap<(String, u64), usize> =
+        std::collections::HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let age = now.saturating_sub(entry.received);
+        if age < RECENT_SECONDS {
+            keep[index] = true;
+        } else if age < HISTORY_SECONDS {
+            let key = (entry.project.clone(), entry.received / DAY_SECONDS);
+            match first_per_project_day.get(&key).copied() {
+                Some(previous) if entries[previous].received <= entry.received => {}
+                _ => {
+                    first_per_project_day.insert(key, index);
+                }
+            }
+        }
+    }
+    for index in first_per_project_day.into_values() {
+        keep[index] = true;
+    }
+    entries
+        .iter()
+        .zip(keep)
+        .filter_map(|(entry, retained)| retained.then_some(entry))
+        .collect()
+}
+
+fn unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 fn size_of(dir: &Path) -> Result<u64> {
@@ -245,3 +378,7 @@ fn size_of(dir: &Path) -> Result<u64> {
     }
     Ok(total)
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;

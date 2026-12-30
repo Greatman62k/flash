@@ -100,7 +100,10 @@ fn a_full_keeper_refuses_new_data_and_keeps_the_old() -> Outcome {
     fs::write(setup.work.join("big.txt"), vec![b'x'; 8192])?;
     let second = save(&setup)?;
     let error = push(&setup, second).err().ok_or("push should fail")?;
-    assert!(error.to_string().contains("full"), "{error:#}");
+    assert!(
+        error.to_string().contains("upload was refused"),
+        "{error:#}"
+    );
     let list = Client::connect(&setup.socket, me(), true)?.list()?;
     assert!(list.contains(&first.to_hex()));
     assert!(!list.contains(&second.to_hex()));

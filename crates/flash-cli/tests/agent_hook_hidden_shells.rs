@@ -199,9 +199,12 @@ fn a_z_and_an_autojump_database_are_followed() {
 #[test]
 fn a_terminal_that_replaced_term_program_is_found_by_its_parents() {
     let s = setup();
-    // A stand-in for VS Code: a program of that name above the terminal.
+    // Install the stand-in atomically so process scanning cannot observe a
+    // partially copied executable.
     let code = s.home.join("code");
-    fs::copy("/bin/sh", &code).expect("copy");
+    let staged_code = s.home.join("code.staged");
+    fs::copy("/bin/sh", &staged_code).expect("copy");
+    fs::rename(staged_code, &code).expect("install stand-in");
     let marker = s.home.join("there");
     let mut vscode = s.command(code.to_str().expect("path"), "not-vscode");
     let mut child = vscode

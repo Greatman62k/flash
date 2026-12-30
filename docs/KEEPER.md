@@ -49,12 +49,20 @@ running, only the newest pending snapshot is retained. Failed copies are retried
 snapshot replaces the pending retry. `flash status` shows the last successful keeper copy and warns when local
 history is ahead or the configured socket differs from the socket that last accepted a copy.
 
+The keeper prunes its own store: it keeps every snapshot it received in the last seven days, then the first
+snapshot received for each UTC day and project for the next 30 days. It uses the time the keeper received a
+snapshot, not the timestamp inside the snapshot. Cleanup runs on startup, when an idle connection arrives, and
+hourly. The retained log is synced before unreferenced objects are collected; an unreadable or malformed log
+stops cleanup without sweeping objects.
+
 On macOS, use `/private/var/db/flash-keeper/sock` as the `--socket` value from the launchd plist.
 
 ## Current limits
 
 - The service examples need manual account and directory setup; neither service has been tested on its target OS.
-- No cleanup: when the quota is reached, new copies are refused.
+- Retention removes older copies after 37 days. If the quota is reached while the recent seven-day window is full,
+  new copies are refused.
 - One protected user and four active connections. Each request has a size-based deadline, and upload bodies are read into separate temporary files without holding the store lock. Four slow clients can still occupy every slot until their deadlines expire.
-- A program of yours can fill the quota with junk, which stops new copies but removes none.
+- A program of yours can fill the quota with recent junk, which stops new copies; it cannot displace the first
+  snapshot retained for an older project day.
 - `sudo` or root can destroy the store. It is on the same disk.
