@@ -695,3 +695,11 @@ its temporary `PATH` omitted the runner's Git directory. The shared Amp fixture 
 places its directory on the child `PATH` (along with Node for the plugin runner). All 10 Amp tests and
 a subsequent full Linux `make check` passed. CI for this second fixture follow-up is pending. Not
 verified: live agent sessions or behavior on systems outside Linux/macOS.
+
+## 2026-12-31 — Publish the repository tree
+
+Implemented by Codex (GPT-6). Added `docs/REPO-TREE.md`, linked it from the README documentation table,
+and added `scripts/build-repo-tree.py` to regenerate it from Git-tracked files. The generator omits
+the generated CALM site and build output. Verified: the generator wrote the tree, `git diff --check`
+passed, and `make check` passed on Linux, including formatting, Clippy, and all targets. Not verified:
+the generated tree or `make check` on macOS.

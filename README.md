@@ -441,6 +441,7 @@ Other commands are blocked there. See [docs/LIMITS.md](docs/LIMITS.md).
 | [Agent compatibility](docs/AGENT-COMPATIBILITY.md) | Per-agent status |
 | [Reference](docs/REFERENCE.md) | Every command, uninstall, containers |
 | [Limits](docs/LIMITS.md) | Everything Flash does not cover |
+| [Repository tree](docs/REPO-TREE.md) | Source layout; regenerate with `python3 scripts/build-repo-tree.py` |
 | [Testing](docs/TESTING.md) · [Benchmarks](docs/BENCH.md) · [Real-world tests](docs/REAL-TESTS.md) · [Attacks](docs/ATTACKS.md) | Evidence |
 
 ## Direction
