@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,7 +34,13 @@ fn fixture() -> Fixture {
     let system = temp.path().join("system-bin");
     fs::create_dir_all(&system).expect("system bin");
     std::os::unix::fs::symlink(running_binary(), home.join("bin/git")).expect("wrapper");
-    fs::write(home.join("real-git"), b"/usr/bin/git\n").expect("real-git");
+    let real_git = temp.path().join("real-git");
+    fs::write(&real_git, b"#!/bin/sh\nprintf 'git version 2.0.0\\n'\n").expect("fake Git");
+    fs::set_permissions(&real_git, fs::Permissions::from_mode(0o755))
+        .expect("make fake Git executable");
+    let mut real_git_path = real_git.as_os_str().as_bytes().to_vec();
+    real_git_path.push(b'\n');
+    fs::write(home.join("real-git"), real_git_path).expect("real-git path");
     let seen: Seen = Rc::default();
     let sink_seen = Rc::clone(&seen);
     let mut alerts = Alerts::with_sink(Box::new(move |title, body| {

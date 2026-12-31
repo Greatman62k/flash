@@ -685,4 +685,9 @@ selected existing Git output/config files outside the project before Git writes 
 covered external paths and restore route. During review, a new regression test first failed because the outside-file
 copy still ran after protection was switched off; the copy now checks the project marker before saving. The focused
 outside-Git tests and final Linux `make check` passed, including formatting, Clippy, and all targets. Not verified:
-macOS CI for this patch, live agent sessions, or behavior on systems outside Linux/macOS.
+live agent sessions, or behavior on systems outside Linux/macOS. CI run
+[52927410478](https://github.com/Greatman62k/flash/actions/runs/52927410478) passed Ubuntu, Rust 1.91,
+macOS arm64, installers, and CALM, but macOS Intel failed three alert tests because their fixture's
+`/usr/bin/git --version` probe timed out. The fixture now uses a temporary executable Git stub instead;
+the focused alert tests (55 passed) and a second full Linux `make check` passed. CI for this fixture
+follow-up is pending.
