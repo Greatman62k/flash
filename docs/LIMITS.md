@@ -254,6 +254,12 @@ This page was moved out of the main README without changes to its content, so th
   - `flash undo` reverses the last saved command. It steps over ones that changed nothing, within 10 minutes; a
     later command that changed any file, even a cache, is undone first.
   - Git commands are left to the Git guard. A Git command it allows is not saved by this either.
+  - While protection is on, the Git guard copies these existing files outside the project to the same stores before
+    Git writes them:
+    `--output` files of `diff`, `log`, `show` and the like, `archive -o`, `bundle create`, `checkout-index --prefix`,
+    and the file a `config --global`, `--system` or `--file` write changes. The limits above apply. `flash undo` does
+    not put them back: use `flash home restore <id>`. Not covered: `format-patch -o`, and other commands that write
+    outside the project.
   - The command line, cut at 200 characters, is kept in the snapshot's label, including anything secret typed in it.
   - An agent's own file edits are saved first in Claude Code, Codex CLI, Gemini CLI, Qwen Code, OpenCode, GitHub
     Copilot CLI, VS Code, Cursor, Crush, Hermes, Grok, Factory Droid, Antigravity, Kiro and Amp. In every other

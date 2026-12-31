@@ -112,3 +112,20 @@ fn a_long_chain_of_wrappers_is_not_taken_for_a_read() {
     let line = format!("{}ls", "nice ".repeat(100_000));
     assert!(!is_read_only(&line));
 }
+
+#[test]
+fn patterns_and_subscripts_are_not_read_only() {
+    for line in [
+        "uniq *.log",
+        "uniq ?.log",
+        "uniq {a,b}.log",
+        "[[ 'a[$(rm f)]' -eq 0 ]]",
+        "test -v 'a[$(rm f)]'",
+        "printf -v 'a[`rm f`]' x",
+    ] {
+        assert!(!super::is_read_only(line), "{line}");
+    }
+    for line in ["uniq a.log", "[ -f a ]", "printf '%s' x"] {
+        assert!(super::is_read_only(line), "{line}");
+    }
+}

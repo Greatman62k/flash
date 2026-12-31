@@ -10,6 +10,7 @@ pub(crate) mod hook;
 pub(crate) mod linked_worktree;
 mod locks;
 mod options;
+pub(crate) mod outside;
 mod reach;
 mod rules;
 pub mod run;

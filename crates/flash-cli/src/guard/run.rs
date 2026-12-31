@@ -20,6 +20,7 @@ use crate::guard::config::{os_string_from_bytes, sanitize_git_probe};
 use crate::guard::hint::{self, ExternalGitMetadata, PartnerUnavailable, VaultMissing};
 use crate::guard::linked_worktree::{self, GitMetadataLayout};
 use crate::guard::locks::{wait_for_git_locks, wait_for_pair_locks};
+use crate::guard::outside;
 use crate::guard::worktree_add;
 use crate::pair::{self, PairRecord};
 use crate::progress_line;
@@ -103,16 +104,18 @@ fn run_guard(git_args: &[OsString]) -> Result<u8> {
         );
     }
 
-    match guarded_steps(
-        &home,
-        &real_git,
-        &config,
-        &globals,
-        &resolved_args,
-        &root,
-        &vault_path,
-        git_args,
-    ) {
+    match outside::keep(&home, &real_git, &resolved_args, &root).and_then(|()| {
+        guarded_steps(
+            &home,
+            &real_git,
+            &config,
+            &globals,
+            &resolved_args,
+            &root,
+            &vault_path,
+            git_args,
+        )
+    }) {
         Ok(pending) => {
             if let Some(note) =
                 worktree_add::note(&home, &globals, &root, &vault_path, &resolved_args)

@@ -667,3 +667,22 @@ name and installs it with rename; the focused test passed 20 consecutive runs. T
 Linux, including formatting, Clippy and all targets. Not verified: macOS, a real two-user keeper service, or
 retention under a live systemd/launchd service. CI run [52795815047](https://github.com/Greatman62k/flash/actions/runs/52795815047)
 passed on Ubuntu, Rust 1.91, macOS Intel, and macOS arm64, including all installer and CALM jobs.
+
+## 2026-12-31 — Report permission-only changes in `flash changes`
+
+Implemented by Codex (GPT-6). Added text and JSON reporting for regular files whose content is unchanged but
+permissions differ, with regression coverage in the engine and CLI. The first full `make check` hit one intermittent
+real-Git path test failure; that test passed alone and the next full `make check` passed on Linux. CI run
+[52923255904](https://github.com/Greatman62k/flash/actions/runs/52923255904) then passed on Ubuntu, Rust 1.91,
+macOS arm64, macOS Intel, all installer jobs, and CALM. Not verified: other operating systems.
+
+## 2026-12-31 — Combined owner patch v4
+
+Patch supplied by the owner; per-task agent/model attribution and test-first chronology were not independently
+recorded. It expands agent-hook analysis for dynamically resolved Flash invocations and commands run through
+`find -exec`, makes the read-only classifier account for shell-evaluated expressions and glob patterns, and copies
+selected existing Git output/config files outside the project before Git writes them. The limits page documents the
+covered external paths and restore route. During review, a new regression test first failed because the outside-file
+copy still ran after protection was switched off; the copy now checks the project marker before saving. The focused
+outside-Git tests and final Linux `make check` passed, including formatting, Clippy, and all targets. Not verified:
+macOS CI for this patch, live agent sessions, or behavior on systems outside Linux/macOS.

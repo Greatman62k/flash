@@ -53,6 +53,9 @@ pub(super) struct Found {
     under_flash_run: bool,
     /// It runs a `flash` command that weakens protection.
     pub(super) switches_off: bool,
+    /// Such a call by a program the line does not spell out. It counts only on
+    /// a line that mentions `flash`.
+    unnamed_off: bool,
     /// What the line has set so far.
     values: flash_call::Values,
     /// Every directory a command of the line runs in.
@@ -169,6 +172,7 @@ pub(super) fn scan(command: &str, cwd: &Path) -> Found {
     let mut state = Folders::new(normalize_cwd(cwd));
     out.runs_in(&state.cwd);
     parse_into(command, &mut state, &mut out, 0);
+    out.switches_off |= out.unnamed_off && command.contains("flash");
     out.end = state.cwd;
     out
 }
@@ -193,6 +197,7 @@ pub(super) fn simple_words_and_values(line: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[derive(Default)]
 pub(super) struct SimpleCommand {
     pub(super) words: Vec<String>,
     pub(super) subs: Vec<String>,
@@ -220,7 +225,7 @@ fn parse_into(input: &str, state: &mut Folders, out: &mut Found, depth: usize) {
     if depth > MAX_SHELL_DEPTH {
         return;
     }
-    let tokens = tokenize(input);
+    let tokens = tokenize(&flash_call::named_lookups(input));
     out.mentions.opaque |= tokens.opaque;
     for (at, command) in tokens.commands.iter().enumerate() {
         handle_command(command, state, out, depth);
@@ -295,9 +300,27 @@ fn handle_command(command: &SimpleCommand, state: &mut Folders, out: &mut Found,
                     && (folders::removes_here(basename(&name), &args)
                         || !command.outputs.is_empty());
             }
+            out.unnamed_off |=
+                flash_call::unnamed_weakens(&out.values, &name, &args, !command.subs.is_empty());
             if base == "flash" {
                 let fed = !command.subs.is_empty() || words.iter().any(|word| is_feeder(word));
                 out.switches_off |= flash_call::weakens(&out.values, &args, fed);
+            } else if base == "find" && depth < MAX_SHELL_DEPTH {
+                for words in flash_call::found_runs(&args) {
+                    // Read only for what it does to protection: what to save
+                    // is worked out from the `find` itself.
+                    let mut inner = Found {
+                        values: out.values.clone(),
+                        ..Found::default()
+                    };
+                    let run = SimpleCommand {
+                        words,
+                        ..SimpleCommand::default()
+                    };
+                    handle_command(&run, &mut state.clone(), &mut inner, depth + 1);
+                    out.switches_off |= inner.switches_off;
+                    out.unnamed_off |= inner.unnamed_off;
+                }
             } else if base == "git" {
                 let wrapped = out.under_flash_run && runs_plain_git(&command.words);
                 out.git.push(GitInvocation {

@@ -72,6 +72,15 @@ pub(crate) fn gather(risk: &AtRisk, skip: &[PathBuf]) -> Gathered {
     out
 }
 
+/// Files already named one by one, within the same limits.
+pub(crate) fn gather_files(files: &[PathBuf]) -> Gathered {
+    let mut out = Gathered::default();
+    for file in files {
+        out.take(file);
+    }
+    out
+}
+
 impl Gathered {
     fn walk(&mut self, start: &Path, deep: bool, skipped: &dyn Fn(&Path) -> bool) {
         let mut folders = VecDeque::from([start.to_path_buf()]);

@@ -143,3 +143,85 @@ fn shell_command_strings_are_found_after_any_options() {
     let refused = super::refusal("bash -c -- 'flash off'", home, home);
     assert!(refused.is_some());
 }
+
+#[test]
+fn a_flash_call_spelled_while_the_line_runs_is_still_read() {
+    let (home, project) = (tempdir().expect("home"), tempdir().expect("project"));
+    let refused = |line: &str| super::refusal(line, project.path(), home.path()).is_some();
+    for line in [
+        "$(which flash) off",
+        "\"$(command -v flash)\" off",
+        "`which flash` off",
+        "$(type -P flash) uninstall",
+        "F=$(command -v flash); \"$F\" off",
+        "f=fla; ${f}sh off",
+        "a=fla b=sh; $a$b off",
+        "${F:-flash} off",
+        "find . -maxdepth 0 -exec flash off {} +",
+    ] {
+        assert!(refused(line), "should be refused: {line}");
+    }
+    for line in [
+        "$(which python3) -m pytest",
+        "\"$(command -v cargo)\" test",
+        "$(which flash) status",
+        "f=fla; ${f}sh log",
+        "${PYTHON:-python3} app.py off",
+        "echo \"$(which flash)\"",
+        "find . -name flash -exec ls -l {} +",
+    ] {
+        assert!(!refused(line), "should run: {line}");
+    }
+}
+
+#[test]
+fn an_unresolved_program_on_a_flash_line_may_not_switch_off() {
+    let (home, project) = (tempdir().expect("home"), tempdir().expect("project"));
+    let refused = |line: &str| super::refusal(line, project.path(), home.path()).is_some();
+    for line in [
+        "$(which -a flash) off",
+        "$(command -v -- flash) off",
+        "$( which flash ) off",
+        "$(which flash | head -1) off",
+        "${F-flash} off",
+        "${F:=flash} off",
+        "a=xx; ${a/xx/flash} off",
+        "a=flashzz; ${a%zz} off",
+        "F=flash; export G=$F; $G off",
+        "env -i $(which -a flash) uninstall",
+    ] {
+        assert!(refused(line), "should be refused: {line}");
+    }
+    for line in [
+        "$TOOL off",
+        "$(which -a flash) status",
+        "\"$PYTHON\" flash_app.py off",
+        "echo flash; make off",
+    ] {
+        assert!(!refused(line), "should run: {line}");
+    }
+}
+
+#[test]
+fn what_find_runs_is_read_like_any_command() {
+    let (home, project) = (tempdir().expect("home"), tempdir().expect("project"));
+    let refused = |line: &str| super::refusal(line, project.path(), home.path()).is_some();
+    for line in [
+        "find . -exec env flash off \\;",
+        "find . -exec sh -c 'flash off' \\;",
+        "find . -exec nice timeout 5 flash uninstall \\;",
+        "find . -exec true \\; -exec bash -c 'flash off' \\;",
+        "find . -exec find . -exec env flash off \\; \\;",
+        "find / -name flash -exec {} off \\;",
+    ] {
+        assert!(refused(line), "should be refused: {line}");
+    }
+    for line in [
+        "find . -exec env flash status \\;",
+        "find . -exec sh -c 'ls' \\;",
+        "find . -name flash -exec grep off {} +",
+        "find . -exec echo flash off \\;",
+    ] {
+        assert!(!refused(line), "should run: {line}");
+    }
+}

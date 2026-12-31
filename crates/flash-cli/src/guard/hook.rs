@@ -108,6 +108,10 @@ impl HookGuard {
             bail!("not inside a Git repository; run this command inside a repository");
         };
         let vault_path = project::vault_path(&home, &root)?;
+        // Before the shortcut below: each command writes its own files.
+        if matches!(resolution, Resolution::Resolved(_)) {
+            crate::guard::outside::keep(&home, &real_git, &resolved_args, &root)?;
+        }
         if self.seen.contains(&root) {
             // The project is saved already; a later `worktree add` still has a
             // destination of its own to check.
@@ -190,7 +194,7 @@ mod uncovered;
 
 pub(crate) use elsewhere::{Line, elsewhere, of_terminals};
 pub(crate) use fresh_script::unread_commands;
-pub(crate) use gather::{Gathered, gather};
+pub(crate) use gather::{Gathered, gather, gather_files};
 pub(crate) use live_shells::Live;
 pub(crate) use patch::{edit_refusal, patch_targets, resolve_targets};
 pub(crate) use save::{AGENT_PREFIX, label as home_label};

@@ -188,7 +188,14 @@ fn program_reads_only(words: &[String], computed: bool, depth: usize) -> bool {
         .or_else(|| word.strip_prefix("/bin/"))
         .unwrap_or(word);
     let unknown_args = computed || args.iter().any(|arg| arg.contains('$'));
+    // Bash evaluates a subscript such as `a[$(cmd)]` in these, even when it
+    // is single-quoted.
+    let evaluates = matches!(name, "[" | "[[" | "test" | "printf")
+        && args
+            .iter()
+            .any(|arg| arg.contains("$(") || arg.contains('`'));
     match name {
+        _ if evaluates => false,
         _ if READERS.contains(&name) => true,
         _ if SHELLS.contains(&name) => shell_reads_only(args, depth),
         "time" | "nice" | "timeout" | "stdbuf" | "command" | "xargs" => {
@@ -225,7 +232,8 @@ fn program_reads_only(words: &[String], computed: bool, depth: usize) -> bool {
         "file" => !has_short(args, 'C') && !has_long(args, "--c"),
         "rg" => !has_long(args, "--pre") && !has_long(args, "--hostname-bin"),
         // A second file name is where `uniq` writes.
-        "uniq" => operands(args) <= 1,
+        // A pattern can expand to two names.
+        "uniq" => operands(args) <= 1 && !args.iter().any(|arg| arg.contains(['*', '?', '[', '{'])),
         _ => false,
     }
 }
