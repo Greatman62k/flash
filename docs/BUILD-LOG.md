@@ -684,10 +684,14 @@ recorded. It expands agent-hook analysis for dynamically resolved Flash invocati
 selected existing Git output/config files outside the project before Git writes them. The limits page documents the
 covered external paths and restore route. During review, a new regression test first failed because the outside-file
 copy still ran after protection was switched off; the copy now checks the project marker before saving. The focused
-outside-Git tests and final Linux `make check` passed, including formatting, Clippy, and all targets. Not verified:
-live agent sessions, or behavior on systems outside Linux/macOS. CI run
-[52927410478](https://github.com/Greatman62k/flash/actions/runs/52927410478) passed Ubuntu, Rust 1.91,
-macOS arm64, installers, and CALM, but macOS Intel failed three alert tests because their fixture's
-`/usr/bin/git --version` probe timed out. The fixture now uses a temporary executable Git stub instead;
-the focused alert tests (55 passed) and a second full Linux `make check` passed. CI for this fixture
-follow-up is pending.
+outside-Git tests and final Linux `make check` passed, including formatting, Clippy, and all targets.
+CI run [52927410478](https://github.com/Greatman62k/flash/actions/runs/52927410478) passed Ubuntu,
+Rust 1.91, macOS arm64, installers, and CALM, but macOS Intel failed three alert tests because their
+fixture's `/usr/bin/git --version` probe timed out. The fixture now uses a temporary executable Git
+stub instead; the focused alert tests (55 passed) and a second full Linux `make check` passed.
+Follow-up CI run [52929725982](https://github.com/Greatman62k/flash/actions/runs/52929725982) passed
+Ubuntu, Rust 1.91, macOS arm64, installers, and CALM, but macOS Intel failed an Amp setup test because
+its temporary `PATH` omitted the runner's Git directory. The shared Amp fixture now discovers Git and
+places its directory on the child `PATH` (along with Node for the plugin runner). All 10 Amp tests and
+a subsequent full Linux `make check` passed. CI for this second fixture follow-up is pending. Not
+verified: live agent sessions or behavior on systems outside Linux/macOS.

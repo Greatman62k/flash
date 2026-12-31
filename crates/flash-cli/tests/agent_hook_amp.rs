@@ -200,6 +200,8 @@ for (const [tool, input] of JSON.parse(calls)) {
 console.log(JSON.stringify(results))
 "#;
     fs::write(&driver, script).expect("write driver");
+    let node_dir = node.parent().expect("node has a parent directory");
+    let path = agent_hook_util::test_path_with(&[node_dir]);
     let output = Command::new(node)
         .current_dir(base)
         .arg(&driver)
@@ -207,7 +209,7 @@ console.log(JSON.stringify(results))
         .arg(calls.to_string())
         .env_clear()
         .env("HOME", &user)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", path)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("FLASH_TRUST_DIR", &machine.home)

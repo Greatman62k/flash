@@ -1,8 +1,24 @@
 #![allow(dead_code)]
 
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+pub fn test_path_with(extra: &[&Path]) -> OsString {
+    let mut paths = extra
+        .iter()
+        .map(|path| path.to_path_buf())
+        .collect::<Vec<_>>();
+    paths.push(
+        crate::common::find_git()
+            .parent()
+            .expect("real Git has a parent directory")
+            .to_path_buf(),
+    );
+    paths.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+    std::env::join_paths(paths).expect("join test PATH")
+}
 
 pub fn run_flash(
     home: &Path,
@@ -13,11 +29,12 @@ pub fn run_flash(
 ) -> Output {
     let tty = home.join("answer");
     fs::write(&tty, answer).expect("write answer");
+    let path = test_path_with(&[]);
     Command::new(env!("CARGO_BIN_EXE_flash"))
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", path)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("FLASH_HOME", flash_home)
