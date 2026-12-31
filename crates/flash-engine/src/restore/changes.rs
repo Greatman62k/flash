@@ -27,6 +27,8 @@ pub enum Loss {
     Moved(PathBuf),
     /// Text lines were removed or rewritten.
     Lines { removed: Vec<String>, added: usize },
+    /// The file contents stayed the same, but its saved permission mode changed.
+    PermissionsChanged { saved: u32, current: u32 },
     /// Changed, and not comparable line by line (binary, large or a new type).
     Rewritten,
     /// Something is there, but the scan did not read it.
@@ -60,7 +62,20 @@ pub fn removals_since(
     let mut found = Vec::new();
     for file in &saved {
         let loss = match current.get(&file.path) {
-            Some(now) if now.kind == file.kind && now.id == file.id => None,
+            Some(now) if now.kind == file.kind && now.id == file.id && now.mode == file.mode => {
+                None
+            }
+            Some(now)
+                if plain_file(file.kind)
+                    && plain_file(now.kind)
+                    && now.id == file.id
+                    && now.mode != file.mode =>
+            {
+                Some(Loss::PermissionsChanged {
+                    saved: file.mode,
+                    current: now.mode,
+                })
+            }
             Some(_) => on_disk
                 .get(file.path.as_path())
                 .and_then(|entry| changed(vault, file, entry)),
@@ -134,8 +149,7 @@ fn still_there(workspace: &Path, path: &Path) -> bool {
 
 /// What a file whose content or type differs has lost, if anything.
 fn changed(vault: &Vault, file: &SnapshotFile, entry: &ScannedEntry) -> Option<Loss> {
-    let plain = |kind| matches!(kind, EntryKind::File | EntryKind::ExecutableFile);
-    if !plain(file.kind) || !plain(entry.kind()) {
+    if !plain_file(file.kind) || !plain_file(entry.kind()) {
         return Some(Loss::Rewritten);
     }
     match (
@@ -145,6 +159,10 @@ fn changed(vault: &Vault, file: &SnapshotFile, entry: &ScannedEntry) -> Option<L
         (Some(old), Some(new)) => cut_lines(&old, &new),
         _ => Some(Loss::Rewritten),
     }
+}
+
+fn plain_file(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::File | EntryKind::ExecutableFile)
 }
 
 fn saved_text(vault: &Vault, id: ObjectId) -> Option<String> {

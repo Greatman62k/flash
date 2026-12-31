@@ -18,7 +18,7 @@ This page was moved out of the main README without changes to its content, so th
 | `flash undo` | Reverse the last guarded command (`--force` restores a snapshot from before protection was switched off; removing a branch or unlinking a worktree still needs a terminal confirmation) |
 | `flash log [path]` | List snapshots or file versions; short ids and ages on a terminal, full ids when piped (`--json` streams JSON Lines) |
 | `flash keeper serve\|push\|list\|restore` | Experimental: a separate snapshot copy held by another user, with keeper-managed retention (see `KEEPER.md`) |
-| `flash changes --since <id or time>` | Compare a saved snapshot with the current project; report deletions, possible moves, removed lines and files not compared line by line (`--lines` may print secrets; `--json` streams JSON Lines) |
+| `flash changes --since <id or time>` | Compare a saved snapshot with the current project; report deletions, possible moves, removed lines, permission-only changes and files not compared line by line (`--lines` may print secrets; `--json` streams JSON Lines) |
 | `flash restore` | Recover a snapshot or selected paths by full id or a unique start of it, 8 or more characters (`--json` with `--yes` for in-place) |
 | `flash home` | List the copies of files that are in no project, in your home folder or outside it |
 | `flash home show <id>` | List the files in one copy |

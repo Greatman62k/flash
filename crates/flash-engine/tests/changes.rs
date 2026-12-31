@@ -94,6 +94,34 @@ fn a_changed_binary_is_reported_without_a_line_diff() -> Outcome {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn a_permission_only_change_is_reported() -> Outcome {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project(&[("script.sh", b"#!/bin/sh\necho ok\n")])?;
+    let path = project.root.join("script.sh");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    let found = after(&project, |root| {
+        fs::set_permissions(root.join("script.sh"), fs::Permissions::from_mode(0o644))
+    })?;
+
+    assert_eq!(
+        found.len(),
+        1,
+        "permission loss was not reported: {found:?}"
+    );
+    assert_eq!(found[0].path, Path::new("script.sh"));
+    assert_eq!(
+        found[0].loss,
+        Loss::PermissionsChanged {
+            saved: 0o755,
+            current: 0o644,
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn a_folder_swapped_for_a_link_counts_as_deleted() -> Outcome {
     let project = project(&[("dir/file.txt", b"keep\n")])?;

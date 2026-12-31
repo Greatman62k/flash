@@ -210,8 +210,8 @@ If you are unsure which paths were lost, compare a saved snapshot with the curre
 flash changes --since ID
 ```
 
-It reports deleted paths, possible moves found by matching file content, removed text lines, and files it could not
-compare line by line. It does not change files. Add `--lines` to print the removed text; that text may include
+It reports deleted paths, possible moves found by matching file content, removed text lines, permission-only changes,
+and files it could not compare line by line. It does not change files. Add `--lines` to print the removed text; that text may include
 secrets. Use the snapshot ID shown in the output with `flash restore ID PATH` for a path you want back.
 
 ### To choose exactly what comes back
@@ -398,7 +398,7 @@ The full list: [docs/LIMITS.md](docs/LIMITS.md).
 | `flash checkpoint` | Save a snapshot now |
 | `flash undo` | Reverse the last guarded command |
 | `flash log [path]` | List snapshots or file versions |
-| `flash changes --since <id or time>` | Find deleted paths, possible moves, removed lines and other changed files since a snapshot (`--lines` may print secrets; `--json` streams JSON Lines) |
+| `flash changes --since <id or time>` | Find deleted paths, possible moves, removed lines and permission-only changes since a snapshot (`--lines` may print secrets; `--json` streams JSON Lines) |
 | `flash restore` | Recover a snapshot or selected paths |
 | `flash keeper serve\|push\|list\|restore` | Experimental second copy held by another Unix user; `push` enables automatic background copies for that project. See [docs/KEEPER.md](docs/KEEPER.md) |
 | `flash home` | List or restore files copied from outside any project |

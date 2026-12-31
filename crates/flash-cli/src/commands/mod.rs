@@ -104,7 +104,7 @@ pub enum Command {
         action: keeper::KeeperAction,
     },
 
-    /// List what was deleted, moved or cut since a snapshot.
+    /// List what was deleted, moved, cut or had its permissions changed since a snapshot.
     Changes {
         /// Snapshot id (8 or more characters) or Unix/UTC time to compare from.
         #[arg(long, value_name = "ID_OR_TIME")]

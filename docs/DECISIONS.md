@@ -7,6 +7,7 @@
 - Keeper clients require an explicit expected keeper uid and compare it with the kernel's peer credentials before sending data or reading responses. Automatic-copy metadata stores both socket path and uid so status can catch a changed identity.
 - Keeper retention is based on its own receipt clock: all snapshots for seven days, then the earliest received snapshot per project and UTC day for 30 more. It durably replaces the keeper log before garbage collection; malformed logs block collection. Cleanup runs at startup, on a lone connection before upload, and hourly only while no clients are active, preventing collection of objects uploaded by an in-flight push.
 - `similar` (flash-engine): line diffs for `flash changes`; a hand-written diff would be slower and easier to get wrong.
+- `flash changes` reports a mode-only change when file content is identical; modes are displayed as four-digit octal strings in text and JSON so executable-bit loss is clear across CLI output formats.
 - `clap` (derive): defines the `flash` CLI and renders consistent help, version, and usage errors.
 - `blake3`: content-addressed object ids and canonical tree hashing.
 - `thiserror`: typed engine errors with actionable messages.

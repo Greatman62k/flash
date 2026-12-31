@@ -79,6 +79,9 @@ fn summary(removal: &Removal) -> String {
             "lines cut    {path}  ({} removed or rewritten, {added} added)",
             removed.len()
         ),
+        Loss::PermissionsChanged { saved, current } => {
+            format!("permissions changed {path} ({saved:04o} -> {current:04o})")
+        }
         Loss::Rewritten => format!("changed      {path}  (not compared line by line)"),
         Loss::NotChecked => format!("not checked  {path}  (present, but not scanned)"),
     }
@@ -113,12 +116,15 @@ fn print_text(id: ObjectId, found: &[Removal], show_lines: bool) -> Result<()> {
 /// secrets do not land in a log by default.
 fn print_json(id: ObjectId, found: &[Removal], show_lines: bool) -> Result<()> {
     for removal in found {
-        let (change, moved_to, lines) = match &removal.loss {
-            Loss::Deleted => ("deleted", None, None),
-            Loss::Moved(to) => ("moved", Some(to), None),
-            Loss::Lines { removed, added } => ("lines_cut", None, Some((removed, *added))),
-            Loss::Rewritten => ("changed", None, None),
-            Loss::NotChecked => ("not_checked", None, None),
+        let (change, moved_to, lines, modes) = match &removal.loss {
+            Loss::Deleted => ("deleted", None, None, None),
+            Loss::Moved(to) => ("moved", Some(to), None, None),
+            Loss::Lines { removed, added } => ("lines_cut", None, Some((removed, *added)), None),
+            Loss::PermissionsChanged { saved, current } => {
+                ("permissions_changed", None, None, Some((*saved, *current)))
+            }
+            Loss::Rewritten => ("changed", None, None, None),
+            Loss::NotChecked => ("not_checked", None, None, None),
         };
         let value = json!({
             "version": 1,
@@ -129,6 +135,8 @@ fn print_json(id: ObjectId, found: &[Removal], show_lines: bool) -> Result<()> {
             "removed_count": lines.map(|(removed, _)| removed.len()),
             "added_count": lines.map(|(_, added)| added),
             "removed_lines": lines.filter(|_| show_lines).map(|(removed, _)| removed),
+            "saved_mode": modes.map(|(saved, _)| format!("{saved:04o}")),
+            "current_mode": modes.map(|(_, current)| format!("{current:04o}")),
         });
         if !json::write_line(&value)? {
             break;
